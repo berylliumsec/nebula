@@ -559,8 +559,9 @@ async def serve(
         not tls_cert.is_file() or not tls_key or not tls_key.is_file()
     ):
         raise typer.BadParameter("TLS certificate and key must be readable files")
-    from .runtime_launcher import retain_bundle
+    from .runtime_launcher import operator_token, retain_bundle
     from .runtime_host_services import inherited_host_services
+    from .runtime_processes import CoreAlreadyRunning
     from .runtime_service import inherited_listener, serve_runtime
 
     root = _data_dir(data_dir)
@@ -595,8 +596,15 @@ async def serve(
                 f"cannot bind {host}:{port}: {error.strerror or error}", err=True
             )
             raise typer.Exit(code=1) from error
+    try:
+        # Before anything is retained: a refused start leaves the directory as
+        # it was, so the adoption this error asks for still applies.
+        operator_token(root, token)
+    except ValueError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=1) from error
     bundle, digest = await asyncio.to_thread(retain_bundle, root, static_dir=static_dir)
-    await serve_runtime(
+    serving = serve_runtime(
         data_root=root,
         bundle=bundle,
         manifest_sha256=digest,
@@ -620,6 +628,11 @@ async def serve(
         listener=listener,
         host_services_listener=services_listener,
     )
+    try:
+        await serving
+    except CoreAlreadyRunning as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=1) from error
 
 
 @app.command()
@@ -1701,7 +1714,15 @@ def runtime_adopt_command(
     root = _data_dir(data_dir)
     with startup_lock(root):
         state = runtime_root(root)
-        if (state / "releases").exists() or (state / "connection.json").exists():
+        # An older Core retained its release before it refused a first start on
+        # an existing database. Such a root was never served: no supervisor
+        # took its lock and it has no token.
+        served = any(
+            (state / name).exists() for name in ("operator-token", "supervisor.lock")
+        )
+        if (state / "connection.json").exists() or (
+            served and (state / "releases").exists()
+        ):
             raise typer.BadParameter(
                 "This root already has retained runtime state; use its supervisor's verified migration or recovery operation"
             )

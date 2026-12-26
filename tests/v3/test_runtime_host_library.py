@@ -24,10 +24,12 @@ from nebula.v3.database import (
 )
 from nebula.v3.deployment_protocol import GLOBAL_EXECUTION_PROJECT
 from nebula.v3.domain import Artifact, LibraryItem, PairedDeviceSession, utc_now
+from nebula.v3.interrupted_indexes import InterruptedIndexes
 from nebula.v3.knowledge import MAX_DOCUMENT_BYTES
 from nebula.v3.knowledge_index import (
     IndexedKnowledgeChunk,
     KnowledgeIndexError,
+    KnowledgeIndexInterrupted,
     KnowledgeIndexStatus,
 )
 from nebula.v3.runtime_delivery import HttpIntent, MAX_REQUEST_BYTES, _json
@@ -329,6 +331,30 @@ async def test_lost_confirmation_never_reexecutes_a_published_effect(
     async with library.managed.database.session() as session:
         assert (await session.get(RuntimeIndexStateRow, item.id)).state == "ready"
         assert (await session.get(RuntimeCommandRow, command)).state == "uncertain"
+
+
+async def test_a_library_item_its_host_left_is_indexed_by_the_next_host(library):
+    library.index.failure = KnowledgeIndexInterrupted("Core stopped")
+    item = (await upload(library)).json()
+    assert item["status"] == "indexing"
+    library.index.failure = None
+    # What the next host runs as it starts.
+    indexes = InterruptedIndexes(
+        library.store,
+        library.host.library.artifacts,
+        library.host.library._index(),
+        LibraryItem,
+    )
+    await indexes.start()
+    try:
+        async with asyncio.timeout(5):
+            while (await library.store.get(LibraryItem, item["id"])).status != "ready":
+                await asyncio.sleep(0.01)
+    finally:
+        await indexes.close()
+    assert (
+        library.index.query_library(["checklist"], limit=1)[0].source_id == item["id"]
+    )
 
 
 async def test_disconnected_viewer_and_host_close_join_accepted_index_work(library):

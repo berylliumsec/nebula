@@ -16,7 +16,7 @@ from .async_utils import finish_cleanup
 from .database import EntityRow, RuntimeIndexStateRow
 from .domain import KnowledgeSource, LibraryItem, NebulaModel
 from .index_calls import index_digest
-from .knowledge_index import KnowledgeIndexError
+from .knowledge_index import KnowledgeIndexError, KnowledgeIndexInterrupted
 from .runtime_coordination import CoordinationConflict, LeaseLost, ProjectLease
 from .runtime_ipc import RuntimeIpcError
 from .runtime_vault import RuntimeVault
@@ -79,6 +79,16 @@ class SharedKnowledge:
             maximum_bytes=INDEX_CONTENT_BYTES,
         )
         self._writes = asyncio.Lock()
+
+    def interrupt(self):
+        """Core is stopping: end index writes at their next batch.
+
+        Each interrupted write is settled as such, never as ready, and its
+        worker is told so that it sends the write to the next host.
+        """
+        interrupt = getattr(self.index, "interrupt", None)
+        if interrupt is not None:
+            interrupt()
 
     def metadata(self):
         reranker = getattr(self.index, "reranker", None)
@@ -194,7 +204,13 @@ class SharedKnowledge:
                         "ready",
                         await self.coordination._clock_ms(session),
                     )
-            except BaseException:
+            except BaseException as error:
+                # A worker whose answer was lost reads here that this was a stop.
+                outcome = (
+                    "interrupted"
+                    if isinstance(error, KnowledgeIndexInterrupted)
+                    else "failed"
+                )
 
                 async def failed():
                     # The physical host operation has ended. Close only its
@@ -214,7 +230,7 @@ class SharedKnowledge:
                             request,
                             "indexing",
                         ):
-                            state.state = "failed"
+                            state.state = outcome
                             state.updated_at_ms = await self.coordination._clock_ms(
                                 session
                             )
@@ -413,6 +429,13 @@ class SharedKnowledge:
                     "ok": False,
                     "error": "invalid",
                     "detail": "Shared index arguments or encrypted input exceed the supported bounds",
+                }
+            except KnowledgeIndexInterrupted:
+                # diagnostic-expected: this host is stopping; the worker sends the write to the next one.
+                return {
+                    "ok": False,
+                    "error": "interrupted",
+                    "detail": "Core is stopping; send this index write to the next host",
                 }
             except (KnowledgeIndexError, RuntimeIpcError):
                 # diagnostic-expected: domain index failures cross the private protocol as safe errors raised by the worker adapter.

@@ -151,7 +151,7 @@ function BlockingSurfaceControl() {
 }
 
 function renderBrowser(
-  onAddKnowledgeUrl = vi.fn(async () => ({ id: "source-1", name: "Guide" })),
+  onAddKnowledgeUrl = vi.fn(async () => ({ id: "source-1", name: "Guide", status: "ready" })),
   onAskNebula = vi.fn(),
   scopeValue: EngagementScopePolicy | undefined = scope,
   onScopeUpdated = vi.fn(),
@@ -621,7 +621,7 @@ describe("WorkbenchBrowser", () => {
               api={api}
               projectId="project-1"
               scope={{ ...scope }}
-              onAddKnowledgeUrl={vi.fn(async () => ({ id: "source-1", name: "Guide" }))}
+              onAddKnowledgeUrl={vi.fn(async () => ({ id: "source-1", name: "Guide", status: "ready" }))}
               onAskNebula={onAskNebula}
               onAttachContext={(request) => onAskNebula(request)}
               onOpenFiles={() => undefined}
@@ -1054,7 +1054,7 @@ describe("WorkbenchBrowser", () => {
     });
     const api = browserApi();
     const onScopeUpdated = vi.fn();
-    renderBrowser(vi.fn(async () => ({ id: "source-1", name: "Guide" })), vi.fn(), scope, onScopeUpdated, api);
+    renderBrowser(vi.fn(async () => ({ id: "source-1", name: "Guide", status: "ready" })), vi.fn(), scope, onScopeUpdated, api);
     await openPage("https://outside.example.net/account?view=security");
     const tabId = browserMocks.create.mock.calls[0][0] as string;
 
@@ -1094,7 +1094,7 @@ describe("WorkbenchBrowser", () => {
     const api = browserApi();
     vi.mocked(api.updateEngagementScope).mockRejectedValueOnce(new Error("revision conflict"));
     const onScopeUpdated = vi.fn();
-    renderBrowser(vi.fn(async () => ({ id: "source-1", name: "Guide" })), vi.fn(), scope, onScopeUpdated, api);
+    renderBrowser(vi.fn(async () => ({ id: "source-1", name: "Guide", status: "ready" })), vi.fn(), scope, onScopeUpdated, api);
     await openPage("https://outside.example.net/account");
     vi.mocked(api.getEngagementScope).mockResolvedValueOnce({ ...scope, allowedDomains: ["docs.example.com", "new.example"], revision: 5 });
     const tabId = browserMocks.create.mock.calls[0][0] as string;

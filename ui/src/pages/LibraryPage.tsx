@@ -21,6 +21,7 @@ import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { StandardEmptyState } from "../components/SurfacePrimitives";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { useWorkspace } from "../state/WorkspaceContext";
+import { indexedMessage, useIndexingProgress } from "../hooks/useIndexingProgress";
 import { useCanonicalResourceSelection } from "../hooks/useCanonicalResourceSelection";
 import { ResourceRelationsPanel } from "../components/ResourceRelationsPanel";
 
@@ -50,7 +51,9 @@ export function LibraryPage() {
     ingestLibraryItem,
     reindexLibraryItem,
     removeLibraryItem,
+    retryResource,
   } = useWorkspace();
+  useIndexingProgress(libraryItems, coreState === "online", () => retryResource("library"));
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -88,7 +91,7 @@ export function LibraryPage() {
     setError(undefined);
     setMessage(`Adding ${file.name} to the Library…`);
     try {
-      await ingestLibraryItem({
+      const created = await ingestLibraryItem({
         filename: file.name,
         mediaType: file.type || undefined,
         contentBase64: encodeLibraryFile(await file.arrayBuffer()),
@@ -96,7 +99,7 @@ export function LibraryPage() {
       // A successful upload must be discoverable even if an earlier search
       // would hide the newly saved item.
       setQuery("");
-      setMessage(`${file.name} is available to every project.`);
+      setMessage(indexedMessage(created, `${file.name} is available to every project.`));
     } catch (caughtError) {
       void logCaughtDiagnostic(
         "interface.library_page.ingest_failed",
@@ -115,8 +118,8 @@ export function LibraryPage() {
     setBusy(item.id, true);
     setError(undefined);
     try {
-      await reindexLibraryItem(item.id);
-      setMessage(`${item.name} was reindexed.`);
+      const updated = await reindexLibraryItem(item.id);
+      setMessage(indexedMessage(updated, `${item.name} was reindexed.`));
     } catch (caughtError) {
       void logCaughtDiagnostic(
         "interface.library_page.reindex_failed",
@@ -211,7 +214,7 @@ export function LibraryPage() {
               <span className="source-icon"><Icon size={19} /></span>
               <div><h3 title={item.name}>{item.name}</h3><p>{item.sourceType === "script" ? "Executable source · indexed as text only" : item.metadata.mediaType || item.sourceType}</p></div>
               <span><strong>{item.documentCount || "—"}</strong><small>chunks</small></span>
-              <span className={`source-state ${busy ? "indexing" : item.status}`}>{busy && <RefreshCw className="spin" size={13} />}{busy ? "working" : item.status}</span>
+              <span className={`source-state ${busy ? "indexing" : item.status}`}>{(busy || item.status === "indexing") && <RefreshCw className="spin" size={13} />}{busy ? "working" : item.status}</span>
               <span className="source-updated">{displayTime(item.updatedAt)}</span>
               <div className="source-actions">
                 <IconAction icon={Eye} label="Inspect" title={`Inspect ${item.name}`} onClick={() => openResource(item)} />

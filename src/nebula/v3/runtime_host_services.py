@@ -850,9 +850,16 @@ class HostSharedServices:
             if self.host.shared_services is self:
                 self.host.shared_services = None
 
+    def interrupt_indexing(self):
+        """End index writes between batches: a stop waits for accepted work,
+        and one large document takes minutes to index."""
+        if self.knowledge is not None:
+            self.knowledge.interrupt()
+
     async def close(self):
         if self._close_task is None:
             self.closed = True
+            self.interrupt_indexing()
             # Calls waiting for a startup that will not finish are answered.
             self._ready.set()
             if self.listener is None:

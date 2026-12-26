@@ -11,7 +11,7 @@ from sqlalchemy.exc import OperationalError
 
 from nebula.v3.api_worker import create_api_worker
 from nebula.v3.chat import ChatCompletionRequest, ChatHistoryConflict, ChatService
-from nebula.v3.database import Database
+from nebula.v3.database import Database, EntityRow, RuntimeResourceRow
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.domain import ChatSession, ChatTurn, ChatTurnStatus, ProviderProfile
 from nebula.v3.execution_scope import execution_context
@@ -571,3 +571,38 @@ async def test_followers_at_one_cursor_share_empty_polls_and_cancel_independentl
         await asyncio.gather(*pending, return_exceptions=True)
         for follower in followers:
             await follower.aclose()
+
+
+async def test_a_segment_ends_when_its_conversation_was_deleted_first(journal):
+    # The answer commits before its last frames, so a delete can fall between.
+    with execution_context(journal.lease):
+        await journal.writer.begin("turn", "segment")
+        async with journal.stores[0].database.session() as session:
+            await session.delete(await session.get(EntityRow, "turn"))
+            await session.commit()
+        await journal.writer.close("turn", "segment")
+    async with journal.stores[1].database.session() as session:
+        resource = await session.get(
+            RuntimeResourceRow, RuntimeChatJournal.resource_id("turn", "segment")
+        )
+    assert resource.state == "closed"
+
+
+async def test_a_delete_waits_for_the_ended_turn_to_finish_publishing(journal):
+    store = journal.stores[0]
+    service = ChatService(store, stream_journal=journal.writer)
+    publishing = asyncio.create_task(asyncio.sleep(0.2))
+    service._active_provider_turns["turn"] = SimpleNamespace(task=publishing)
+    service._active_provider_turns["deleted"] = SimpleNamespace(task=publishing)
+    with execution_context(journal.lease):
+        # A response that is still running is refused by the delete, not awaited.
+        await service.settle_ended_turns("chat")
+        assert not publishing.done()
+        await store.update(
+            ChatTurn,
+            "turn",
+            {"status": ChatTurnStatus.COMPLETE},
+            expected_revision=journal.turn.revision,
+        )
+        await service.settle_ended_turns("chat")
+    assert publishing.done()

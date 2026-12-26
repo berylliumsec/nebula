@@ -7631,6 +7631,31 @@ class ChatService:
             runtime.events.extend(events)
             runtime.condition.notify_all()
 
+    async def settle_ended_turns(self, session_id: str, *, seconds: float = 5) -> None:
+        """Wait briefly for turns saved as ended to finish publishing.
+
+        The answer is saved before its last frames and its stream's end are.
+        Deleting the conversation in between leaves its producer without a
+        turn to finish.
+        """
+        ending = set()
+        for turn_id, runtime in list(self._active_provider_turns.items()):
+            if runtime.task is None or runtime.task.done():
+                continue
+            try:
+                turn = await self.store.get(ChatTurn, turn_id)
+            except NotFoundError:
+                # diagnostic-expected: that turn went with another conversation.
+                continue
+            if turn.session_id == session_id and turn.status in {
+                ChatTurnStatus.COMPLETE,
+                ChatTurnStatus.CANCELLED,
+                ChatTurnStatus.FAILED,
+            }:
+                ending.add(runtime.task)
+        if ending:
+            await asyncio.wait(ending, timeout=seconds)
+
     async def _close_provider_journal(self, turn_id, runtime):
         if self.stream_journal is not None and not runtime.journal_closed:
             await self.stream_journal.close(

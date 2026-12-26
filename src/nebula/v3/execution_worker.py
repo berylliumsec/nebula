@@ -395,6 +395,10 @@ class ProjectExecution:
             not item.task.done() for item in chat._precompactions.values()
         ):
             local.append("Conversation maintenance is still active")
+        indexes = getattr(self.application.state, "interrupted_indexes", None)
+        if indexes is not None and indexes.pending:
+            # Only a handoff leaves them to a next owner that starts at once.
+            local.append("Documents are waiting to be indexed")
         local.extend(agent.dispatch_blockers())
         proof = await self.context.coordinator.quiesce_checkpoint(
             self.lease, local_blockers=local

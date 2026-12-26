@@ -51,6 +51,7 @@ import threading
 import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Callable, Literal, Mapping
 from urllib.parse import quote, urlsplit
@@ -343,6 +344,7 @@ from .credentials import (
     VaultState,
 )
 from .runtime_usage import HarnessQuotaRead, RuntimeUsageResponse, RuntimeUsageService
+from .interrupted_indexes import InterruptedIndexes
 from .integration_settings import (
     SearchRuntimeObservation,
     TypeSafeKeyRequest,
@@ -509,7 +511,6 @@ from .knowledge import (
     reindex_document,
     reindex_library_item,
     remove_from_index,
-    settle_interrupted_indexes,
 )
 from .knowledge_index import (
     ChromaKnowledgeIndex,
@@ -630,6 +631,7 @@ from .storage import (
     revision_conflict,
 )
 from .runtime_global_work import explicit_work_project
+from .runtime_http import mount_read_outage
 from .runtime_coordination import (
     FOLLOWS_TURN_HEADER,
     LeaseLost,
@@ -2525,6 +2527,15 @@ def create_execution_kernel(
     application_model = ApplicationModelService(store, artifact_store)
     store.application_model_service = application_model
 
+    # The host indexes Library items; a project worker only its own sources.
+    interrupted_indexes = InterruptedIndexes(
+        store,
+        artifact_store,
+        knowledge_index,
+        KnowledgeSource,
+        *((LibraryItem,) if store.database.execution_runtime_id is None else ()),
+    )
+
     @asynccontextmanager
     async def runtime_lifespan(_: FastAPI):
         if bootstrap_workspace:
@@ -2661,8 +2672,12 @@ def create_execution_kernel(
                         retryable=True,
                         exception=exc,
                     )
-            if knowledge_index is not None:
-                await settle_interrupted_indexes(store)
+            await start_component(
+                "knowledge",
+                "interrupted-indexes",
+                interrupted_indexes.start,
+                interrupted_indexes.close,
+            )
             if knowledge_index is not None and knowledge_index.status.state == "ready":
                 try:
                     await migrate_inline_knowledge_indexes(
@@ -3149,6 +3164,7 @@ def create_execution_kernel(
     app.state.workspace_service = workspaces
     app.state.debug_service = debugger
     app.state.report_render_service = report_renders
+    app.state.interrupted_indexes = interrupted_indexes
     app.state.engagement_export_service = engagement_exports
     app.state.execution_ai_service = execution_ai
     app.state.writing_ai_service = writing_ai
@@ -3881,6 +3897,8 @@ def create_execution_kernel(
         )
         response.headers["Retry-After"] = "1"
         return response
+
+    mount_read_outage(app)
 
     @app.exception_handler(LeaseLost)
     async def lease_lost_handler(request: Request, exc: LeaseLost) -> JSONResponse:
@@ -10470,7 +10488,9 @@ def create_execution_kernel(
         tags=["knowledge"],
         dependencies=[Depends(require_auth)],
     )
-    async def ingest_knowledge(request: KnowledgeIngestRequest) -> KnowledgeSource:
+    async def ingest_knowledge(
+        request: KnowledgeIngestRequest, http_request: Request
+    ) -> KnowledgeSource:
         if artifact_store is None:
             raise HTTPException(
                 status_code=503,
@@ -10508,6 +10528,7 @@ def create_execution_kernel(
                 data=content,
                 media_type=request.media_type,
                 knowledge_index=knowledge_index,
+                on_saved=partial(release_project_lane, http_request.state),
             )
             return knowledge_summary(created)
         except DocumentTooLargeError as exc:
@@ -10564,7 +10585,7 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def ingest_knowledge_url(
-        request: KnowledgeUrlIngestRequest,
+        request: KnowledgeUrlIngestRequest, http_request: Request
     ) -> KnowledgeSource:
         if artifact_store is None:
             raise HTTPException(
@@ -10601,6 +10622,7 @@ def create_execution_kernel(
                     "source_url": fetched.source_url,
                     "fetched_at": utc_now().isoformat(),
                 },
+                on_saved=partial(release_project_lane, http_request.state),
             )
             return knowledge_summary(created)
         except DocumentTooLargeError as exc:
@@ -10640,6 +10662,7 @@ def create_execution_kernel(
     )
     async def reindex_knowledge(
         knowledge_id: str,
+        http_request: Request,
         engagement_id: str | None = None,
         if_match: int | None = Header(default=None, alias="If-Match", ge=1),
     ) -> KnowledgeSource:
@@ -10656,6 +10679,7 @@ def create_execution_kernel(
                 knowledge_index=knowledge_index,
                 expected_revision=if_match,
                 engagement_id=engagement_id,
+                on_saved=partial(release_project_lane, http_request.state),
             )
             return knowledge_summary(updated)
         except DocumentTooLargeError as exc:
@@ -10699,6 +10723,7 @@ def create_execution_kernel(
     )
     async def delete_knowledge(
         knowledge_id: str,
+        http_request: Request,
         engagement_id: str | None = None,
         if_match: int | None = Header(default=None, alias="If-Match", ge=1),
     ) -> Response:
@@ -10713,7 +10738,10 @@ def create_execution_kernel(
         if knowledge_index is not None:
             try:
                 await remove_from_index(
-                    store, knowledge_index.delete_source, knowledge_id
+                    store,
+                    knowledge_index.delete_source,
+                    knowledge_id,
+                    on_saved=partial(release_project_lane, http_request.state),
                 )
             except KnowledgeIndexError as exc:
                 record_diagnostic(
@@ -13501,6 +13529,8 @@ def create_execution_kernel(
                 session_id, expected_revision=if_match
             )
         )
+        # A finished answer still publishes its last frames for a moment.
+        await provider_chat.settle_ended_turns(session_id)
         (await store.delete_chat_session(session_id, expected_revision=if_match))
         linked_memory_curator.chat_deleted(chat.engagement_id)
         return Response(status_code=204)

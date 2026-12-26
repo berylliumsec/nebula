@@ -380,8 +380,9 @@ class ProjectHandoffAgent:
         A follow-up claimed by this worker's dispatcher but not yet linked to a
         durable turn looks settled in SQL; a later owner would review it as a
         crash. A Butler action between its dispatching commit and its saved
-        outcome could be recorded only as uncertain. Handoff and quiescence
-        both refuse while either is in flight.
+        outcome could be recorded only as uncertain. A document being indexed
+        in the background would start over. Handoff and quiescence both refuse
+        while any of them is in flight.
         """
         blockers = []
         if self.queue is not None and getattr(self.queue, "_inflight", None):
@@ -389,6 +390,9 @@ class ProjectHandoffAgent:
         butler = getattr(self.app.state, "butler_authority", None)
         if butler is not None and getattr(butler, "_dispatching", None):
             blockers.append("A Butler action is being dispatched")
+        indexes = getattr(self.app.state, "interrupted_indexes", None)
+        if indexes is not None and indexes.writing:
+            blockers.append("A document is being indexed")
         return blockers
 
     async def tick(self):
@@ -419,9 +423,18 @@ class ProjectHandoffAgent:
         async with self.coordinator.coordination.fenced(self.lease) as session:
             handoff = await session.get(ProjectHandoffRow, self.lease.project_id)
             # The idle probe uses the same predicate to decide when to tick.
-            if not source_handoff_active(handoff, self.lease):
-                return
-            held = handoff.admission_held
+            active = source_handoff_active(handoff, self.lease)
+            held = handoff is not None and handoff.admission_held
+        indexes = getattr(self.app.state, "interrupted_indexes", None)
+        if indexes is not None:
+            # A document waiting to be indexed is saved: its request answers
+            # now, and whoever owns the project next indexes it.
+            if not held:
+                indexes.keep()
+            elif active:
+                indexes.hand_over()
+        if not active:
+            return
         if held:
             prepare_callbacks = getattr(self.chat, "prepare_handoff_callbacks", None)
             if prepare_callbacks is not None:

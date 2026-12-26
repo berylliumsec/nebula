@@ -22,6 +22,7 @@ import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { StandardEmptyState } from "../components/SurfacePrimitives";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
+import { indexedMessage, useIndexingProgress } from "../hooks/useIndexingProgress";
 import { useCanonicalResourceSelection } from "../hooks/useCanonicalResourceSelection";
 import { ResourceRelationsPanel } from "../components/ResourceRelationsPanel";
 
@@ -122,6 +123,7 @@ export function KnowledgePage() {
     knowledgeSources,
     reindexKnowledgeSource,
     removeKnowledgeSource,
+    retryResource,
   } = useWorkspace();
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
@@ -134,6 +136,7 @@ export function KnowledgePage() {
   const [error, setError] = useState<string>();
   const [selected, setSelected] = useState<KnowledgeSource>();
   const sources = knowledgeSources;
+  useIndexingProgress(sources, coreState === "online", () => retryResource("sources"));
   const { closeResource, missingResourceId, openResource } = useCanonicalResourceSelection("source", sources, selected, setSelected, { followUpdates: true });
   const visibleSources = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -232,13 +235,13 @@ export function KnowledgePage() {
     try {
       const contentBase64 = encodeBase64(await file.arrayBuffer());
       setStatusMessage(`Indexing ${file.name}…`);
-      await withIndexStatusPolling(() => ingestKnowledgeSource({
+      const created = await withIndexStatusPolling(() => ingestKnowledgeSource({
           engagementId: engagement.id,
           filename: file.name,
           mediaType: file.type || undefined,
           contentBase64,
         }));
-      setStatusMessage(`${file.name} is ready for cited retrieval.`);
+      setStatusMessage(indexedMessage(created, `${file.name} is ready for cited retrieval.`));
     } catch (uploadError) {
       void logCaughtDiagnostic("interface.knowledge_page.caught_failure_01", "A handled interface operation failed.", uploadError, "knowledge_page");
       setStatusMessage(undefined);
@@ -274,7 +277,7 @@ export function KnowledgePage() {
       }));
       setAddingUrl(false);
       setSourceUrl("");
-      setStatusMessage(`${created.name} is ready for cited retrieval.`);
+      setStatusMessage(indexedMessage(created, `${created.name} is ready for cited retrieval.`));
     } catch (urlError) {
       void logCaughtDiagnostic("interface.knowledge_page.caught_failure_08", "A URL knowledge source could not be added.", urlError, "knowledge_page");
       setStatusMessage(undefined);
@@ -288,8 +291,8 @@ export function KnowledgePage() {
     setSourceBusy(source.id, true);
     setError(undefined);
     try {
-      await withIndexStatusPolling(() => reindexKnowledgeSource(source.id));
-      setStatusMessage(`${source.name} was reindexed.`);
+      const updated = await withIndexStatusPolling(() => reindexKnowledgeSource(source.id));
+      setStatusMessage(indexedMessage(updated, `${source.name} was reindexed.`));
     } catch (reindexError) {
       void logCaughtDiagnostic("interface.knowledge_page.caught_failure_02", "A handled interface operation failed.", reindexError, "knowledge_page");
       setError(reindexError instanceof Error ? reindexError.message : `Could not reindex ${source.name}.`);
@@ -312,7 +315,10 @@ export function KnowledgePage() {
       const reason = failures[0].status === "rejected" ? failures[0].reason : undefined;
       setError(reason instanceof Error ? reason.message : `${failures.length} source reindex request${failures.length === 1 ? "" : "s"} failed.`);
     } else {
-      setStatusMessage(`Reindexed ${candidates.length} source${candidates.length === 1 ? "" : "s"}.`);
+      const waiting = results.filter((result) => result.status === "fulfilled" && result.value.status === "indexing").length;
+      setStatusMessage(waiting
+        ? `Core is still indexing ${waiting} of ${candidates.length} source${candidates.length === 1 ? "" : "s"}.`
+        : `Reindexed ${candidates.length} source${candidates.length === 1 ? "" : "s"}.`);
     }
   };
 
@@ -401,7 +407,7 @@ export function KnowledgePage() {
                   <span className="source-icon"><Icon size={19} /></span>
                   <div><h3 title={source.name}>{source.name}</h3><p>{sourceType(source)}</p></div>
                   <span><strong>{source.documentCount || "—"}</strong><small>chunks</small></span>
-                  <span className={`source-state ${busy ? "indexing" : source.status}`}>{busy && <RefreshCw className="spin" size={13} />}{busy ? "working" : source.status}</span>
+                  <span className={`source-state ${busy ? "indexing" : source.status}`}>{(busy || source.status === "indexing") && <RefreshCw className="spin" size={13} />}{busy ? "working" : source.status}</span>
                   <span className="source-updated">{displayTime(source.updatedAt)}</span>
                   <div className="source-actions">
                     <IconAction icon={Eye} label="Inspect" title={`Inspect ${source.name}`} onClick={() => openResource(source)} />

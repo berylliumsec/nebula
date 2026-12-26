@@ -19,10 +19,13 @@ from .index_calls import question_ends
 from .knowledge_index import (
     IndexedKnowledgeChunk,
     KnowledgeIndexError,
+    KnowledgeIndexHostAway,
+    KnowledgeIndexInterrupted,
     KnowledgeIndexStatus,
     KnowledgeIndexUnconfirmed,
 )
 from .runtime_coordination import LeaseLost
+from .runtime_host_services import HostServiceClient
 from .runtime_ipc import RuntimeIpcError, RuntimeIpcUndispatched
 from .runtime_vault import RuntimeVault
 from .shared_knowledge_rpc import (
@@ -100,6 +103,11 @@ class RemoteKnowledgeIndex:
         self._pending_lock = threading.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._reranker = _RemoteReranker(self)
+        self._stopping = asyncio.Event()
+
+    def stop_waiting(self):
+        """This worker stops: end writes no host has taken on yet."""
+        self._stopping.set()
 
     async def refresh(self):
         await self._rpc("metadata", {})
@@ -140,9 +148,42 @@ class RemoteKnowledgeIndex:
             return result["value"]
         if result.get("error") == "lease_lost":
             raise LeaseLost("Project ownership changed or expired")
+        if result.get("error") == "interrupted":
+            raise KnowledgeIndexInterrupted("Core stopped before indexing finished")
         raise KnowledgeIndexError(
             "The shared index rejected this request; read its current source and retry"
         )
+
+    async def _source_rpc(self, action, arguments, lease):
+        """Send a source write until a host takes it on and finishes it.
+
+        A stopping host ends the write early and says so, and between two hosts
+        nothing answers. Sending it again is safe in both cases: a write first
+        removes what an earlier one left. The wait is the one every host call
+        has across a supervisor replacement.
+        """
+        deadline = self.loop.time() + HostServiceClient.reconnect_seconds
+        delay = 0.1
+        while True:
+            try:
+                return await self._rpc(action, arguments, lease, WRITE_TIMEOUT)
+            except (KnowledgeIndexInterrupted, *_NOT_SENT) as error:
+                # diagnostic-expected: the host is being replaced; the wait ends with an error of its own.
+                if self._stopping.is_set():
+                    raise KnowledgeIndexInterrupted(
+                        "This worker stopped before a host indexed the source"
+                    ) from error
+                if self.loop.time() + delay > deadline:
+                    raise KnowledgeIndexHostAway(
+                        "No host indexed the source; its saved data remains intact"
+                    ) from error
+            try:
+                async with asyncio.timeout(delay):
+                    await self._stopping.wait()
+            except TimeoutError:
+                # diagnostic-expected: the worker still runs; ask again.
+                pass
+            delay = min(delay * 2, 2.0)
 
     @staticmethod
     def _require_thread():
@@ -155,11 +196,12 @@ class RemoteKnowledgeIndex:
             "Synchronous shared index calls require the index worker thread"
         )
 
-    def _call(self, action, arguments, *, write=False):
+    def _call(self, action, arguments, *, write=False, source=False):
         """Run one host operation from an index worker thread.
 
         ``write`` waits for the host to finish, and tells a write that never
-        started from one whose result was lost.
+        started from one whose result was lost. ``source`` is a write that is
+        sent again to the next host when its host stops.
         """
 
         self._require_thread()
@@ -167,7 +209,9 @@ class RemoteKnowledgeIndex:
         if lease is None:
             raise LeaseLost("Shared indexing requires exact project ownership")
         future = asyncio.run_coroutine_threadsafe(
-            self._rpc(
+            self._source_rpc(action, arguments, lease)
+            if source
+            else self._rpc(
                 action, arguments, lease, WRITE_TIMEOUT if write else CALL_SECONDS
             ),
             self.loop,
@@ -250,6 +294,7 @@ class RemoteKnowledgeIndex:
                 "bulk",
                 {"kind": kind, "nonce": nonce, "reference": reference},
                 write=kind != "tools",
+                source=kind != "tools",
             )
         finally:
             self.vault.discard(reference, purpose=purpose)
