@@ -2,6 +2,7 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import asyncio
 import base64
 from io import BytesIO
 
@@ -767,3 +768,47 @@ async def test_evidence_list_pages_newest_first_on_request(evidence_api):
     assert [item["id"] for item in first.json() + rest.json()] == [
         item.id for item in reversed(created)
     ]
+
+
+async def test_multi_picture_phone_photo_is_accepted_as_jpeg(evidence_api):
+    client, _store, artifacts, engagement, _asset, _finding = evidence_api
+    photo = BytesIO()
+    picture = Image.new("RGB", (40, 30), (20, 40, 60))
+    picture.save(photo, format="MPO", save_all=True, append_images=[picture])
+    response = await client.post(
+        "/api/v1/evidence/upload",
+        headers=_auth(),
+        json={
+            "engagement_id": engagement.id,
+            "filename": "IMG_0001.jpg",
+            "title": "Portrait photo",
+            "evidence_type": "screenshot",
+            "content_base64": base64.b64encode(photo.getvalue()).decode("ascii"),
+            "media_type": "image/jpeg",
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["metadata"]["media_type"] == "image/jpeg"
+
+
+async def test_uploads_to_one_finding_at_the_same_time_are_all_linked(evidence_api):
+    _client, store, artifacts, engagement, _asset, finding = evidence_api
+    saved = await asyncio.gather(
+        *(
+            upload_evidence(
+                store=store,
+                artifact_store=artifacts,
+                request=EvidenceUploadRequest(
+                    engagement_id=engagement.id,
+                    filename=f"proof-{index}.txt",
+                    title=f"Proof {index}",
+                    evidence_type="note",
+                    content_base64=base64.b64encode(b"proof %d" % index).decode(),
+                    finding_id=finding.id,
+                ),
+            )
+            for index in range(3)
+        )
+    )
+    linked = await store.get(Finding, finding.id)
+    assert sorted(linked.evidence_ids) == sorted(item.id for item in saved)

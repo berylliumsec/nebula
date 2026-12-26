@@ -15024,6 +15024,18 @@ def create_execution_kernel(
                     project.id, expected_revision=project.revision
                 )
             )
+        if engagement_exports is not None:
+            try:
+                await engagement_exports.stop_project(project.id)
+            except OSError as exc:
+                # The project is already deleted; the unfinished file stays.
+                record_caught_exception(
+                    "reports",
+                    "exports.stop_failed",
+                    "A deleted project's unfinished export could not be removed.",
+                    exc,
+                    stage="exports",
+                )
 
     for resource, model in ENTITY_MODEL_BY_KIND.items():
         if resource in CUSTOM_RESOURCES or resource.startswith("application_model_"):

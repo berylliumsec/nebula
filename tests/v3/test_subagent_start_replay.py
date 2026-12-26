@@ -48,10 +48,10 @@ from tests.v3.test_harness_provider_subagents import (
 from tests.v3.test_harness_provider_subagents import _setup as _harness_setup
 
 
-async def _settled(store, record_id: str) -> bool:
-    return (
-        await store.get(ChatSubagent, record_id)
-    ).status != ChatSubagentStatus.RUNNING
+async def _reported(store, record_id: str) -> bool:
+    """The parent was handed the report, saved after the child itself settled."""
+
+    return (await store.get(ChatSubagent, record_id)).reported_at is not None
 
 
 async def _until_saved(check, timeout: float = 30.0) -> None:
@@ -85,7 +85,7 @@ async def test_harness_retry_of_a_start_reports_the_childs_real_status(tmp_path:
                 await connection.call("subagent.start", task="Map.")
             )
             child.gate.set()
-            await _until_saved(lambda: _settled(store, first["subagent_id"]))
+            await _until_saved(lambda: _reported(store, first["subagent_id"]))
             # And again once it finished and Core handed the harness its report.
             seen["finished"] = _payload(
                 await connection.call("subagent.start", task="Map.")
@@ -151,7 +151,7 @@ async def test_harness_retry_of_a_start_whose_child_failed_is_not_a_start_failur
         async def script(connection: ScriptedConnection, prompt: str) -> str:
             del prompt
             first = _payload(await connection.call("subagent.start", task="Scan."))
-            await _until_saved(lambda: _settled(store, first["subagent_id"]))
+            await _until_saved(lambda: _reported(store, first["subagent_id"]))
             seen["retry"] = await connection.call("subagent.start", task="Scan.")
             return "Scanned."
 

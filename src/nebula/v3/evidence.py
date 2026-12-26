@@ -267,15 +267,20 @@ def _verify_image_decode(data: bytes, media_type: str, width: int, height: int) 
     """Run Pillow verification and a full, bounded single-frame decode."""
 
     expected_format = _IMAGE_FORMATS[media_type]
+    # Phones save portrait and burst photos as multi-picture JPEGs (MPO). They
+    # are JPEG files whose first picture is the photo; the rest are not frames.
+    formats = (
+        {expected_format, "MPO"} if expected_format == "JPEG" else {expected_format}
+    )
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(data)) as image:
-                if image.format != expected_format or image.size != (width, height):
+                if image.format not in formats or image.size != (width, height):
                     raise InvalidEvidenceUploadError(
                         "image decoder metadata does not match the raster header"
                     )
-                if getattr(image, "n_frames", 1) != 1:
+                if image.format != "MPO" and getattr(image, "n_frames", 1) != 1:
                     raise InvalidEvidenceUploadError(
                         "animated image evidence is not accepted"
                     )
@@ -283,7 +288,7 @@ def _verify_image_decode(data: bytes, media_type: str, width: int, height: int) 
             # verify() deliberately invalidates the decoder. Reopen and load every
             # pixel so header-valid truncated streams cannot pass ingestion.
             with Image.open(BytesIO(data)) as image:
-                if image.format != expected_format or image.size != (width, height):
+                if image.format not in formats or image.size != (width, height):
                     raise InvalidEvidenceUploadError(
                         "image decoder metadata does not match the raster header"
                     )
@@ -615,7 +620,10 @@ async def upload_evidence(
         if finding is None:
             (await store.create_many([stored.artifact, evidence]))
         else:
-            async with store.transaction() as transaction:
+            # Read the finding again under the write lock: decoding the file
+            # took a while, and another upload or edit may have changed it.
+            async with store.transaction(immediate=True) as transaction:
+                finding = await transaction.get_locked(Finding, finding.id)
                 (await transaction.add_all([stored.artifact, evidence]))
                 (
                     await transaction.update(

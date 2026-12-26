@@ -63,6 +63,8 @@ class EngagementExportService:
         self.command = command
         self.environment = environment
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # The project each running export belongs to.
+        self._projects: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -81,7 +83,7 @@ class EngagementExportService:
         async with self._lock:
             for export in restart:
                 if export.id not in self._tasks:
-                    self._start(export.id)
+                    self._start(export)
 
     async def shutdown(self) -> None:
         """Stop running helpers; the next worker starts their exports again."""
@@ -118,7 +120,7 @@ class EngagementExportService:
                     excluded_entity_kinds=sorted(EXCLUDED_ENTITY_KINDS),
                 )
             )
-            self._start(export.id)
+            self._start(export)
             return export
 
     async def get(self, engagement_id: str, export_id: str) -> EngagementExport:
@@ -160,7 +162,9 @@ class EngagementExportService:
             expected_revision=export.revision,
         )
 
-    async def file(self, engagement_id: str, export_id: str) -> tuple[EngagementExport, Path]:
+    async def file(
+        self, engagement_id: str, export_id: str
+    ) -> tuple[EngagementExport, Path]:
         export = await self.get(engagement_id, export_id)
         if export.status != EngagementExportStatus.READY or not export.file_name:
             raise ExportUnavailable("This bundle is not ready to download.")
@@ -170,6 +174,26 @@ class EngagementExportService:
                 "This bundle's file is no longer on the Core host. Export again."
             )
         return export, path
+
+    async def stop_project(self, engagement_id: str) -> None:
+        """Stop a deleted project's running export and remove what it wrote.
+
+        A finished bundle stays on disk: it may be the only copy left.
+        """
+
+        async with self._lock:
+            tasks = [
+                self._tasks.pop(export_id)
+                for export_id, owner in list(self._projects.items())
+                if owner == engagement_id and export_id in self._tasks
+            ]
+            for export_id, owner in list(self._projects.items()):
+                if owner == engagement_id:
+                    self._projects.pop(export_id)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.to_thread(self._sweep_partial, engagement_id)
 
     # -- running -----------------------------------------------------------
     async def _active(self, engagement_id: str) -> EngagementExport | None:
@@ -181,9 +205,10 @@ class EngagementExportService:
             return export
         return None
 
-    def _start(self, export_id: str) -> None:
+    def _start(self, export: EngagementExport) -> None:
         if self._closed:
             return
+        export_id = export.id
         task = create_diagnostic_task(
             self._run(export_id),
             feature="reports",
@@ -192,10 +217,12 @@ class EngagementExportService:
             name=f"engagement-export-{export_id}",
         )
         self._tasks[export_id] = task
+        self._projects[export_id] = export.engagement_id
 
         def forget(finished: asyncio.Task[None]) -> None:
             if self._tasks.get(export_id) is finished:
                 self._tasks.pop(export_id, None)
+                self._projects.pop(export_id, None)
 
         task.add_done_callback(async_done_callback(forget))
 

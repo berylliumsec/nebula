@@ -282,3 +282,53 @@ async def test_search_rejects_a_cursor_that_is_not_a_page_offset(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def _assert_words_match_literally(store: NebulaStore) -> None:
+    project = await store.create(Engagement(name="Lab"))
+    await store.create_many(
+        [
+            Asset(engagement_id=project.id, name=name)
+            for name in ("CORP\\admin", "db_01", "dbx01", "100% load", "1001 load")
+        ]
+    )
+    client = TestClient(create_app(store, auth_token="test-token"))
+    for query, name in [
+        ("corp\\admin", "CORP\\admin"),
+        ("db_01", "db_01"),
+        ("100%", "100% load"),
+    ]:
+        found = await client.get(
+            "/api/v1/search",
+            params={"query": query, "scope": "all"},
+            headers=_auth(),
+        )
+        assert [item["label"] for item in found.json()["items"]] == [name], query
+
+
+async def test_search_words_are_not_patterns(tmp_path):
+    await _assert_words_match_literally(NebulaStore(tmp_path / "search.db"))
+
+
+async def test_search_words_are_not_patterns_on_postgresql(postgresql_store):
+    await _assert_words_match_literally(postgresql_store)
+
+
+async def test_the_exact_name_is_found_among_thousands_of_matches(tmp_path):
+    store = NebulaStore(tmp_path / "search.db")
+    project = await store.create(Engagement(name="Lab"))
+    for start in range(0, 2100, 300):
+        await store.create_many(
+            [
+                Asset(engagement_id=project.id, name=f"gateway-{start + index}.test")
+                for index in range(300)
+            ]
+        )
+    await store.create(Asset(engagement_id=project.id, name="Gateway"))
+    client = TestClient(create_app(store, auth_token="test-token"))
+    found = await client.get(
+        "/api/v1/search",
+        params={"query": "gateway", "scope": "all", "limit": 3},
+        headers=_auth(),
+    )
+    assert found.json()["items"][0]["label"] == "Gateway"

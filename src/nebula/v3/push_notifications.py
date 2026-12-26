@@ -333,6 +333,9 @@ class PassResult:
     sent: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
+    # Sends that failed for a reason that passes: no network, or Apple's own
+    # outage. They do not use up an alert's attempts.
+    unavailable: int = 0
 
 
 class ButlerPushDispatcher:
@@ -469,6 +472,8 @@ class ButlerPushDispatcher:
             result.failed += 1
             result.errors.append(error.reason)
             changes["last_error"] = f"Apple refused the alert: {error.reason}"[:500]
+            if error.status_code == 429 or error.status_code >= 500:
+                result.unavailable += 1
             if error.reason in DEAD_TOKEN_REASONS or error.status_code == 410:
                 changes["unregistered_at"] = now
             if error.reason == "ExpiredProviderToken" and isinstance(
@@ -485,6 +490,7 @@ class ButlerPushDispatcher:
             )
             result.failed += 1
             result.errors.append("Apple's push service could not be reached.")
+            result.unavailable += 1
             changes["last_error"] = "Apple's push service could not be reached."
         try:
             await self.store.update(PushDevice, device.id, changes)
@@ -582,7 +588,7 @@ class ButlerPushDispatcher:
             if item.id not in deliveries
             or (
                 deliveries[item.id].notified_at is None
-                and deliveries[item.id].delivery == "alert"
+                and deliveries[item.id].delivery in ("alert", "summary")
                 and deliveries[item.id].attempts < MAX_ATTEMPTS
             )
         ]
@@ -598,16 +604,24 @@ class ButlerPushDispatcher:
         if len(due) > GROUP_THRESHOLD:
             alert = grouped_alert(due, names)
             delivered = False
+            unavailable = result.unavailable
             for device in devices:
                 delivered = await self._send(sender, device, alert, result) or delivered
             for incident in due:
-                await self._claim(incident, "summary", notified=delivered)
+                await self._claim(
+                    incident,
+                    "summary",
+                    notified=delivered,
+                    existing=deliveries.get(incident.id),
+                    counted=result.unavailable == unavailable,
+                )
         else:
             for incident in due:
                 alert = incident_alert(
                     incident, names.get(incident.engagement_id, "A project")
                 )
                 delivered = False
+                unavailable = result.unavailable
                 for device in devices:
                     delivered = (
                         await self._send(sender, device, alert, result) or delivered
@@ -617,6 +631,7 @@ class ButlerPushDispatcher:
                     "alert",
                     notified=delivered,
                     existing=deliveries.get(incident.id),
+                    counted=result.unavailable == unavailable,
                 )
         await self._record_setting_error(settings, self._config_error(result))
         return True
@@ -646,7 +661,10 @@ class ButlerPushDispatcher:
         *,
         notified: bool,
         existing: PushIncidentDelivery | None = None,
+        counted: bool = True,
     ) -> None:
+        """Record this episode; ``counted`` uses one of the alert's attempts."""
+
         now = utc_now()
         if existing is not None:
             await self.store.update(
@@ -654,7 +672,7 @@ class ButlerPushDispatcher:
                 existing.id,
                 {
                     "notified_at": now if notified else None,
-                    "attempts": existing.attempts + 1,
+                    "attempts": existing.attempts + int(counted),
                     "delivery": delivery,
                 },
             )
@@ -667,7 +685,7 @@ class ButlerPushDispatcher:
                     engagement_id=incident.engagement_id,
                     notified_at=now if notified else None,
                     delivery=delivery,
-                    attempts=1 if delivery in ("alert", "summary") else 0,
+                    attempts=int(counted and delivery in ("alert", "summary")),
                 )
             )
         except ConflictError:
