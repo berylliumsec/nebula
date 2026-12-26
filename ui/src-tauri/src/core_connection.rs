@@ -12,10 +12,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::{
-    diagnostics::DiagnosticsState,
-    sidecar::{BackendSession, BackendState, start_local_backend},
-};
+use crate::sidecar::{BackendSession, connect_local_backend};
 
 const CONFIG_NAME: &str = "core-connection.json";
 const TOKEN_SERVICE: &str = "io.berylliumsec.nebula.remote-core";
@@ -301,12 +298,15 @@ pub(crate) fn desktop_device_id(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub(crate) fn resolve_backend_connection(
-    app: AppHandle,
-    state: tauri::State<'_, BackendState>,
-    diagnostics: tauri::State<'_, DiagnosticsState>,
-) -> Result<BackendSession, String> {
-    let stored = read(&config_path(&app)?)?;
+pub(crate) async fn resolve_backend_connection(app: AppHandle) -> Result<BackendSession, String> {
+    tauri::async_runtime::spawn_blocking(move || resolve_connection(&app))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Blocks on the credential vault or a starting Core.
+fn resolve_connection(app: &AppHandle) -> Result<BackendSession, String> {
+    let stored = read(&config_path(app)?)?;
     if let Some(stored) = stored.filter(|stored| stored.mode == "remote") {
         let endpoint = stored.endpoint.ok_or_else(|| {
             "remote Core endpoint is missing; choose Local Core or configure a remote endpoint"
@@ -325,7 +325,7 @@ pub(crate) fn resolve_backend_connection(
             source: "remote",
         });
     }
-    start_local_backend(app, state, diagnostics)
+    connect_local_backend(app)
 }
 
 #[cfg(test)]

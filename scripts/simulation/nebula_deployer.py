@@ -5501,7 +5501,9 @@ def deployment_cleanup(
     removed_paths = {item["path"] for item in result["removed"]}
     record = state()
     for field in ("rollback_backup", "initial_backup", "post_state"):
-        if record.get(field) in removed_paths:
+        # The plan names resolved paths; the record keeps the configured ones.
+        saved = record.get(field)
+        if isinstance(saved, str) and os.path.realpath(saved) in removed_paths:
             record.pop(field)
     record["artifact_cleanup"] = {
         "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),

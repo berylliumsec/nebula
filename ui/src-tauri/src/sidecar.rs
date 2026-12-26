@@ -52,6 +52,8 @@ const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
     "COHERE_API_KEY",
     "CONTAINER_HOST",
     "CREDENTIALS_DIRECTORY",
+    // Core reaches the operating-system keyring over the session bus on Linux.
+    "DBUS_SESSION_BUS_ADDRESS",
     "DEEPSEEK_API_KEY",
     "DOCKER_HOST",
     "DISPLAY",
@@ -156,6 +158,9 @@ struct ManagedBackend {
 #[derive(Default)]
 pub(crate) struct BackendState {
     process: Mutex<Option<ManagedBackend>>,
+    /// Held while Core starts or stops, which can take minutes. `process` never
+    /// is: the window's own thread reads it.
+    changing: Mutex<()>,
     operator_stopped: AtomicBool,
 }
 
@@ -171,6 +176,23 @@ impl BackendState {
         let health = request_authenticated_health(managed.port, &managed.session.token, HEALTH_IO_TIMEOUT)?;
         verify_health(&health)?;
         Ok(managed.session.clone())
+    }
+
+    fn connect(
+        &self,
+        launch: impl FnOnce() -> Result<ManagedBackend, String>,
+    ) -> Result<BackendSession, String> {
+        const STOPPED: &str = "Core is shut down. Reopen the desktop to start it again.";
+        if self.operator_stopped.load(Ordering::Acquire) { return Err(STOPPED.into()); }
+        if let Ok(session) = self.active_session() { return Ok(session); }
+        let _changing = self.changing.lock().map_err(|_| "Core connection is unavailable")?;
+        if self.operator_stopped.load(Ordering::Acquire) { return Err(STOPPED.into()); }
+        // A concurrent request may have connected while this one waited.
+        if let Ok(session) = self.active_session() { return Ok(session); }
+        let managed = launch()?;
+        let result = managed.session.clone();
+        *self.process.lock().map_err(|_| "Core connection is unavailable")? = Some(managed);
+        Ok(result)
     }
 }
 
@@ -820,21 +842,15 @@ pub(crate) fn self_test_local_backend(app: &AppHandle) -> Result<(), String> {
     launch(app).map(|_| ())
 }
 
+/// Blocks until Core answers: call it off the window's thread.
+pub(crate) fn connect_local_backend(app: &AppHandle) -> Result<BackendSession, String> {
+    app.state::<BackendState>().connect(|| launch(app))
+}
+
 #[tauri::command]
-pub(crate) fn start_local_backend(app: AppHandle, state: State<'_, BackendState>,
-    _diagnostics: State<'_, DiagnosticsState>) -> Result<BackendSession, String> {
-    if state.operator_stopped.load(Ordering::Acquire) {
-        return Err("Core is shut down. Reopen the desktop to start it again.".into());
-    }
-    if let Ok(session) = state.active_session() { return Ok(session); }
-    let mut current = state.process.lock().map_err(|_| "Core connection is unavailable")?;
-    if state.operator_stopped.load(Ordering::Acquire) {
-        return Err("Core is shut down. Reopen the desktop to start it again.".into());
-    }
-    let managed = launch(&app)?;
-    let result = managed.session.clone();
-    *current = Some(managed);
-    Ok(result)
+pub(crate) async fn start_local_backend(app: AppHandle) -> Result<BackendSession, String> {
+    tauri::async_runtime::spawn_blocking(move || connect_local_backend(&app))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -847,7 +863,7 @@ pub(crate) fn backend_status(state: State<'_, BackendState>,
 }
 
 #[tauri::command]
-pub(crate) async fn stop_local_backend(_app: AppHandle, state: State<'_, BackendState>,
+pub(crate) async fn stop_local_backend(app: AppHandle, state: State<'_, BackendState>,
     _diagnostics: State<'_, DiagnosticsState>) -> Result<(), String> {
     let data_dir = state.process.lock().map_err(|_| "Core connection is unavailable")?
         .as_ref().ok_or("No local Core connection is active")?.data_dir.clone();
@@ -856,6 +872,8 @@ pub(crate) async fn stop_local_backend(_app: AppHandle, state: State<'_, Backend
         return Err("Core shutdown is already pending or complete.".into());
     }
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<BackendState>();
+        let _changing = state.changing.lock().map_err(|_| "Core connection is unavailable")?;
         let output = Command::new(executable).arg("runtime-stop").arg("--data-dir")
             .arg(data_dir).stdin(Stdio::null()).output()
             .map_err(|error| format!("Cannot request Core shutdown: {error}"))?;
@@ -882,6 +900,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn core_receives_the_session_bus_its_keyring_needs() {
+        assert!(SIDECAR_ENV_ALLOWLIST.contains(&"DBUS_SESSION_BUS_ADDRESS"));
+    }
+
+    #[test]
+    fn a_slow_start_leaves_the_connection_state_readable() {
+        let state = BackendState::default();
+        let connected = state.connect(|| {
+            // The window's thread takes this lock for status, downloads and exit.
+            assert!(state.process.try_lock().is_ok());
+            assert!(state.changing.try_lock().is_err());
+            Ok(ManagedBackend {
+                port: 1,
+                data_dir: PathBuf::new(),
+                session: BackendSession {
+                    endpoint: "http://127.0.0.1:1/api/v1".into(),
+                    token: "synthetic".into(),
+                    protocol: SIDECAR_PROTOCOL,
+                    source: "local",
+                },
+            })
+        });
+        assert_eq!(connected.expect("Core should connect").token, "synthetic");
+        assert!(state.process.lock().unwrap().is_some());
+        state.operator_stopped.store(true, Ordering::Release);
+        assert!(state.connect(|| Err("must not launch".into())).unwrap_err().contains("shut down"));
+    }
 
     #[test]
     fn ipc_tokens_have_256_bits_of_url_safe_entropy() {

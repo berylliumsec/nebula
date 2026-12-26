@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import os
@@ -151,6 +152,28 @@ def test_paths_a_running_process_uses_are_never_deleted(tmp_path: Path):
     assert plan[("release", OLD)].reason == "in use by a running process"
     assert plan[("release", OLD)].pids == [4242]
     assert plan[("candidate", NEW)].pids == [77]
+
+
+def test_a_symlinked_parent_does_not_hide_what_is_in_use(tmp_path: Path):
+    real = _roots(tmp_path / "disk/nebula")
+    (tmp_path / "srv").symlink_to(tmp_path / "disk")
+    _tree(real.releases / OLD)
+    _tree(real.releases / STALE)
+    (real.backups / "pre-1").mkdir()
+    requested = tmp_path / "srv/nebula/rollback-backups/pre-1"
+
+    plan = _plan(
+        _roots(tmp_path / "srv/nebula"),
+        keep_versions={},
+        snapshots=True,
+        keep_snapshots=(requested,),
+        # /proc names the resolved path.
+        references={str(real.releases / OLD / "dist/nebula-core"): {41}},
+    )
+
+    assert plan[("release", OLD)].reason == "in use by a running process"
+    assert plan[("release", STALE)].action == "delete"
+    assert plan[("snapshot", "pre-1")].action == "keep"
 
 
 def test_mount_points_need_review(tmp_path: Path):
@@ -322,6 +345,26 @@ def test_prune_is_a_dry_run_until_delete(deployer_host, monkeypatch):
     }
     receipts = list((deployer_host.root / "records").iterdir())
     assert json.loads(receipts[0].read_text())["bytes_removed"] > 0
+
+
+def test_a_snapshot_removed_through_a_symlink_leaves_the_record(
+    deployer_host, tmp_path, monkeypatch
+):
+    snapshot = deployer_host.backups / "pre-1"
+    snapshot.mkdir()
+    linked = tmp_path / "linked-backups"
+    linked.symlink_to(deployer_host.backups)
+    monkeypatch.setattr(
+        deployer,
+        "cleanup_roots",
+        lambda: dataclasses.replace(deployer_host, backups=linked),
+    )
+    deployer.atomic_json(deployer.STATE, {"rollback_backup": str(linked / "pre-1")})
+
+    deployer.deployment_cleanup(snapshots=True)
+
+    assert not snapshot.exists()
+    assert "rollback_backup" not in deployer.state()
 
 
 def test_unreadable_deployment_status_keeps_every_release(deployer_host, monkeypatch):

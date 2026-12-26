@@ -115,6 +115,9 @@ def build(payload: dict) -> dict[str, tuple[int, int | None]]:
             outputs = [value for value in (output, previous_output) if value]
             output = min(outputs) if outputs else None
         limits[key] = (window, output)
+    if not limits:
+        # An error page or changed format must not erase the committed table.
+        raise SystemExit("the catalog lists no usable models; the table is unchanged")
     limits.update(FIRST_PARTY_OVERRIDES)
     return dict(sorted(limits.items()))
 

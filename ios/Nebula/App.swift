@@ -153,6 +153,9 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var connecting = false
     /// A tapped notification's Butler path, held while the first page load is pending.
     private var pendingButlerPath: String?
+    /// A pairing link opened while the app is still connecting to its server.
+    /// It holds a one-time secret, so it stays in memory only.
+    private var pendingPairing: URL?
 
     /// Where the page is loaded from: the bundled UI, or the server itself when the
     /// bundle is missing or the loopback port could not be opened.
@@ -301,19 +304,18 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
             (presentedViewController ?? self).present(alert, animated: true)
             return
         }
-        // Load each one-time offer in a fresh web document.
         // The one-time secret is never written to native preferences.
-        webView.stopLoading()
+        pendingPairing = url
         offline.isHidden = true
-        var document = URLComponents(url: pageOrigin ?? url, resolvingAgainstBaseURL: false)!
-        document.path = "/"
-        document.fragment = url.fragment
-        document.queryItems = [URLQueryItem(name: "pairing_attempt", value: UUID().uuidString)]
-        webView.load(URLRequest(url: document.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
+        // Still connecting: the first page load picks it up.
+        guard !connecting else { return }
+        webView.stopLoading()
+        load(landing(pageOrigin ?? url))
     }
 
     private func connect(_ url: URL) {
         webView.stopLoading()
+        if let link = pendingPairing, !ServerAddress.sameOrigin(link, url) { pendingPairing = nil }
         server = url
         // Keep the operator's choice through a relaunch, even while the page is
         // still loading or the server is temporarily unreachable. The history
@@ -328,14 +330,22 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self.localReady = ready
             guard ready else { self.connecting = false; self.load(self.landing(url)); return }
             self.copyPairing(from: url) {
+                // A newer server choice is still connecting and loads the page itself.
+                guard self.server == url else { return }
                 self.connecting = false
                 self.load(self.landing(LocalUIServer.origin))
             }
         }
     }
 
-    /// The page's root, or the Butler item a tapped notification asked for.
+    /// The page's root, a waiting pairing link, or the Butler item a tapped
+    /// notification asked for. Pairing comes first: Butler needs it.
     private func landing(_ origin: URL) -> URL {
+        if let link = pendingPairing {
+            pendingPairing = nil
+            pendingButlerPath = nil
+            return ServerAddress.pairingPage(link, on: origin, attempt: UUID().uuidString) ?? origin
+        }
         guard let path = pendingButlerPath, var target = URLComponents(url: origin, resolvingAgainstBaseURL: false) else { return origin }
         pendingButlerPath = nil
         let parts = URLComponents(string: path)

@@ -134,6 +134,7 @@ def seed(root, artifacts, calls):
 async def measure(root, label):
     path = root / ("restored.db" if label == "after" else "nebula.db")
     store = NebulaStore(Database(path, bootstrap=False))
+    await store.database.initialize()
     queries = {}
 
     def capture(conn, cursor, statement, parameters, context, executemany):
@@ -142,16 +143,19 @@ async def measure(root, label):
             and "FROM entities" in statement
             and statement not in queries
         ):
-            queries[statement] = {
-                "sql": statement,
-                "parameters": parameters,
-                "plan": cursor.connection.execute(
-                    "EXPLAIN QUERY PLAN " + statement, parameters
-                ).fetchall(),
-            }
+            queries[statement] = {"sql": statement, "parameters": parameters}
 
     event.listen(store.database.engine.sync_engine, "before_cursor_execute", capture)
     report = {}
+
+    async def recovery_candidates():
+        return [
+            item
+            async for item in store.iter_readable_entities(
+                ToolCall, {"status": "approved", "origin": "chat"}
+            )
+        ]
+
     operations = {
         "artifact_hit": lambda: store.list_tool_call_artifacts(
             "bench-project", "needle"
@@ -159,11 +163,7 @@ async def measure(root, label):
         "artifact_miss": lambda: store.list_tool_call_artifacts(
             "bench-project", "missing"
         ),
-        "recovery_candidates": lambda: list(
-            store.iter_readable_entities(
-                ToolCall, {"status": "approved", "origin": "chat"}
-            )
-        ),
+        "recovery_candidates": recovery_candidates,
         "recovery_pass": ChatService(store).reconcile_stale_approved_tool_calls,
         "project_list": lambda: store.list_entities(
             Artifact, engagement_id="bench-project", limit=1000
@@ -174,13 +174,18 @@ async def measure(root, label):
             durations = []
             for _ in range(5):
                 started = time.perf_counter()
-                result = operation()
+                result = await operation()
                 durations.append((time.perf_counter() - started) * 1000)
             report[name] = {
                 "samples_ms": durations,
                 "median_ms": statistics.median(durations),
                 "rows": len(result),
             }
+        with closing(sqlite3.connect(path)) as connection:
+            for query in queries.values():
+                query["plan"] = connection.execute(
+                    "EXPLAIN QUERY PLAN " + query["sql"], query["parameters"]
+                ).fetchall()
         report["queries"] = list(queries.values())
         report["code_root"] = database_module.__file__
         if label == "after":
@@ -253,6 +258,7 @@ async def rehearse(root):
     started = time.perf_counter()
     try:
         database = Database(restored)
+        await database.initialize()
         seconds = time.perf_counter() - started
         (await database.dispose())
     finally:

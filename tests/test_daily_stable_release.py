@@ -63,6 +63,26 @@ def test_transient_github_read_error_retries_without_repeating_mutations() -> No
     assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
 
 
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "error connecting to api.github.com\ncheck your internet connection",
+        'Get "https://api.github.com/x": dial tcp: lookup api.github.com: i/o timeout',
+        'Get "https://api.github.com/x": net/http: TLS handshake timeout',
+        "read tcp 10.0.0.1:4->10.0.0.2:443: read: connection reset by peer",
+        'Get "https://api.github.com/x": unexpected EOF',
+    ],
+)
+def test_github_read_retries_when_no_response_arrived(detail) -> None:
+    with (
+        patch.object(
+            daily, "run", side_effect=[RuntimeError(f"gh api failed: {detail}"), "{}"]
+        ),
+        patch.object(daily.time, "sleep"),
+    ):
+        assert daily.gh_json("repos/example/nebula/releases") == {}
+
+
 def test_nonretryable_github_read_error_stops_immediately() -> None:
     with (
         patch.object(
@@ -191,12 +211,16 @@ def release_driver(tmp_path, monkeypatch):
     monkeypatch.setattr(daily, "MAIN_SHA", "b" * 40)
     monkeypatch.setenv("GH_TOKEN", "fixture-actions-token")
     monkeypatch.setenv("NEBULA_RELEASE_APP_PRIVATE_KEY", "fixture-private-key")
-    previous = {"tag_name": "nebula-v3.0.0-beta.3"}
+    previous = {
+        "tag_name": "nebula-v3.0.0-beta.3",
+        "published_at": "2026-11-01T09:00:00Z",
+    }
     commands = []
     state = {
         "source": "a" * 40,
         "advanced": False,
         "app_error": None,
+        "updater_runs": ["failure", "success"],
     }
     calls = []
 
@@ -232,6 +256,13 @@ def release_driver(tmp_path, monkeypatch):
         return ""
 
     def api(endpoint, **_kwargs):
+        if "/publish-updater-manifest.yml/runs?created=" in endpoint:
+            assert "created=%3E%3D2026-11-01T09%3A00%3A00Z" in endpoint
+            return {
+                "workflow_runs": [
+                    {"conclusion": conclusion} for conclusion in state["updater_runs"]
+                ]
+            }
         return {"sha": ("d" if state["advanced"] else "b") * 40}
 
     @contextmanager
@@ -286,6 +317,26 @@ def test_no_new_source_commits_skip_without_tests_or_tags(release_driver):
     release_driver.state["source"] = "b" * 40
     daily.main()
     assert_no_release_mutations(release_driver)
+
+
+def test_rerun_leaves_an_unfinished_updater_run_alone(release_driver):
+    release_driver.state.update(source="b" * 40, updater_runs=[None])
+    daily.main()
+    assert_no_release_mutations(release_driver)
+
+
+@pytest.mark.parametrize("runs", [[], ["failure", "cancelled"]])
+def test_rerun_finishes_a_release_published_without_its_updater(release_driver, runs):
+    release_driver.state.update(source="b" * 40, updater_runs=runs)
+    daily.main()
+    privileged = [
+        args
+        for args, kwargs in release_driver.calls
+        if kwargs.get("release_permission")
+    ]
+    assert [args[3] for args in privileged] == ["publish-updater-manifest.yml"]
+    assert privileged[0][-1] == "release_tag=nebula-v3.0.0-beta.3"
+    release_driver.wait.assert_called_once()
 
 
 def test_advancing_main_stops_before_tagging(release_driver):

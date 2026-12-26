@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
-"""Check an Apple notarization submission using credentials from 1Password."""
+"""Check an Apple notarization submission using credentials from 1Password.
+
+Exits 0 only when Apple accepted the submission, 2 while it is in progress and
+1 for every other result.
+"""
 
 from __future__ import annotations
 
 import argparse
+import fcntl
+import json
+import os
 import platform
+import pty
 import re
+import select
 import shutil
 import subprocess
 import sys
+import termios
+import threading
+import time
 
 
 SUBMISSION_ID = re.compile(
@@ -16,6 +28,8 @@ SUBMISSION_ID = re.compile(
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 TEAM_ID = re.compile(r"^[A-Z0-9]{10}$")
+PROMPT_SECONDS = 30
+QUERY_SECONDS = 300
 
 
 def parser() -> argparse.ArgumentParser:
@@ -83,6 +97,78 @@ def references(arguments: argparse.Namespace) -> tuple[str, str, str]:
     return explicit
 
 
+def _own_terminal() -> None:
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def _read_terminal(terminal: int, received: list[bytes]) -> None:
+    while True:
+        try:
+            data = os.read(terminal, 4096)
+        except OSError:  # The command closed its terminal.
+            return
+        if not data:
+            return
+        received.append(data)
+
+
+def run_with_password(command: list[str], password: str) -> tuple[int, str, str]:
+    """Run ``command`` and answer its secure password prompt.
+
+    Every local user can read process arguments. Without ``--password``
+    notarytool asks on its terminal, so it gets a private one here. Returns
+    the exit code, the output and what it wrote to the terminal afterwards.
+    """
+    terminal, child_terminal = pty.openpty()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=child_terminal,
+            stdout=subprocess.PIPE,
+            stderr=child_terminal,
+            text=True,
+            start_new_session=True,
+            preexec_fn=_own_terminal,
+        )
+    finally:
+        os.close(child_terminal)
+    try:
+        prompt = ""
+        deadline = time.monotonic() + PROMPT_SECONDS
+        while "password" not in prompt.lower():
+            ready, _, _ = select.select(
+                [terminal], [], [], max(0, deadline - time.monotonic())
+            )
+            try:
+                data = os.read(terminal, 4096) if ready else b""
+            except OSError:  # The command closed its terminal.
+                data = b""
+            if not data:
+                detail = prompt.strip() or "it printed nothing"
+                fail(f"notarytool did not ask for the password: {detail}")
+            prompt += data.decode(errors="replace")
+        os.write(terminal, password.encode() + b"\n")
+        # Errors go to the terminal, and an unread one can keep it from exiting.
+        received: list[bytes] = []
+        reader = threading.Thread(
+            target=_read_terminal, args=(terminal, received), daemon=True
+        )
+        reader.start()
+        try:
+            output, _ = process.communicate(timeout=QUERY_SECONDS)
+        except subprocess.TimeoutExpired:
+            fail("notarytool did not answer in time")
+        reader.join(timeout=5)
+        messages = b"".join(received).decode(errors="replace").replace("\r\n", "\n")
+        # A terminal that still echoed would repeat the password.
+        return process.returncode, output, messages.replace(password, "[REDACTED]")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(terminal)
+
+
 def main() -> int:
     arguments = parser().parse_args()
 
@@ -102,7 +188,7 @@ def main() -> int:
     if not TEAM_ID.fullmatch(team_id):
         fail("APPLE_TEAM_ID must be exactly 10 uppercase letters or digits")
 
-    completed = subprocess.run(
+    returncode, output, messages = run_with_password(
         [
             "xcrun",
             "notarytool",
@@ -110,14 +196,26 @@ def main() -> int:
             arguments.submission_id,
             "--apple-id",
             apple_id,
-            "--password",
-            apple_password,
             "--team-id",
             team_id,
+            "--output-format",
+            "json",
         ],
-        check=False,
+        apple_password,
     )
-    return completed.returncode
+    print(output.strip())
+    if messages.strip():
+        print(messages.strip(), file=sys.stderr)
+    if returncode:
+        return returncode
+    try:
+        status = json.loads(output)["status"]
+    except (ValueError, KeyError, TypeError):
+        fail("notarytool returned no submission status")
+    if status == "Accepted":
+        return 0
+    print(f"Apple notarization is not accepted: {status}", file=sys.stderr)
+    return 2 if status == "In Progress" else 1
 
 
 if __name__ == "__main__":
