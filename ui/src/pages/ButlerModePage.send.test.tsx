@@ -535,3 +535,24 @@ it("reports Core unavailable only when it is offline, not while the page connect
   mount();
   expect(screen.getByRole("alert")).toHaveTextContent("Core is unavailable");
 });
+
+it("keeps an unsaved queue edit out of another thread", async () => {
+  const thread = (id: string, title: string) => ({ session_id: id, title, project, state: "working", turn_id: `turn-${id}`, updated_at: "2026-12-25T10:00:00Z" });
+  const alphaQueue = { revision: 1, paused: false, items: [{ id: "i1", key: "k1", status: "queued", request: { messages: [{ role: "user", content: "Check the parser" }] } }] };
+  const normal = requestIfChanged.getMockImplementation()!;
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [thread("thread-a", "Alpha"), thread("thread-b", "Beta")] }, etag: '"t"' };
+    if (path.includes("/queue")) return { value: path.includes("thread-a") ? alphaQueue : { revision: 0, paused: false, items: [] }, etag: `"q-${path}"` };
+    return normal(path);
+  });
+  mount();
+  await userEvent.click(await screen.findByRole("button", { name: /Alpha/ }));
+  await userEvent.click(await screen.findByLabelText("Edit queued message 1"));
+  await userEvent.type(screen.getByLabelText("Edit queued text"), " again");
+  await userEvent.click(screen.getAllByRole("button", { name: /Beta/ })[0]);
+  await waitFor(() => expect(requestIfChanged.mock.calls.some(([path]) => String(path).includes("thread-b") && String(path).includes("/queue"))).toBe(true));
+  await act(async () => { await new Promise((done) => setTimeout(done, 200)); });
+  // The message is still queued in Alpha, so Beta must not say that it left the queue.
+  expect(screen.queryByText(/left the queue/)).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Edit queued text")).not.toBeInTheDocument();
+}, 20000);
