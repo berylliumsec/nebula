@@ -523,3 +523,67 @@ async def test_provider_turn_reports_its_last_progress(tmp_path: Path):
     state = await session_state(store, await store.get(ChatSession, "session"))
     assert state["turn_id"] == turn.id
     assert state["last_progress_at"] == turn.updated_at.isoformat()
+
+
+async def test_a_wait_parked_in_the_last_minutes_wakes_once_at_the_goal_limit(
+    tmp_path: Path,
+) -> None:
+    """Neither reminder is left to cross, so the limit itself ends the wait.
+
+    The model hears it once: waiting on the same subagent again parks the turn
+    until the subagent reports, instead of asking the model on every pass.
+    """
+
+    wait = {"subagent_ids": None, "mode": None}
+    provider, store, chat, parent_id, record = await _parked_parent(
+        tmp_path,
+        [_call(f"again-{index}", "wait_subagents", **wait) for index in range(4)],
+    )
+    parent = await store.get(ChatTurn, parent_id)
+    budget = 30 * 60
+    parent = await store.update(
+        ChatTurn, parent_id, {"goal_id": "goal"}, expected_revision=parent.revision
+    )
+    await store.create(
+        ChatGoal(
+            id="goal",
+            engagement_id=parent.engagement_id,
+            session_id=parent.session_id,
+            objective="Scan the hosts.",
+            completion_criteria=["Every host is scanned."],
+            status=ChatGoalStatus.RUNNING,
+            time_budget_seconds=budget,
+            # The wait began half a second of active time before the limit.
+            active_since=parent.updated_at - timedelta(seconds=budget - 0.5),
+        )
+    )
+    asked = len(provider.parent_requests)
+    await chat.recovery_tick()
+    assert len(provider.parent_requests) == asked
+    await asyncio.sleep(0.6)
+
+    async def parked_again() -> bool:
+        turn = await store.get(ChatTurn, parent_id)
+        return (
+            turn.status == ChatTurnStatus.WAITING_CALLBACK
+            and turn.execution_claim_id is None
+            and not chat.has_active_provider_turn(parent_id)
+        )
+
+    for _ in range(3):
+        await chat.recovery_tick()
+        await _until(parked_again)
+
+    assert len(provider.parent_requests) == asked + 1
+    assert "active-time limit has passed" in (
+        provider.parent_requests[-1].instructions or ""
+    )
+    first, second = [
+        item
+        for item in await _history(store, await store.get(ChatTurn, parent_id))
+        if item["name"] == "wait_subagents"
+    ]
+    assert json.loads(first["provider_result"])["goal_time_reminder"] is True
+    assert second["status"] == "waiting_callback"
+    provider.child_gate.set()
+    await chat.shutdown()
