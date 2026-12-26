@@ -68,7 +68,8 @@
         "ui/src/pages/SessionsPage.tsx::setChatSessionArchived",
         "ui/src/pages/chatBulkActions.ts::listChatSessions",
         "ui/src/pages/chatBulkActions.ts::setChatSessionArchived",
-        "ui/src/pages/ButlerModePage.tsx::setChatSessionArchived"
+        "ui/src/pages/ButlerModePage.tsx::setChatSessionArchived",
+        "ui/src/api/butlerBoard.ts::setChatSessionArchived"
       ],
       "core_owner": "ChatService and chat session metadata",
       "butler": {
@@ -175,7 +176,8 @@
       "id": "chat.rename",
       "entry_point": "Conversation menu: rename a saved main chat",
       "ui_calls": [
-        "ui/src/pages/SessionsPage.tsx::renameChatSession"
+        "ui/src/pages/SessionsPage.tsx::renameChatSession",
+        "ui/src/pages/ButlerModePage.tsx::renameChatSession"
       ],
       "core_owner": "ChatService and chat session revision",
       "butler": {
@@ -356,7 +358,8 @@
       "id": "work.check_in",
       "entry_point": "Work board: post a check-in or status change",
       "ui_calls": [
-        "ui/src/pages/WorkPage.tsx::request::\"POST\" `engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}/updates`"
+        "ui/src/pages/WorkPage.tsx::request::\"POST\" `engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(selectedItem.id)}/updates`",
+        "ui/src/api/butlerBoard.ts::request::\"POST\" `engagements/${encodeURIComponent(request.project.id)}/work/${encodeURIComponent(request.id)}/updates`"
       ],
       "core_owner": "WorkService, item and update store",
       "butler": {
@@ -721,7 +724,8 @@
       "ui_calls": [
         "ui/src/pages/EvidencePage.tsx::getArtifactContent",
         "ui/src/components/NebulaControlAssistant.tsx::getEvidence",
-        "ui/src/components/NebulaControlAssistant.tsx::getArtifactContent"
+        "ui/src/components/NebulaControlAssistant.tsx::getArtifactContent",
+        "ui/src/pages/EvidencePage.tsx::getEvidence"
       ],
       "core_owner": "Project Evidence and immutable Artifact store",
       "butler": {
@@ -1145,7 +1149,10 @@
         "ui/src/pages/ButlerModePage.tsx::listChatMessages",
         "ui/src/api/butlerBrief.ts::request::GET `butler/sessions/${encodeURIComponent(sessionId)}/brief?before=${before}`",
         "ui/src/api/butlerBrief.ts::requestIfChanged",
-        "ui/src/pages/ButlerChatPopup.tsx::listChatMessages"
+        "ui/src/pages/ButlerChatPopup.tsx::listChatMessages",
+        "ui/src/api/workbenchEntry.ts::getWorkbenchChat",
+        "ui/src/api/workbenchEntry.ts::listChatMessages",
+        "ui/src/components/reports/useReportButler.ts::getChatSession"
       ],
       "core_owner": "Core ControlAssistantWork and the owning chat, goal, queue, mission or Work service",
       "butler": {
@@ -1209,7 +1216,9 @@
         "ui/src/api/sessionRevision.ts::getChatSession",
         "ui/src/api/butlerBoard.ts::request::\"DELETE\" `chat-sessions/${encodeURIComponent(sessionId)}`",
         "ui/src/pages/ButlerChatBrief.tsx::getChatGoal",
-        "ui/src/pages/ButlerChatBrief.tsx::writeChatGoal"
+        "ui/src/pages/ButlerChatBrief.tsx::writeChatGoal",
+        "ui/src/components/ButlerGoalPeek.tsx::getChatGoal",
+        "ui/src/pages/SessionsPage.tsx::writeChatGoal"
       ],
       "core_owner": "Core ControlAssistantWork and the owning chat, goal, queue, mission or Work service",
       "butler": {
@@ -1274,7 +1283,8 @@
         "ui/src/components/McpServerChoices.tsx::getEngagementScope",
         "ui/src/components/NebulaControlAssistant.tsx::getChatAssistantConfig",
         "ui/src/components/NebulaControlAssistant.tsx::updateChatAssistantConfig",
-        "ui/src/pages/ButlerModePage.tsx::getChatAssistantConfig"
+        "ui/src/pages/ButlerModePage.tsx::getChatAssistantConfig",
+        "ui/src/components/reports/useReportButler.ts::getChatAssistantConfig"
       ],
       "core_owner": "Core ControlAssistantWork and the owning chat, goal, queue, mission or Work service",
       "butler": {
@@ -1402,10 +1412,8 @@
       "entry_point": "Project Work board, conversation snapshot and Butler Project Snapshot: read durable Work items, assignments and check-ins, plus summaries Butler writes for the project; the board's Stage chip reads Core's derived project stage",
       "ui_calls": [
         "ui/src/components/ProjectWorkOverview.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(current.id)}/updates`",
-        "ui/src/components/ProjectWorkOverview.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
         "ui/src/components/ProjectWorkOverview.tsx::watchWorkChanges",
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work-stage-notes`",
-        "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(item.id)}/updates`",
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(linked.item_id)}`",
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `${path}&engagement_id=${encodeURIComponent(projectId)}`",
@@ -1414,11 +1422,14 @@
         "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::watchWorkChanges",
         "ui/src/pages/WorkPage.tsx::request::GET `${target}/${encodeURIComponent(trackItemId)}`",
         "ui/src/pages/WorkPage.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(itemId)}/updates`",
-        "ui/src/pages/WorkPage.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
-        "ui/src/pages/WorkPage.tsx::request::GET `work/items?offset=${offset}&limit=${workPageSize}`",
         "ui/src/pages/WorkPage.tsx::request::GET \"work/updates\"",
         "ui/src/pages/WorkPage.tsx::watchWorkChanges",
-        "ui/src/pages/WorkPage.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work-stage-rollup`"
+        "ui/src/pages/WorkPage.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work-stage-rollup`",
+        "ui/src/projectWorkProgress.ts::request::GET `${resource}?offset=${offset}&limit=${workPageSize}`",
+        "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listApprovals",
+        "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listAssets",
+        "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listFindings",
+        "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::listRuns"
       ],
       "core_owner": "Core ControlAssistantWork and the owning chat, goal, queue, mission or Work service",
       "butler": {
@@ -1638,12 +1649,12 @@
         "ui/src/components/WorkbenchBrowser.tsx::createSecurityBrowserSession",
         "ui/src/components/WorkbenchBrowser.tsx::decideSecurityBrowserAction",
         "ui/src/components/WorkbenchBrowser.tsx::decideSecurityBrowserIntercept",
-        "ui/src/components/WorkbenchBrowser.tsx::finishSecurityBrowserAction",
+        "ui/src/components/browserActionExecutions.ts::finishSecurityBrowserAction",
         "ui/src/components/WorkbenchBrowser.tsx::finishSecurityBrowserHandoff",
         "ui/src/components/WorkbenchBrowser.tsx::getSecurityBrowserResearch",
         "ui/src/components/WorkbenchBrowser.tsx::getSecurityBrowserWorkspace",
         "ui/src/components/WorkbenchBrowser.tsx::proposeSecurityBrowserAction",
-        "ui/src/components/WorkbenchBrowser.tsx::startSecurityBrowserAction",
+        "ui/src/components/browserActionExecutions.ts::startSecurityBrowserAction",
         "ui/src/components/WorkbenchBrowser.tsx::stopSecurityBrowserAutomation",
         "ui/src/components/WorkbenchBrowser.tsx::syncSecurityBrowserSession",
         "ui/src/components/WorkbenchBrowser.tsx::updateSecurityBrowserCapture"
@@ -1966,7 +1977,8 @@
       "id": "assets.create",
       "entry_point": "Project Assets or Butler: create an inventory record or unconfirmed candidate finding",
       "ui_calls": [
-        "ui/src/state/WorkspaceContext.tsx::createAsset"
+        "ui/src/state/WorkspaceContext.tsx::createAsset",
+        "ui/src/pages/AssetsPage.tsx::countAssetServices"
       ],
       "core_owner": "Core entity validator, selected-project storage and authoritative relation service",
       "butler": {
@@ -2055,7 +2067,9 @@
         "ui/src/pages/ButlerModePage.tsx::getOrCreateControlAssistantSession",
         "ui/src/pages/ButlerModePage.tsx::streamChat",
         "ui/src/pages/ButlerModePage.tsx::getPendingChatTurn",
-        "ui/src/pages/ButlerModePage.tsx::startButlerSideChat"
+        "ui/src/pages/ButlerModePage.tsx::startButlerSideChat",
+        "ui/src/components/reports/useReportButler.ts::cancelChatTurn",
+        "ui/src/components/reports/useReportButler.ts::getControlAssistantSession"
       ],
       "core_owner": "The requesting browser owns the live composer and its private Butler session. Work actions exclude that session; internal session/stream/cancel RPCs do not let a model message or stop itself.",
       "butler": {
@@ -2118,7 +2132,8 @@
       "entry_point": "An operator expands a saved Butler check transcript",
       "ui_calls": [
         "ui/src/components/ButlerScheduledTranscript.tsx::getHarnessTurn",
-        "ui/src/components/ButlerScheduledTranscript.tsx::getHarnessTurnEvents"
+        "ui/src/components/ButlerScheduledTranscript.tsx::getHarnessTurnEvents",
+        "ui/src/components/ButlerWork.tsx::getHarnessTurnEvents"
       ],
       "core_owner": "The oversight viewer pages its own saved attempts when the operator expands them. These private check-turn RPCs are a browser projection and do not grant a model arbitrary harness-turn access.",
       "butler": {
@@ -2612,7 +2627,8 @@
         "ui/src/pages/SessionsPage.tsx::listSessionHookExecutions",
         "ui/src/pages/SessionsPage.tsx::listToolCallArtifacts",
         "ui/src/pages/SessionsPage.tsx::readToolOutput",
-        "ui/src/pages/SessionsPage.tsx::searchToolOutput"
+        "ui/src/pages/SessionsPage.tsx::searchToolOutput",
+        "ui/src/components/ButlerWork.tsx::getChatMessageReasoning"
       ],
       "core_owner": "Core visible-chat records, ToolOutputService and ExecutionService; immutable ArtifactStore identities",
       "butler": {
@@ -3322,7 +3338,8 @@
         "ui/src/components/ContainerTerminalPanel.tsx::setupStatus",
         "ui/src/diagnostics/DiagnosticsPanel.tsx::setupStatus",
         "ui/src/pages/SettingsPage.tsx::setupStatus",
-        "ui/src/state/WorkspaceContext.tsx::setupStatus"
+        "ui/src/state/WorkspaceContext.tsx::setupStatus",
+        "ui/src/pages/OverviewPage.tsx::setupStatus"
       ],
       "core_owner": "Host runtime discovery and exact Project image preparation status and operation metadata",
       "butler": {
@@ -4009,6 +4026,34 @@
       "observed_result_test": "tests/v3/test_report_templates.py::test_template_report_api_goal_context_and_proposed_edits",
       "result": "Imported templates list in Settings and New report; changes never rewrite existing reports",
       "status": "supported"
+    },
+    {
+      "id": "ui.project_view_lease",
+      "entry_point": "An operator opens a project page, or another surface that shows a project's own data",
+      "ui_calls": [
+        "ui/src/hooks/useProjectViewLease.ts::holdProjectView",
+        "ui/src/hooks/useProjectViewLease.ts::releaseProjectView"
+      ],
+      "core_owner": "Core owns the lease, its expiry and the project worker's start and retirement.",
+      "butler": {
+        "discover": "not model-callable",
+        "read": "not model-callable",
+        "change": "not model-callable"
+      },
+      "authority": "An open project page tells Core that the project is in use, so its worker starts and stays while the page is visible. The lease expires by itself, changes no project data and grants no model action.",
+      "observed_result_test": "ui/src/hooks/useProjectViewLease.test.tsx::holds the open project's lease, renews it, and releases it on leaving",
+      "result": "Core answers whether the project's worker is ready or starting; the page shows that state.",
+      "status": "supporting_transport",
+      "transport": {
+        "kind": "project_view_lease",
+        "owner": "requesting_browser",
+        "model_operation": false,
+        "workflows": [
+          "chat.start_and_read",
+          "workspace.text_files"
+        ],
+        "reason": "An open project page tells Core that the project is in use, so its worker starts and stays while the page is visible. The lease expires by itself, changes no project data and grants no model action."
+      }
     }
   ],
   "ui_api_calls": [
@@ -5217,10 +5262,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/components/ProjectWorkOverview.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
-      "count": 1
-    },
-    {
       "key": "ui/src/components/ProjectWorkOverview.tsx::watchWorkChanges",
       "count": 1
     },
@@ -5509,10 +5550,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/components/WorkbenchBrowser.tsx::finishSecurityBrowserAction",
-      "count": 2
-    },
-    {
       "key": "ui/src/components/WorkbenchBrowser.tsx::finishSecurityBrowserHandoff",
       "count": 2
     },
@@ -5522,7 +5559,7 @@
     },
     {
       "key": "ui/src/components/WorkbenchBrowser.tsx::getSecurityBrowserAutomation",
-      "count": 1
+      "count": 2
     },
     {
       "key": "ui/src/components/WorkbenchBrowser.tsx::getSecurityBrowserResearch",
@@ -5550,10 +5587,6 @@
     },
     {
       "key": "ui/src/components/WorkbenchBrowser.tsx::recordSecurityBrowserWebSocketFrame",
-      "count": 1
-    },
-    {
-      "key": "ui/src/components/WorkbenchBrowser.tsx::startSecurityBrowserAction",
       "count": 1
     },
     {
@@ -5619,6 +5652,14 @@
     {
       "key": "ui/src/components/assistantSettingsMutations.ts::request::GET path",
       "count": 2
+    },
+    {
+      "key": "ui/src/components/browserActionExecutions.ts::finishSecurityBrowserAction",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/browserActionExecutions.ts::startSecurityBrowserAction",
+      "count": 1
     },
     {
       "key": "ui/src/components/butlerArtifactAction.ts::downloadToolArtifact",
@@ -5885,10 +5926,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
-      "count": 1
-    },
-    {
       "key": "ui/src/components/structured-result/ProjectSnapshotPanel.tsx::request::GET `engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(item.id)}/updates`",
       "count": 1
     },
@@ -6013,6 +6050,10 @@
       "count": 1
     },
     {
+      "key": "ui/src/pages/AssetsPage.tsx::countAssetServices",
+      "count": 1
+    },
+    {
       "key": "ui/src/pages/ButlerChatBrief.tsx::getChatGoal",
       "count": 1
     },
@@ -6122,6 +6163,10 @@
     },
     {
       "key": "ui/src/pages/LibraryPage.tsx::getArtifactContent",
+      "count": 1
+    },
+    {
+      "key": "ui/src/pages/OverviewPage.tsx::setupStatus",
       "count": 1
     },
     {
@@ -6493,14 +6538,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/pages/WorkPage.tsx::request::GET `engagements/${encodeURIComponent(projectId)}/work`",
-      "count": 1
-    },
-    {
-      "key": "ui/src/pages/WorkPage.tsx::request::GET `work/items?offset=${offset}&limit=${workPageSize}`",
-      "count": 1
-    },
-    {
       "key": "ui/src/pages/WorkPage.tsx::watchWorkChanges",
       "count": 1
     },
@@ -6558,6 +6595,10 @@
     },
     {
       "key": "ui/src/pages/useSessionState.ts::requestIfChanged",
+      "count": 1
+    },
+    {
+      "key": "ui/src/projectWorkProgress.ts::request::GET `${resource}?offset=${offset}&limit=${workPageSize}`",
       "count": 1
     },
     {
