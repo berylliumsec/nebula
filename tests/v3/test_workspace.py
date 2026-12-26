@@ -278,7 +278,7 @@ async def test_workspace_normalizes_vscode_tasks_into_reviewed_commands(tmp_path
     result = await workspace.tasks(engagement.id)
     configured = {task.label: task for task in result.tasks}
     assert configured["Scan fixture"].command == (
-        "cd -- /workspace/research && env MODE=safe "
+        "cd -- /workspace/research || exit 1\nenv MODE=safe "
         "python tools/scan.py --target /workspace/fixture.bin"
     )
     assert configured["Scan fixture"].kind == "test"

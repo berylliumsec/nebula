@@ -7,6 +7,7 @@ or browser effects.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import base64
 import binascii
@@ -17,6 +18,7 @@ import re
 from datetime import timedelta
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode
+from weakref import WeakValueDictionary
 
 from pydantic import Field, field_validator
 
@@ -277,6 +279,10 @@ _ASSIGNMENT_BODY = re.compile(
 )
 
 
+# One per Project, shared by every service instance of its worker.
+_DEFAULTS_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
 def _redact_body_json(value: Any, key: str = "") -> Any:
     if isinstance(value, dict):
         return {
@@ -285,10 +291,10 @@ def _redact_body_json(value: Any, key: str = "") -> Any:
                 if _SECRET_BODY_KEY.search(str(item_key))
                 else _redact_body_json(item, str(item_key))
             )
-            for item_key, item in list(value.items())[:500]
+            for item_key, item in value.items()
         }
     if isinstance(value, list):
-        return [_redact_body_json(item, key) for item in value[:500]]
+        return [_redact_body_json(item, key) for item in value]
     if isinstance(value, str):
         return _ASSIGNMENT_BODY.sub(
             r"\1<redacted>", _BEARER_BODY.sub(r"\1<redacted>", value)
@@ -483,43 +489,31 @@ class BrowserSecurityService:
         cutover = os.environ.get("NEBULA_ONE_BROWSER_CUTOVER") == "1"
         # Every identity and session stays selectable, and the defaults below
         # are only created when the Project truly has none.
-        identities = await self.store.find_entities(
-            BrowserIdentity, {}, engagement_id=engagement_id
-        )
-        sessions = await self.store.find_entities(
-            BrowserSession, {}, engagement_id=engagement_id
-        )
-        identities = [
-            item
-            for item in identities
-            if item.metadata.get("browser_companion_version") != 1
-        ]
-        sessions = [
-            item
-            for item in sessions
-            if item.metadata.get("browser_companion_version") != 1
-        ]
-        if not identities and not cutover:
-            identity = BrowserIdentity(
-                engagement_id=engagement_id,
-                name="Default identity",
-                description="Project-isolated browser profile",
-                is_default=True,
-                # Preserve the pre-identity Project profile instead of logging the
-                # operator out during migration. Native treats this reserved
-                # partition as the historical Project-only storage key.
-                storage_partition="browser-00000000-0000-0000-0000-000000000000",
-            )
-            (await self._create(identity, "browser_identity.created", "system"))
-            identities = [identity]
-        if not sessions and not cutover:
-            session = BrowserSession(
-                engagement_id=engagement_id,
-                name="Research session",
-                identity_id=identities[0].id,
-            )
-            (await self._create(session, "browser_session.created", "system"))
-            sessions = [session]
+        # Two windows can open the Project at the same moment.
+        async with _DEFAULTS_LOCKS.setdefault(engagement_id, asyncio.Lock()):
+            identities = await self._selectable(BrowserIdentity, engagement_id)
+            sessions = await self._selectable(BrowserSession, engagement_id)
+            if not identities and not cutover:
+                identity = BrowserIdentity(
+                    engagement_id=engagement_id,
+                    name="Default identity",
+                    description="Project-isolated browser profile",
+                    is_default=True,
+                    # Preserve the pre-identity Project profile instead of logging the
+                    # operator out during migration. Native treats this reserved
+                    # partition as the historical Project-only storage key.
+                    storage_partition="browser-00000000-0000-0000-0000-000000000000",
+                )
+                (await self._create(identity, "browser_identity.created", "system"))
+                identities = [identity]
+            if not sessions and not cutover:
+                session = BrowserSession(
+                    engagement_id=engagement_id,
+                    name="Research session",
+                    identity_id=identities[0].id,
+                )
+                (await self._create(session, "browser_session.created", "system"))
+                sessions = [session]
         await self._settle_lost_actions(engagement_id)
         return BrowserWorkspace(
             identities=identities,
@@ -545,6 +539,15 @@ class BrowserSecurityService:
                 )
             ),
         )
+
+    async def _selectable(self, model: Any, engagement_id: str) -> list[Any]:
+        return [
+            item
+            for item in await self.store.find_entities(
+                model, {}, engagement_id=engagement_id
+            )
+            if item.metadata.get("browser_companion_version") != 1
+        ]
 
     async def create_identity(
         self, engagement_id: str, request: BrowserIdentityCreateRequest, actor_id: str

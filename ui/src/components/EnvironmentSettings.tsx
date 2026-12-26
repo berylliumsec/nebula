@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { ChevronRight, Command, Download, FileText, RefreshCw, Server, TerminalSquare, X } from "lucide-react";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import { RUNTIME_SETTINGS_CHANGED_EVENT } from "../api/runtimeSettingsEvents";
 import type { SshEnvironment, SshEnvironmentApproval, SshEnvironmentDiscovery, SshEnvironmentHost } from "../api/types";
 import { useWorkspace } from "../state/WorkspaceContext";
@@ -186,7 +186,7 @@ export function EnvironmentSettings() {
     if (!api) return;
     setBusy(host.alias);
     try {
-      let saved = await api.saveSshEnvironment(host.alias, { enabled }, host.environment?.revision);
+      let saved = await api.saveSshEnvironment(host.alias, { enabled }, host.environment?.revision ?? "absent");
       replaceEnvironment(saved);
       // A first test tells agents what the machine is; run it on first enable.
       if (enabled && !saved.lastProbe) {
@@ -196,8 +196,9 @@ export function EnvironmentSettings() {
       announceSettingsSaved(enabled ? `${saved.label} enabled` : `${saved.label} disabled`);
     } catch (saveError) {
       void logCaughtDiagnostic("interface.environment_settings.caught_failure_03", "A handled interface operation failed.", saveError, "environment_settings");
+      // The list shows what is saved now; the reason stays above it.
+      await reload();
       setError(failureMessage(saveError, "Could not save the host."));
-      void reload();
     } finally {
       setBusy(undefined);
     }
@@ -256,6 +257,7 @@ export function EnvironmentSettings() {
       onSaved={(saved) => { replaceEnvironment(saved); announceSettingsSaved(`${saved.label} saved`); }}
       onInstalled={replaceEnvironment}
       onForgotten={() => { setDetailsAlias(undefined); void reload(); }}
+      onConflict={() => void reload()}
     />}
   </section>;
 }
@@ -313,6 +315,7 @@ interface HostDetailsDialogProps {
   onSaved: (environment: SshEnvironment) => void;
   onInstalled: (environment: SshEnvironment) => void;
   onForgotten: () => void;
+  onConflict: () => void;
 }
 
 /** The settings an operator can save; a connection test changes none of them. */
@@ -321,7 +324,7 @@ function savedSettings(environment?: SshEnvironment): string {
     Boolean(environment?.enabled), environment?.commandApproval ?? "ask"]);
 }
 
-function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstalled, onForgotten }: HostDetailsDialogProps) {
+function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstalled, onForgotten, onConflict }: HostDetailsDialogProps) {
   const environment = host.environment;
   const [observedRevision, setObservedRevision] = useState(environment?.revision);
   const [openedSettings] = useState(() => savedSettings(environment));
@@ -361,11 +364,13 @@ function HostDetailsDialog({ api, host, busy, onTest, onClose, onSaved, onInstal
     event.preventDefault();
     setSaving(true);
     try {
-      onSaved(await api.saveSshEnvironment(host.alias, { displayName, notes, workingDirectory, enabled, commandApproval: approval }, observedRevision));
+      onSaved(await api.saveSshEnvironment(host.alias, { displayName, notes, workingDirectory, enabled, commandApproval: approval }, observedRevision ?? "absent"));
       onClose();
     } catch (saveError) {
       void logCaughtDiagnostic("interface.environment_settings.caught_failure_04", "A handled interface operation failed.", saveError, "environment_settings");
       setError(failureMessage(saveError, "Could not save the host."));
+      // Another browser may have saved this host: read it, so the form says so.
+      if (saveError instanceof ApiError && saveError.status === 409) onConflict();
     } finally {
       setSaving(false);
     }

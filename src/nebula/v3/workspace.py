@@ -938,7 +938,10 @@ class WorkspaceService:
                 return unsupported(
                     "Task working directory must remain inside ${workspaceFolder}."
                 )
-            command_line = f"cd -- {shlex.quote(resolved_cwd)} && {command_line}"
+            # ``&&`` would guard only the first part of ``a; b`` or ``a || b``.
+            command_line = (
+                f"cd -- {shlex.quote(resolved_cwd)} || exit 1\n{command_line}"
+            )
         if len(command_line) > 20_000 or "\x00" in command_line:
             return unsupported("The normalized task command exceeds Nebula's limit.")
         group = task.get("group")

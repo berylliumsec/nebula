@@ -9,6 +9,16 @@ vi.mock("../diagnostics", async (importOriginal) => ({
 }));
 
 describe("ApiClient", () => {
+  it("tells Core whether an SSH host had saved settings when the change was made", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({id: "ssh:box", alias: "box", revision: 1, enabled: true, command_approval: "ask"}), {status: 200, headers: {"Content-Type": "application/json"}}));
+    const client = new ApiClient({baseUrl: "http://127.0.0.1:8765", fetch: fetchMock});
+    await client.saveSshEnvironment("box", {enabled: true}, "absent");
+    await client.saveSshEnvironment("box", {enabled: true}, 3);
+    await client.saveSshEnvironment("box", {commandApproval: "allow"});
+    expect(fetchMock.mock.calls.map((call) => JSON.parse(String(call[1]?.body)))).toEqual([
+      {enabled: true, expected_absent: true}, {enabled: true, expected_revision: 3}, {command_approval: "allow"}]);
+  });
+
   it("keeps the observed project revision when saving follow-up settings", async () => {
     const wire = {suggest_next_steps: false, take_notes: false, backend_kind: "provider", cloud_confirmed: false, revision: 7};
     const fetchMock = vi.fn<typeof fetch>()
