@@ -663,6 +663,7 @@ body:has(.settings-lens-backdrop) > .dialog-backdrop { z-index: 120; }
   .knowledge-layout { grid-template-columns: 1fr; }
   .knowledge-policy { display: grid; grid-template-columns: 60px 1fr; column-gap: 14px; }
   .knowledge-policy > p, .knowledge-policy ul, .knowledge-policy button { grid-column: 2; }
+  .knowledge-policy > .policy-illustration { grid-row: 1 / span 3; }
   .settings-bottom-grid { grid-template-columns: 1fr 1fr; }
   .secrets-panel { grid-column: span 2; }
   .release-panel { grid-column: span 2; }
