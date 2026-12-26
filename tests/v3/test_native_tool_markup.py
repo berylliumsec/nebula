@@ -928,6 +928,12 @@ _EARLIER_CODE = {
     "punctuation-after-the-close": "```bash\nls\n```.\nNow:\n",
     "prose-then-a-block": "I open it with ```json\nand go.\n```bash\nls\n```\nNow:\n",
     "one-line-close": "```bash\nls ```\nNow:\n",
+    "tilde-block": "~~~bash\nls ` <pre>\n~~~\n",
+    "backticks-hold-tildes": "```md\n~~~\n```\n",
+    "code-spans": "I use `ls` and ``a ` b`` and \\` now:\n",
+    "stray-backtick-in-an-earlier-paragraph": "A stray ` here.\n\nNow:\n",
+    "html": "<pre>a</pre> <code>b</code> <!-- c -->\nThe `<pre>` tag:\n",
+    "indented": "Now:\n\n    ",
 }
 
 
@@ -1022,6 +1028,27 @@ _UNCLEAR_EXAMPLES = {
     "cut-off": "Call it like this: ```xml\n%s",
     "cut-off-then-named": "Call it like this: ```xml\n%s\nClose it with ``` again.",
     "prose-names-a-fence": "I open it with ```json\nand go.\nNow:\n%s",
+    # A block that opens mid-line and whose end has words after it.
+    **{
+        f"words-after-the-end-{index}": f"Example: ```xml\n%s\n``` {words}\nBye"
+        for index, words in enumerate(
+            ("(output)", "done", "and then run it", "- this lists files")
+        )
+    },
+    "never-closed-then-a-block": "Example: ```xml\n%s\n\nThen:\n```bash\nls\n```",
+    "same-line-no-language": "Call it like this: ```\n%s\n```\nBye",
+    "tilde": "Example:\n~~~xml\n%s\n~~~\nBye",
+    "tilde-crlf": "Example:\r\n~~~\r\n%s\r\n~~~\r\nBye",
+    "tilde-in-a-list": "- ~~~xml\n  %s\n  ~~~\nBye",
+    "tilde-holds-backticks": "~~~md\n```sh\nls\n```\n%s\n~~~\nBye",
+    "tilde-ends-a-paragraph": "A stray ` here\n~~~\n%s\n~~~\nBye",
+    "inline": "Write `%s` to call it.",
+    "inline-double": "Write ``%s`` to call it.",
+    "inline-over-lines": "Write `a\n%s\nb` to call it.",
+    "pre": "<pre>\n\n%s\n</pre>\nBye",
+    "pre-code": '<pre class="x"><code>%s</code></pre>\nBye',
+    "code-element": "Write <code>%s</code> to call it.",
+    "comment": "<!-- for example\n\n%s\n-->\nBye",
 }
 
 
@@ -1038,6 +1065,16 @@ def test_what_could_be_an_example_never_runs(layout: str, call: str) -> None:
         "element": f"<{COMMAND_WIRE}>\n<command>rm -r build</command>\n</{COMMAND_WIRE}>",
     }[call]
 
-    found = tool_markup.recover(layout % markup, COMMAND_TOOLS)
+    text = layout % markup
+    found = tool_markup.recover(text, COMMAND_TOOLS)
 
     assert found.calls == []
+    # It is part of the answer, which the stream shows whole too.
+    assert _operator_answer_text(text) == text
+    answer = _StreamedAnswer()
+    shown = "".join(answer.push(piece) for piece in _pieces(text, 3))
+    if layout == _UNCLEAR_EXAMPLES["after-prose-bare"]:
+        # Only the end of this block shows that it was one.
+        assert text.startswith(shown)
+    else:
+        assert shown + answer.held_tail(text) == text

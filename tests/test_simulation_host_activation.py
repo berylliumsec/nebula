@@ -375,11 +375,26 @@ def test_host_readback_accepts_admission_on_cores_current_target_only() -> None:
         snapshot("worker-2", target, 7),  # not a new claim
         snapshot("worker-2", "e" * 40, 8),  # not Core's target
         snapshot("worker-2", target, 8, None),  # Core names no target
+        snapshot("worker-2", "e" * 40, 8, "e" * 40),  # the target moved
     ):
         with pytest.raises(RuntimeError, match="outside the exact admitted release"):
             deployer.require_preserved_workers(
                 unowned, refused, admitted_version="c" * 40
             )
+    # A version Core did not name before the restart is no target either.
+    with pytest.raises(RuntimeError, match="resident execution versions"):
+        moved = snapshot(None, None, 7, "e" * 40)
+        moved["resident_versions"].append("e" * 40)
+        deployer.require_preserved_workers(unowned, moved)
+    # A journal of an older deployer did not record the target.
+    older = {
+        key: value
+        for key, value in unowned.items()
+        if key != "target_execution_version"
+    }
+    assert deployer.require_preserved_workers(
+        older, snapshot("worker-2", target, 8)
+    ) == {"retained": 0}
     # A new claim on the target does not explain what became of a live owner.
     with pytest.raises(RuntimeError, match="changed the existing execution owner"):
         deployer.require_preserved_workers(
@@ -404,6 +419,7 @@ def test_host_readback_accepts_only_a_recorded_idle_retirement(monkeypatch) -> N
         return deployer.host_status_snapshot(status)
 
     receipts: set[int] = set()
+    recovered = False
     version_retired = False
     queries: list[str] = []
 
@@ -413,7 +429,7 @@ def test_host_readback_accepts_only_a_recorded_idle_retirement(monkeypatch) -> N
             return ["r"] if any(f"= '{fence}'" in query for fence in receipts) else []
         if "runtime_processes" in query:
             return ["t" if version_retired else "f"]
-        return []
+        return ["r"] if recovered else []
 
     monkeypatch.setattr(deployer, "_readonly_postgres_rows", rows)
     before = snapshot(worker, 7)
@@ -441,7 +457,20 @@ def test_host_readback_accepts_only_a_recorded_idle_retirement(monkeypatch) -> N
         deployer.require_preserved_workers(before, snapshot(None, 8))
     with pytest.raises(RuntimeError, match="fencing token"):
         deployer.require_preserved_workers(snapshot(None, 7), snapshot(None, 8))
+    # The owner at 8 left no receipt: it died, and the recovery that made the
+    # owner at 9 is waited for until Core has verified it.
+    for earlier in (before, snapshot(None, 7)):
+        recovered = False
+        with pytest.raises(deployer.DeadOwnerRecoveryPending):
+            deployer.require_preserved_workers(earlier, snapshot(other, 9))
+        recovered = True
+        deployer.require_preserved_workers(earlier, snapshot(other, 9))
+    recovered = False
+    receipts = {7, 9}
+    with pytest.raises(RuntimeError, match="fencing token"):
+        deployer.require_preserved_workers(snapshot(None, 7), snapshot(None, 9))
     receipts = {7, 8}
+    deployer.require_preserved_workers(before, snapshot(other, 9))
     deployer.require_preserved_workers(before, snapshot(None, 8))
     deployer.require_preserved_workers(snapshot(None, 7), snapshot(None, 8))
 
