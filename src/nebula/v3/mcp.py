@@ -14,6 +14,7 @@ from .diagnostics import (
 )
 
 import asyncio
+import codecs
 import hashlib
 import json
 import os
@@ -33,7 +34,7 @@ import httpx
 from jsonschema import Draft202012Validator, SchemaError
 from pydantic import Field
 
-from ..sse import SseDecoder
+from ..sse import SseDecoder, SseEvent
 from .credentials import CredentialError, CredentialStore, vault_call
 from .domain import (
     McpAuthMode,
@@ -102,6 +103,7 @@ def _frozen_relaunch_environment() -> dict[str, str]:
 JSONRPC_METHOD_NOT_FOUND = -32601
 # The stored capability snapshot holds at most this many tools.
 MAX_MCP_TOOLS = 2_000
+MAX_MCP_REDIRECTS = 3
 # How soon after its check a probe's result is saved, at most.
 PROBE_SAVE_WINDOW = timedelta(seconds=2)
 
@@ -267,6 +269,7 @@ class _StdioMcpClient(_McpClient):
         super().__init__(response_limit=response_limit)
         self.process = process
         self.stderr_tail = ""
+        self.skipped_output = ""
         self.stderr_task = create_diagnostic_task(
             self._stderr(),
             feature="harnesses",
@@ -308,10 +311,16 @@ class _StdioMcpClient(_McpClient):
                         await asyncio.wait_for(asyncio.shield(self.stderr_task), 0.5)
                     except Exception:  # diagnostic-expected: stderr still open or its reader already reported its own failure; report what was captured
                         pass
-                detail = f": {self.stderr_tail}" if self.stderr_tail else ""
+                said = self.stderr_tail or self.skipped_output
+                detail = f": {said}" if said else ""
                 raise McpProbeError(f"MCP stdio server exited during discovery{detail}")
             if len(line) > self.response_limit:
                 raise McpProbeError("MCP response exceeded its bounded response limit")
+            if not line.lstrip().startswith(b"{"):
+                # Many servers print a start-up banner or log line to stdout.
+                # Protocol messages are objects, so this is not one of them.
+                self._skip_output(line)
+                continue
             try:
                 response = json.loads(line)
             except json.JSONDecodeError as exc:
@@ -327,6 +336,23 @@ class _StdioMcpClient(_McpClient):
             # A server numbers its own requests, so one can share this ID.
             if _answers(response, message):
                 return response
+
+    def _skip_output(self, line: bytes) -> None:
+        text = redact_text_strict(line.decode("utf-8", errors="replace"))
+        if not text.strip():
+            return
+        if not self.skipped_output:
+            record_diagnostic(
+                "warning",
+                "harnesses",
+                "harnesses.mcp.stdout_text_skipped",
+                "An MCP server printed text that is not a protocol message to "
+                "stdout; Core skipped it.",
+                outcome="fallback",
+                stage="mcp",
+                metadata={"byte_count": len(line)},
+            )
+        self.skipped_output = (self.skipped_output + text)[-8_000:]
 
     async def _wind_down(self, timeout: float) -> None:
         # Closing stdin is the stdio transport's graceful shutdown signal. A
@@ -419,51 +445,38 @@ class _HttpMcpClient(_McpClient):
             self.startup_timeout,
             read=self.startup_timeout if timeout is None else timeout,
         )
-        async with self.client.stream(
-            "POST",
-            self.url,
-            headers=headers,
-            json=message,
-            timeout=request_timeout,
-        ) as response:
-            if response.status_code in {401, 403}:
-                raise McpProbeError("MCP HTTP authentication failed")
-            if response.status_code >= 400:
-                raise McpProbeError(f"MCP HTTP returned status {response.status_code}")
-            discovered_session = response.headers.get("MCP-Session-Id")
-            if discovered_session:
-                self.session_id = discovered_session
-            if notification or response.status_code == 202:
-                return None
-            media_type = response.headers.get("content-type", "").split(";", 1)[0]
-            async for chunk in response.aiter_bytes():
-                if len(payload) + len(chunk) > self.response_limit:
+        for redirects in range(MAX_MCP_REDIRECTS + 1):
+            async with self.client.stream(
+                "POST",
+                self.url,
+                headers=headers,
+                json=message,
+                timeout=request_timeout,
+            ) as response:
+                if response.is_redirect:
+                    self.url = self._redirected(response, redirects)
+                    continue
+                if response.status_code in {401, 403}:
+                    raise McpProbeError("MCP HTTP authentication failed")
+                if response.status_code >= 400:
                     raise McpProbeError(
-                        "MCP response exceeded its bounded response limit"
+                        f"MCP HTTP returned status {response.status_code}"
                     )
-                payload.extend(chunk)
-        if media_type == "text/event-stream":
-            decoder = SseDecoder()
-            rendered = payload.decode("utf-8", errors="replace")
-            for event in [*decoder.feed(rendered), *decoder.finish()]:
-                data = "\n".join(event.data)
-                if data.strip():
-                    try:
-                        value = json.loads(data)
-                    except json.JSONDecodeError as exc:
-                        record_caught_exception(
-                            "harnesses",
-                            "harnesses.mcp.caught_failure_003",
-                            "A handled harnesses operation raised an exception.",
-                            exc,
-                            stage="mcp",
-                        )
+                discovered_session = response.headers.get("MCP-Session-Id")
+                if discovered_session:
+                    self.session_id = discovered_session
+                if notification or response.status_code == 202:
+                    return None
+                media_type = response.headers.get("content-type", "").split(";", 1)[0]
+                if media_type == "text/event-stream":
+                    return await self._stream_answer(response, message)
+                async for chunk in response.aiter_bytes():
+                    if len(payload) + len(chunk) > self.response_limit:
                         raise McpProbeError(
-                            "MCP HTTP returned malformed SSE JSON"
-                        ) from exc
-                    if _answers(value, message):
-                        return value
-            raise McpProbeError("MCP HTTP SSE response omitted the correlated result")
+                            "MCP response exceeded its bounded response limit"
+                        )
+                    payload.extend(chunk)
+                break
         try:
             return json.loads(payload)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -475,6 +488,80 @@ class _HttpMcpClient(_McpClient):
                 stage="mcp",
             )
             raise McpProbeError("MCP HTTP returned malformed JSON") from exc
+
+    def _redirected(self, response: httpx.Response, redirects: int) -> str:
+        """The address a server moved this endpoint to, on the same server.
+
+        Frameworks answer ``/mcp`` with a redirect to ``/mcp/``, and behind a
+        TLS proxy they name ``http``. The configured origin is kept, so the
+        saved credentials only ever go where the operator sent them.
+        """
+
+        current = httpx.URL(self.url)
+        location = response.headers.get("location", "")
+        try:
+            target = current.join(location)
+        except httpx.InvalidURL:
+            # diagnostic-expected: an unusable address is reported just below.
+            target = None
+        if target is None or not location:
+            raise McpProbeError("MCP HTTP returned a redirect without an address")
+        same_server = target.host == current.host and (
+            target.port == current.port
+            or (target.port is None and target.scheme != current.scheme)
+        )
+        if response.status_code not in {307, 308} or not same_server:
+            shown = target.copy_with(query=None, fragment=None, userinfo=b"")
+            raise McpProbeError(
+                f"MCP HTTP server redirects to {shown}; if you trust that "
+                "address, use it as the server URL"
+            )
+        if redirects >= MAX_MCP_REDIRECTS:
+            raise McpProbeError("MCP HTTP server redirected too many times")
+        return str(current.copy_with(raw_path=target.raw_path))
+
+    async def _stream_answer(
+        self, response: httpx.Response, message: dict[str, Any]
+    ) -> Any:
+        """Read events until the answer; a server may hold the stream open after it."""
+
+        decoder = SseDecoder()
+        characters = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        received = 0
+
+        def answer(events: list[SseEvent]) -> Any:
+            for event in events:
+                data = "\n".join(event.data)
+                if not data.strip():
+                    continue
+                try:
+                    value = json.loads(data)
+                except json.JSONDecodeError as exc:
+                    record_caught_exception(
+                        "harnesses",
+                        "harnesses.mcp.caught_failure_003",
+                        "A handled harnesses operation raised an exception.",
+                        exc,
+                        stage="mcp",
+                    )
+                    raise McpProbeError("MCP HTTP returned malformed SSE JSON") from exc
+                if _answers(value, message):
+                    return value
+            return None
+
+        async for chunk in response.aiter_bytes():
+            received += len(chunk)
+            if received > self.response_limit:
+                raise McpProbeError("MCP response exceeded its bounded response limit")
+            found = answer(list(decoder.feed(characters.decode(chunk))))
+            if found is not None:
+                return found
+        found = answer(
+            [*decoder.feed(characters.decode(b"", final=True)), *decoder.finish()]
+        )
+        if found is None:
+            raise McpProbeError("MCP HTTP SSE response omitted the correlated result")
+        return found
 
     async def close(self) -> None:
         try:

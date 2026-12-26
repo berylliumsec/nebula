@@ -937,3 +937,101 @@ async def test_a_stdio_server_request_with_the_same_id_is_not_the_answer(tmp_pat
     )
     report = await service.probe(profile.id, engagement_id="eng")
     assert report.compatible is True, report.detail
+
+
+async def test_a_banner_on_stdout_does_not_fail_a_stdio_server(tmp_path):
+    script = tmp_path / "server.py"
+    script.write_text(
+        "print('Example MCP server running on stdio', flush=True)\n"
+        "print('[INFO] ready', flush=True)\n" + SERVER,
+        encoding="utf-8",
+    )
+    store = NebulaStore(tmp_path / "mcp.db")
+    profile = await store.create(
+        McpServerProfile(
+            name="Chatty",
+            transport=McpTransport.STDIO,
+            command=sys.executable,
+            arguments=[str(script), '{"tools": {}}', "{}", str(tmp_path / "log")],
+            trusted_stdio=True,
+        )
+    )
+    service = McpProbeService(
+        store,
+        credential_store=CredentialStore(),
+        workspace_resolver=lambda _: tmp_path,
+    )
+    report = await service.probe(profile.id, engagement_id="eng")
+    assert report.compatible, report.detail
+    assert [tool.name for tool in report.capabilities.tools] == ["scan"]
+
+
+def _http_client(handler) -> mcp._HttpMcpClient:
+    client = mcp._HttpMcpClient(
+        "https://mcp.invalid/mcp", {"Authorization": "Bearer secret"}, 2
+    )
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return client
+
+
+@pytest.mark.parametrize("location", ["/mcp/", "http://mcp.invalid/mcp/"])
+async def test_http_follows_a_redirect_on_the_same_server(location):
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        if request.url.path == "/mcp":
+            return httpx.Response(307, headers={"location": location})
+        assert request.headers["authorization"] == "Bearer secret"
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"id": body["id"], "result": {"ok": True}})
+
+    client = _http_client(handler)
+    try:
+        assert await client.request("initialize", {}) == {"ok": True}
+        assert await client.request("tools/list", {}) == {"ok": True}
+    finally:
+        await client.close()
+    moved = "https://mcp.invalid/mcp/"
+    assert asked == ["https://mcp.invalid/mcp", moved, moved]
+
+
+async def test_http_never_sends_credentials_to_a_redirect_elsewhere():
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        return httpx.Response(307, headers={"location": "https://other.invalid/mcp"})
+
+    client = _http_client(handler)
+    try:
+        with pytest.raises(mcp.McpProbeError, match="https://other.invalid/mcp"):
+            await client.request("initialize", {})
+    finally:
+        await client.close()
+    assert asked == ["mcp.invalid"]
+
+
+async def test_http_answer_arrives_while_the_server_holds_the_stream_open():
+    class HeldOpen(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            answer = json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "result": {"text": "é"}},
+                ensure_ascii=False,
+            )
+            frame = f"data: {answer}\n\n".encode()
+            middle = frame.index("é".encode()) + 1
+            yield frame[:middle]
+            yield frame[middle:]
+            await asyncio.sleep(3600)
+
+    client = _http_client(
+        lambda _request: httpx.Response(
+            200, stream=HeldOpen(), headers={"content-type": "text/event-stream"}
+        )
+    )
+    try:
+        answer = await asyncio.wait_for(client.request("tools/call", {}), timeout=5)
+    finally:
+        await client.close()
+    assert answer == {"text": "é"}

@@ -528,6 +528,14 @@ class ButlerMonitorService:
                     frontier.append(child.id)
         return projects
 
+    async def _project_exists(self, session: ChatSession, project_id: str) -> bool:
+        with _reads(session):
+            try:
+                await self.store.get(Engagement, project_id)
+            except NotFoundError:  # diagnostic-expected: the answer is that it was deleted
+                return False
+        return True
+
     async def _goal_title(self, goal: ChatGoal) -> str:
         try:
             chat = await self.store.get(ChatSession, goal.session_id)
@@ -1039,6 +1047,22 @@ class ButlerMonitorService:
         through = utc_now()
         changed: list[tuple[ButlerMonitor, dict[str, Any]]] = []
         for monitor in monitors:
+            if monitor.target_kind == "project" and not await self._project_exists(
+                session, monitor.target_project_id
+            ):
+                # Nothing can happen there any more, and reading it would stop
+                # this thread's other monitors.
+                note = "The watched project was deleted."
+                await self._write(
+                    monitor,
+                    {
+                        "status": "target_ended",
+                        "ended_at": utc_now(),
+                        "last_note": note,
+                        "history": self._history(monitor, "target_ended", note),
+                    },
+                )
+                continue
             activity = await self._activity(session, monitor, through)
             if activity is None:
                 continue

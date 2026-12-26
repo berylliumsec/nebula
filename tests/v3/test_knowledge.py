@@ -883,3 +883,92 @@ async def test_ingest_returns_the_recorded_source_when_the_index_write_fails(tmp
 
 
 pytestmark = pytest.mark.anyio
+
+
+def _fetched_text(monkeypatch, *, url: str, data: bytes, media_type: str) -> str:
+    """Capture ``url`` as the knowledge route does, without a network."""
+
+    monkeypatch.setattr(
+        knowledge_module,
+        "_fetch_url_resource",
+        lambda _url, **_options: knowledge_module._FetchedUrlResource(
+            data=data, media_type=media_type, source_url=url
+        ),
+    )
+    monkeypatch.setattr(
+        knowledge_module, "_render_html_snapshot", lambda document, **_options: document
+    )
+    fetched = fetch_url_document(url)
+    document = extract_document(
+        fetched.data, filename=fetched.filename, media_type=fetched.media_type
+    )
+    return "\n".join(section.text for section in document.sections)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://code.example/team/app/blob/main/README.md",
+        "https://example.com/index.php",
+        "https://example.com/report.pdf",
+    ],
+)
+def test_a_page_is_captured_whatever_its_address_ends_in(monkeypatch, url):
+    text = _fetched_text(
+        monkeypatch, url=url, data=b"<p>Guide</p>", media_type="text/html"
+    )
+    assert text.strip() == "Guide"
+
+
+@pytest.mark.parametrize(
+    ("url", "media_type", "content", "encoding"),
+    [
+        (
+            "https://example.com/a",
+            "text/html; charset=ISO-8859-1",
+            "<p>Müller “café”</p>",
+            "cp1252",
+        ),
+        (
+            "https://example.com/a",
+            "text/html",
+            '<head><meta charset="shift_jis"></head><p>日本語</p>',
+            "shift_jis",
+        ),
+        (
+            "https://example.com/a.txt",
+            "text/plain; charset=iso-8859-1",
+            "Müller café",
+            "latin-1",
+        ),
+        (
+            "https://example.com/a.txt",
+            "text/plain; charset=iso-8859-1",
+            "Müller café",
+            "utf-8",
+        ),
+    ],
+)
+def test_a_fetched_page_keeps_its_characters(
+    monkeypatch, url, media_type, content, encoding
+):
+    text = _fetched_text(
+        monkeypatch, url=url, data=content.encode(encoding), media_type=media_type
+    )
+    expected = content.rsplit("<p>", 1)[-1].removesuffix("</p>")
+    assert text.strip() == expected
+
+
+def test_a_page_is_captured_without_a_script_it_cannot_load(monkeypatch):
+    def missing(url: str, **_options):
+        if "private" in url:
+            raise InvalidSourceUrlError("not a public address")
+        raise SourceFetchError("source URL returned HTTP 404")
+
+    monkeypatch.setattr(knowledge_module, "_fetch_url_resource", missing)
+    snapshot = knowledge_module._render_html_snapshot(
+        b"<p>Guide</p><script src='/gone.js'></script>"
+        b"<script src='https://private.example/x.js'></script>",
+        base_url="https://docs.example.com/guide",
+    )
+    assert b"Guide" in snapshot
