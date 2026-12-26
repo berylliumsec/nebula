@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .runtime_holds import routable
 from .project_hold_gate import ProjectHoldConflict, active_hold, held_detail
-from .async_utils import MaybeAsync, call_async
+from .async_utils import finish_cleanup, MaybeAsync, call_async
 
 from typing import AsyncIterator
 
@@ -1903,6 +1903,13 @@ class MissionService:
                 await asyncio.sleep(0.1)
             await self._wait_for_start(run_id)
             paused_on = await self._recover_execute(run_id, provider)
+        except asyncio.CancelledError:
+            # diagnostic-expected: as for a run that was never recovered, the
+            # work itself records its stop. The stopping request may no longer
+            # wait for it.
+            if not self._closed:
+                await finish_cleanup(self._finalize_stopped(run_id))
+            raise
         finally:
             await self._discard_finished_checkpoints([run_id])
             async with self._lock:
@@ -1914,6 +1921,16 @@ class MissionService:
                     self._tasks.pop(run_id, None)
             await self._settle_finished_run(run_id)
         await self._resume_if_decided(run_id, paused_on)
+
+    async def _finalize_stopped(self, run_id: str) -> None:
+        """Save the stop an operator asked for once the run's work has ended."""
+
+        latest = await self.store.get(AgentRun, run_id)
+        if latest.status == RunStatus.CANCELLING:
+            reason, actor = self._cancel_reasons.pop(
+                run_id, ("Stopped by operator", "operator")
+            )
+            await self._finalize_cancelled(run_id, reason, actor)
 
     async def _claim_recovery(self, run_id: str, attempt: int) -> AgentRun | None:
         """Take a run queued for recovery; None when another worker has it."""
@@ -2090,6 +2107,9 @@ class MissionService:
                 )
                 latest = await self.store.get(AgentRun, run_id)
                 if latest.status in _TERMINAL_RUN_STATUSES:
+                    return None
+                if latest.status == RunStatus.CANCELLING:
+                    await self._finalize_stopped(run_id)
                     return None
                 if attempt < 3:
                     recovery = latest.metadata.get("restart_recovery")

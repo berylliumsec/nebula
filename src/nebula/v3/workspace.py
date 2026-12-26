@@ -539,7 +539,8 @@ class WorkspaceService:
             tasks.append(
                 WorkspaceTask(
                     id=identity,
-                    label=label,
+                    # The command and path stay whole; a long path keeps its end.
+                    label=label if len(label) <= 300 else "…" + label[-299:],
                     command=command,
                     kind=kind,
                     source=source,
@@ -2247,6 +2248,10 @@ class _GitResult:
     truncated: bool = False
 
 
+# Only the start of what git reports about a failure is shown.
+MAX_GIT_MESSAGE_BYTES = 16_384
+
+
 async def _run_git(
     executable: str,
     root: Path,
@@ -2282,7 +2287,9 @@ async def _run_git(
             *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            # Read apart from the answer: git also warns there when it succeeds,
+            # for example about a folder it may not open.
+            stderr=asyncio.subprocess.PIPE,
             env=environment,
         )
     except OSError as exc:
@@ -2301,8 +2308,26 @@ async def _run_git(
                 return True
         return False
 
+    messages = bytearray()
+
+    async def consume_messages() -> None:
+        assert process.stderr is not None
+        while chunk := await process.stderr.read(64 * 1024):
+            messages.extend(chunk[: max(0, MAX_GIT_MESSAGE_BYTES - len(messages))])
+
+    async def consume_both() -> bool:
+        async with asyncio.TaskGroup() as readers:
+            reading = readers.create_task(consume_messages())
+            truncated = await consume()
+            if truncated:
+                # The rest of the output is not wanted; the caller ends git.
+                reading.cancel()
+        return truncated
+
     try:
-        truncated = await asyncio.wait_for(consume(), SOURCE_CONTROL_TIMEOUT_SECONDS)
+        truncated = await asyncio.wait_for(
+            consume_both(), SOURCE_CONTROL_TIMEOUT_SECONDS
+        )
         if truncated and process.returncode is None:
             process.kill()
         await asyncio.wait_for(process.wait(), 1.0)
@@ -2312,6 +2337,8 @@ async def _run_git(
             process.kill()
             await process.wait()
         return _GitResult(124, b"Git query timed out before it completed.")
+    if process.returncode and not truncated:
+        output.extend(messages)
     return _GitResult(
         0 if truncated else process.returncode or 0,
         bytes(output[:output_limit]),

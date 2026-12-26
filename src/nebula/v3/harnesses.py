@@ -22458,20 +22458,28 @@ class HarnessRuntimeService:
                 "reason": reason,
             },
         )
-        try:
-            await connection.close()
-        except Exception as caught_error:
-            record_caught_exception(
-                "harnesses",
-                "harnesses.connection.discard_close_failed",
-                "A discarded harness connection did not close cleanly.",
-                caught_error,
-                stage="connection",
-                metadata={"entity_type": "harness_session", "entity_id": session_id},
-            )
         gateway = self._gateways.pop(session_id, None)
-        if gateway is not None:
-            await gateway.close()
+
+        async def close() -> None:
+            try:
+                await connection.close()
+            except Exception as caught_error:
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.connection.discard_close_failed",
+                    "A discarded harness connection did not close cleanly.",
+                    caught_error,
+                    stage="connection",
+                    metadata={
+                        "entity_type": "harness_session",
+                        "entity_id": session_id,
+                    },
+                )
+            if gateway is not None:
+                await gateway.close()
+
+        # Nothing else holds this process: a Stop must not leave it running.
+        await finish_cleanup(close())
 
     async def _profile_permission_mode(
         self, session: HarnessSession

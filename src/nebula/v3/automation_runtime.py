@@ -2828,6 +2828,24 @@ class AutomationRuntimeManager:
             # diagnostic-expected: session shutdown cancels the scope-expiry timer.
             return
 
+    @staticmethod
+    def _require_nothing_running(managed: _ManagedSession) -> None:
+        running = [
+            process.execution
+            for process in managed.processes.values()
+            if process.final_task is not None and not process.final_task.done()
+        ]
+        if running:
+            named = "; ".join(
+                f"{item.command[:120]!r} (process {item.process_id})"
+                for item in running[:5]
+            )
+            raise AutomationRuntimeUnavailable(
+                "This command session lost its network connection, and a new one "
+                f"would end what still runs in it: {named}. Wait for it or "
+                "terminate it, then run this command again."
+            )
+
     async def _get_or_create_session(
         self,
         *,
@@ -2867,15 +2885,18 @@ class AutomationRuntimeManager:
                 existing = self._sessions[existing_id]
                 current_policy = await self.project_policy(engagement_id)
                 current_scope = await effective_scope(self.store, engagement_id)
-                if (
+                usable = (
                     existing.policy.revision == current_policy.revision
                     and _same_boundary(existing.scope, current_scope)
                     and not getattr(existing.backend, "ended", False)
-                    and not (
-                        needs_network
-                        and getattr(existing.backend, "network_lost", False)
-                    )
-                ):
+                )
+                lost = needs_network and getattr(
+                    existing.backend, "network_lost", False
+                )
+                if usable and lost:
+                    # Replacing the session would end these without a word.
+                    self._require_nothing_running(existing)
+                if usable and not lost:
                     existing.scope = current_scope
                     if existing.policy.execution_mode == "host" and not isinstance(
                         existing.backend, ManagedHostRuntimeSession

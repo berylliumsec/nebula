@@ -653,3 +653,60 @@ async def test_a_native_mission_uses_only_its_own_projects_notebook(tmp_path):
     # Selected: the next check is the budget, which this mission leaves at zero.
     with pytest.raises(MissionConfigurationError, match="executable mission tools"):
         await _start(service, engagement, profile, mcp_server_ids=[own.id])
+
+
+class _SlowToStop(BlockingProvider):
+    """A provider that needs longer to stop than the stop request waits."""
+
+    release: asyncio.Event
+
+    async def complete(self, request):
+        try:
+            return await super().complete(request)
+        except asyncio.CancelledError:
+            await self.release.wait()
+            raise
+
+
+async def test_a_recovered_mission_that_stops_slowly_ends_cancelled(tmp_path):
+    store = NebulaStore(tmp_path / "missions.db")
+    project = await store.create(Engagement(name="Synthetic"))
+    profile = await _profile(store)
+    provider = _SlowToStop(profile)
+    provider.release = asyncio.Event()
+    provider.release.set()
+
+    def service():
+        return MissionService(
+            store,
+            checkpoint_path=tmp_path / "checkpoints.db",
+            provider_factory=lambda _profile: provider,
+            cancellation_timeout_seconds=0.2,
+        )
+
+    async def started():
+        async with asyncio.timeout(20):
+            while not provider.started.is_set():
+                await asyncio.sleep(0.02)
+
+    first = service()
+    run = await _start(first, project, profile)
+    await started()
+    await first.shutdown()
+
+    provider.started.clear()
+    recovered = service()
+    await recovered.startup()
+    await started()
+    provider.release.clear()
+    stopping = await recovered.stop_mission(run.id, reason="Enough")
+    assert stopping.status == RunStatus.CANCELLING
+    provider.release.set()
+    async with asyncio.timeout(10):
+        while (await store.get(AgentRun, run.id)).status == RunStatus.CANCELLING:
+            await asyncio.sleep(0.05)
+    assert (await store.get(AgentRun, run.id)).status == RunStatus.CANCELLED
+    assert {task.status.value for task in await store.list_entities(Task)} == {
+        "cancelled"
+    }
+    await recovered.shutdown()
