@@ -23,9 +23,11 @@
 .emptyConversation { padding: 20px 4px 16px; }
 .emptyConversation strong { font-size: 1rem; }
 .emptyConversation p { max-width: 32ch; margin: 6px 0 0; color: var(--muted); font-size: .86rem; }
-.ownSettings { border-bottom: 1px solid var(--border); padding: 2px 0 14px; margin-bottom: 12px; }
+/* The list below draws the line between them. */
+.ownSettings { padding: 2px 0; margin-bottom: 16px; }
 .settingsHeading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .settingsHeading span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .8rem; }
+.settingsHeading[data-embedded]:not(:has(> span:not(:empty))) { display: none; }
 .ownSettings form { display: grid; gap: 10px; }
 .ownSettings label { display: grid; gap: 4px; min-width: 0; }
 .ownSettings select { box-sizing: border-box; width: 100%; min-height: 44px; }

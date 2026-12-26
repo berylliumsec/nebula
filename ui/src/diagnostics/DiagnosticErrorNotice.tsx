@@ -75,6 +75,8 @@ export function DiagnosticErrorNotice({
     .filter(Boolean)
     .join(" ");
   const Root = compact ? "span" : "div";
+  // Say only what is known: the link below already leads to the recorded cause.
+  const traceLine = [reference && `Reference: ${reference}`, reasonCode ? humanize(reasonCode) : code].filter(Boolean).join(" · ");
   const headlineLimit = compact ? 180 : 500;
   const detailLimit = compact ? 240 : 500;
 
@@ -93,14 +95,8 @@ export function DiagnosticErrorNotice({
         {title && <small>{conflict ? conflictMessage : boundedReason(rawMessage, fallback, detailLimit)}</small>}
         {operatorDetail && <small><b>Cause:</b> {boundedReason(operatorDetail, fallback, detailLimit)}</small>}
         {impact && <small><b>Impact:</b> {boundedReason(impact, "Impact was not classified.", detailLimit)}</small>}
-        <small>
-          {retryable === true
-            ? "This operation can be retried."
-            : retryable === false
-              ? "No verified retry procedure is available."
-              : "Review Diagnostics for the recorded cause and recovery guidance."}
-        </small>
-        <small>Reference: {reference ?? "pending local diagnostic"}{reasonCode ? ` · ${humanize(reasonCode)}` : code ? ` · ${code}` : ""}</small>
+        {retryable !== undefined && <small>{retryable ? "This operation can be retried." : "No verified retry procedure is available."}</small>}
+        {traceLine && <small>{traceLine}</small>}
       </span>
       <a href={href}>{recoveryAction ?? "View diagnostics"}</a>
       <button className="diagnostic-error-dismiss" type="button" aria-label="Dismiss error" title="Dismiss error" onClick={() => setDismissed(true)}><X size={16} aria-hidden="true" /></button>

@@ -1121,7 +1121,7 @@
 .muted { color: var(--muted); font-size: var(--type-secondary); }
 .empty { margin: 4px 8px; color: var(--muted); font-size: var(--type-secondary); line-height: var(--leading-ui); }
 .note { margin: 0; color: var(--muted-strong); font-size: var(--type-secondary); }
-.error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 8px 16px; padding: 8px 12px; border-radius: var(--radius-control); background: var(--red-muted); color: var(--text); font-size: var(--type-secondary); overflow-wrap: anywhere; }
+.error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 8px 16px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--red) 35%, var(--border-soft)); border-radius: var(--radius-control); background: color-mix(in srgb, var(--red) 7%, var(--surface-raised)); color: var(--text); font-size: var(--type-secondary); overflow-wrap: anywhere; }
 .error > span { flex: 1 1 200px; }
 .errorText { color: var(--red); font-size: var(--type-secondary); }
 

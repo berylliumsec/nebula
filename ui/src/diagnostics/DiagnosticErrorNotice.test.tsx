@@ -63,8 +63,10 @@ describe("DiagnosticErrorNotice", () => {
     render(<DiagnosticErrorNotice error={{}} fallback="A safe local failure occurred." />);
 
     expect(screen.getByText("A safe local failure occurred.")).toBeVisible();
-    expect(screen.getByText("Review Diagnostics for the recorded cause and recovery guidance.")).toBeVisible();
-    expect(screen.getByText("Reference: pending local diagnostic")).toBeVisible();
+    // Nothing more is known, so the link to Diagnostics is all that follows.
+    expect(screen.getByRole("link", { name: "View diagnostics" })).toBeVisible();
+    expect(screen.queryByText(/Reference:/)).toBeNull();
+    expect(screen.getByRole("alert").querySelectorAll("small")).toHaveLength(0);
   });
 
   it("shows the correlated exact cause and impact inline", () => {

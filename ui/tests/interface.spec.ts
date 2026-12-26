@@ -2394,6 +2394,24 @@ test("phone shell Butler thread keeps its heading and actions legible", async ({
   await expect(heading).toBeVisible();
 });
 
+test("the unavailable notice is one card with its whole message and action in view", async ({page}, info) => {
+  await page.route("**/api/v1/**", route => route.abort("connectionrefused"));
+  await page.goto("/?view=chat");
+  const banner = page.locator(".workspace-state-banner.failed");
+  const reconnect = banner.getByRole("button", {name: "Reconnect"});
+  await expect(reconnect).toBeVisible({timeout: 15_000});
+  await expect(banner.getByRole("link", {name: "View diagnostics"})).toBeVisible();
+  const notice = banner.getByRole("alert");
+  expect(await notice.evaluate(node => { const style = getComputedStyle(node); return [style.borderTopWidth, style.backgroundColor]; })).toEqual(["0px", "rgba(0, 0, 0, 0)"]);
+  // The notices area scrolls when it is too tall; this one must not need to.
+  expect(await page.locator(".workspace-notices").evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThanOrEqual(1);
+  const [text, button] = [(await notice.boundingBox())!, (await reconnect.boundingBox())!];
+  if (info.project.name === "narrow") {
+    expect(button.y).toBeGreaterThanOrEqual(text.y + text.height);
+    expect(Math.abs(button.width - text.width)).toBeLessThanOrEqual(1);
+  } else expect(button.x).toBeGreaterThanOrEqual(text.x + text.width);
+});
+
 test("Butler board cards and headers use their full width beside the action icons", async ({page}, info) => {
   const project = {id: "scratch-project", name: "Quarterly payments review"};
   await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: []}}));

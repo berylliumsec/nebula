@@ -40,7 +40,7 @@ function MemoryRow({ item, onEdit, onDelete, editing, deleting, busy, disabled, 
     : length < MEMORY_MIN ? `Use at least ${MEMORY_MIN} characters.` : "";
   return <li className={styles.row}>
     <details>
-      <summary><span className={styles.preview}>{preview}</span><small>{scopeLabel[item.scope]} · {item.sourceLabel} · Updated {dateLabel(item.updatedAt)}</small></summary>
+      <summary><span className={styles.preview}>{preview}</span><small>{scopeLabel[item.scope]} · {item.sourceLabel} · Updated {dateLabel(item.updatedAt)}</small><ChevronDown className={styles.rowChevron} size={16} aria-hidden="true" /></summary>
       <div className={styles.rowBody}>
         {item.content.length > 170 && <p className={styles.fullContent}>{item.content}</p>}
         {item.sourceRef && <p className={styles.source}>Source reference <code>{item.sourceRef}</code></p>}
@@ -58,14 +58,15 @@ function MemoryRow({ item, onEdit, onDelete, editing, deleting, busy, disabled, 
   </li>;
 }
 
-function ButlerMemoryForProject({ api, projectId, coreState, refreshRevision }: {
+function ButlerMemoryForProject({ api, projectId, coreState, refreshRevision, titled = false }: {
   api?: ApiClient;
   projectId: string;
   coreState: "checking" | "online" | "offline";
   refreshRevision: number;
+  titled?: boolean;
 }) {
   const panelId = useId();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(titled);
   const [queryDraft, setQueryDraft] = useState("");
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<ButlerMemoryResult>();
@@ -132,10 +133,10 @@ function ButlerMemoryForProject({ api, projectId, coreState, refreshRevision }: 
     }
   };
 
-  return <section className={styles.root} aria-label="Butler memory">
-    <button className={styles.toggle} type="button" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen((value) => !value)}>
+  return <section className={styles.root} data-titled={titled || undefined} aria-label="Butler memory">
+    {!titled && <button className={styles.toggle} type="button" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen((value) => !value)}>
       <BookOpen size={17} aria-hidden="true" /><span>Memory</span><ChevronDown className={open ? styles.chevronOpen : undefined} size={17} aria-hidden="true" />
-    </button>
+    </button>}
     {open && <div id={panelId} className={styles.panel}>
       <div className={styles.intro}><p>Butler remembers useful preferences and lessons as work happens.</p><button className={styles.refresh} type="button" aria-label="Refresh Butler memory" title="Refresh Butler memory" disabled={!api || coreState !== "online" || loading} onClick={() => void load()}><RefreshCw size={17} aria-hidden="true" /></button></div>
       <form className={styles.search} onSubmit={(event) => { event.preventDefault(); const next = queryDraft.trim(); if (next === query) void load(); else { setResult(undefined); setQuery(next); } }}>
@@ -165,6 +166,7 @@ function ButlerMemoryForProject({ api, projectId, coreState, refreshRevision }: 
 }
 
 /** Keying by project discards prior-project presentation and in-flight reads immediately. */
-export function ButlerMemory(props: { api?: ApiClient; projectId: string; coreState: "checking" | "online" | "offline"; refreshRevision?: number }) {
+/** `titled`: the page around it already says Memory, so it is open and has no heading of its own. */
+export function ButlerMemory(props: { api?: ApiClient; projectId: string; coreState: "checking" | "online" | "offline"; refreshRevision?: number; titled?: boolean }) {
   return <ButlerMemoryForProject key={props.projectId} {...props} refreshRevision={props.refreshRevision ?? 0} />;
 }

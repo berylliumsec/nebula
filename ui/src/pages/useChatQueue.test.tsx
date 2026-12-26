@@ -184,3 +184,13 @@ it("a queue change refused after another chat opened reports nothing there", asy
   expect(result.current.error).toBeUndefined();
   expect(result.current.busy).toBe(false);
 });
+
+it("says a lost connection in plain words, and keeps what Core said", async () => {
+  const api = { request: vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch")).mockRejectedValueOnce(new Error("The queue is held")), requestIfChanged: vi.fn(async () => ({ value: queueWith(), etag: "1" })) } as unknown as ApiClient;
+  const { result, unmount } = renderHook(() => useChatQueue(api, "session"));
+  await act(async () => { await result.current.reload(); });
+  expect(result.current.error).toBe("The queue could not be read because Core did not answer.");
+  await act(async () => { await result.current.reload(); });
+  expect(result.current.error).toMatch(/^The queue is held\. Reference: err_/);
+  unmount();
+});

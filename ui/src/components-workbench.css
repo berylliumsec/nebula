@@ -171,6 +171,10 @@ body {
   font-size: 12px;
 }
 .workspace-state-banner > span { display: grid; gap: 2px; }
+/* The banner is the card; the error inside it is only its text. */
+.workspace-state-banner > .diagnostic-error-notice.compact { flex: 1 1 auto; padding: 2px 0; border: 0; border-radius: 0; background: transparent; }
+.workspace-state-banner > .diagnostic-error-notice.compact > .diagnostic-error-dismiss { margin: -4px 0; }
+.workspace-state-banner > .button { flex: 0 0 auto; }
 .workspace-state-banner small { color: var(--muted); }
 .workspace-state-banner.degraded { border-color: color-mix(in srgb, var(--orange) 38%, var(--border)); }
 .workspace-state-banner.failed { border-color: color-mix(in srgb, var(--red) 38%, var(--border)); }
@@ -2440,6 +2444,9 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
   .host-folder-dialog > footer .button { min-width: 0; width: 100%; min-height: 48px; justify-content: center; padding-inline: 8px; }
   .main-content:has(> .sessions-page.chat-active) { display: flex; min-height: 0; flex-direction: column; overflow: hidden; }
   .workspace-state-banner { margin-inline: 12px; }
+  .workspace-state-banner.failed:has(> .diagnostic-error-notice) { align-items: stretch; flex-direction: column; gap: 8px; margin-bottom: 8px; padding: 12px; }
+  .workspace-state-banner > .diagnostic-error-notice.compact > .diagnostic-error-dismiss { margin: -12px -12px 0 0; }
+  .section-heading { align-items: center; }
   .workspace-state-banner.update { align-items: stretch; flex-direction: column; gap: 9px; }
   .diagnostics-unavailable { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: start; gap: 8px 10px; margin-inline: 10px; }
   .diagnostics-unavailable > svg { margin-top: 2px; }

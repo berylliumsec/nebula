@@ -320,13 +320,15 @@ function AuthorityEditor({ api, projectId, coreState, overview, onSaved }: {
 }
 
 /** Standalone project oversight surface. Core's overview is the sole state authority. */
-export function ButlerOversight({ api, projectId, coreState, onNavigate, onIncidentChanged, compact = false, openRevision = 0 }: {
+export function ButlerOversight({ api, projectId, coreState, onNavigate, onIncidentChanged, compact = false, titled = false, openRevision = 0 }: {
   api?: ApiClient;
   projectId: string;
   coreState: "checking" | "online" | "offline";
   onNavigate?(path: string): void;
   onIncidentChanged?(): void;
   compact?: boolean;
+  /** The page around it already says Oversight. */
+  titled?: boolean;
   openRevision?: number;
 }) {
   const { overview, loading, loadingMore, error, refresh, loadMore } = useButlerOverview(api, projectId, coreState);
@@ -396,9 +398,9 @@ export function ButlerOversight({ api, projectId, coreState, onNavigate, onIncid
     </section>;
   }
 
-  return <section className={styles.root} aria-label="Butler oversight">
+  return <section className={styles.root} data-titled={titled || undefined} aria-label="Butler oversight">
     <header className={styles.header}>
-      <div><h2>Oversight</h2><small>{overview ? `${overview.summary.watchedGoals} watched goal${overview.summary.watchedGoals === 1 ? "" : "s"} · ${overview.authority[0].toUpperCase() + overview.authority.slice(1)}` : "Selected project"}</small></div>
+      <div>{!titled && <h2>Oversight</h2>}<small>{overview ? `${overview.summary.watchedGoals} watched goal${overview.summary.watchedGoals === 1 ? "" : "s"} · ${overview.authority[0].toUpperCase() + overview.authority.slice(1)}` : "Selected project"}</small></div>
       <div className={styles.headerActions}>
         <button className={styles.refresh} type="button" aria-label="Refresh Butler oversight" title="Refresh Butler oversight" disabled={loading || coreState !== "online"} onClick={() => void refresh()}><RefreshCw size={17} aria-hidden="true" /></button>
         {compact && <button className={styles.refresh} type="button" aria-label="Collapse Butler oversight" title="Collapse Butler oversight" onClick={() => setExpanded(false)}><ChevronUp size={17} aria-hidden="true" /></button>}

@@ -1,4 +1,5 @@
 .root { min-width: 0; border-bottom: 1px solid var(--border); padding: 0 0 12px; overflow-wrap: anywhere; }
+.root[data-titled] { border-bottom: 0; }
 .compact { padding-bottom: 9px; }
 .compactToggle { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 0 2px; border: 0; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
 .compactToggle span { font-size: .86rem; font-weight: 600; }

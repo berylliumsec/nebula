@@ -2105,7 +2105,7 @@ export function ButlerModePage() {
           <button type="button" className={styles.iconButton} disabled={!api || sideStarting || !canBranch} aria-busy={sideStarting} aria-label="Start a side chat" title={canBranch ? "Side chat: branch this thread from Butler's latest reply" : "A side chat branches from a Butler reply; wait for Butler's first answer"} onClick={() => void startSideChat(openThreadSummary)}><GitBranch size={16} aria-hidden="true" /></button>
           {rename?.sessionId !== openThreadSummary.sessionId && <button type="button" className={styles.iconButton} disabled={Boolean(busy)} aria-label="Rename thread" title="Rename thread" onClick={() => setRename({ sessionId: openThreadSummary.sessionId, draft: openThreadSummary.title })}><Pencil size={16} aria-hidden="true" /></button>}
           <button type="button" className={styles.iconButton} disabled={running || sideRunning || Boolean(busy)} aria-label="Archive" aria-busy={busy === "archive"} title={why ?? "Archive thread"} onClick={() => void removeThread(openThreadSummary.sessionId, "archive")}><Archive size={16} aria-hidden="true" /></button>
-          <button type="button" className={`${styles.threadAction} ${styles.threadDelete}`} disabled={running || sideRunning || Boolean(busy)} title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} onClick={() => setConfirmDelete(openThreadSummary.sessionId)}>Delete</button>
+          <button type="button" className={`${styles.iconButton} ${styles.threadDelete}`} disabled={running || sideRunning || Boolean(busy)} aria-label="Delete" title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} onClick={() => setConfirmDelete(openThreadSummary.sessionId)}><Trash2 size={16} aria-hidden="true" /></button>
         </span>;
       })()}
       {boardToggle}
@@ -2244,7 +2244,7 @@ export function ButlerModePage() {
         <button type="button" className={styles.target} aria-pressed="true">New threads</button>
         <span className={styles.muted}>Starts {aboutProjects.length} threads — {askTraySummary(about)}. A thread acts only in its own project.</span>
       </div> : <div className={styles.targets}>
-        {target === "new" && <label className={styles.projectPick}><span className={styles.muted}>{openThreadSummary ? "Starts a new thread in" : "New thread in"}</span>
+        {target === "new" && visibleProjects.length > 0 && <label className={styles.projectPick}><span className={styles.muted}>{openThreadSummary ? "Starts a new thread in" : "New thread in"}</span>
           <select value={newThreadProject ?? ""} onChange={(event) => { setNewThreadProject(event.target.value); const value = event.target.value; const kept = about.filter((item) => item.project.id === value); if (kept.length !== about.length) { const dropped = about.length - kept.length; setTrayUndo({ items: about, message: `Removed ${dropped} ${dropped === 1 ? "goal" : "goals"} in other projects from the question.` }); setAbout(kept); } }} aria-label="Project for the new thread">
             {visibleProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
@@ -2325,11 +2325,11 @@ export function ButlerModePage() {
     </section>
     : section === "oversight" ? <section className={styles.pane} aria-label="Oversight">
       <div className={styles.paneHead}><h2>Oversight</h2>{projectPicker}</div>
-      {scopeProject ? <ButlerOversight key={scopeProject} api={api} projectId={scopeProject} coreState={coreState} onNavigate={(path) => navigate(path)} /> : noProject}
+      {scopeProject ? <ButlerOversight titled key={scopeProject} api={api} projectId={scopeProject} coreState={coreState} onNavigate={(path) => navigate(path)} /> : noProject}
     </section>
     : section === "memory" ? <section className={styles.pane} aria-label="Memory">
       <div className={styles.paneHead}><h2>Memory</h2>{projectPicker}</div>
-      {scopeProject ? <ButlerMemory api={api} projectId={scopeProject} coreState={coreState} /> : noProject}
+      {scopeProject ? <ButlerMemory api={api} projectId={scopeProject} coreState={coreState} titled /> : noProject}
     </section>
     : section === "notes" ? <section className={`${styles.pane} ${styles.projectNotes}`} aria-label="Project notes in Butler">
       <div className={styles.paneHead}><h2>Project notes</h2>{projectPicker}</div>
@@ -2408,7 +2408,7 @@ export function ButlerModePage() {
     </header>
     {nightError && <div className={styles.error} role="alert"><span>{nightError}</span><button type="button" className="button quiet" onClick={() => setNightError(undefined)}>Dismiss</button></div>}
     {/* Butler mode covers the app's own connection banner, so it offers the retry itself. */}
-    {coreState === "offline" && <div className={styles.error} role="alert"><span>Core is unavailable. Butler mode reconnects and reads the board again when Core answers.</span><button type="button" className="button quiet" onClick={reconnect}>Retry connection</button></div>}
+    {coreState === "offline" && <div className={styles.error} role="alert"><span>Core is unavailable. Butler mode reconnects and reads the board again when Core answers.</span><button type="button" className={styles.secondary} onClick={reconnect}>Retry connection</button></div>}
     {compact ? <>
       <div className={styles.tabs} role="tablist" aria-label="Butler mode">
         <button type="button" role="tab" aria-selected={phoneTab === "board" && section === "board"} onClick={() => setSection("board")}>Board{states?.waiting ? <span className={styles.tabCount} data-state="waiting">{states.waiting}</span> : null}</button>

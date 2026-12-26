@@ -160,4 +160,11 @@ describe("ButlerMemory", () => {
     await user.type(editor, " and clear");
     expect(save).toBeEnabled();
   });
+
+  it("is open and unnamed where the page already says Memory", async () => {
+    const request = vi.fn().mockResolvedValue({ items: [], index_status: { state: "ready" } });
+    render(<ButlerMemory api={client(request)} projectId="project-a" coreState="online" titled />);
+    expect(await screen.findByRole("searchbox", { name: "Search Butler memory" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Memory" })).toBeNull();
+  });
 });

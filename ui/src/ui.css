@@ -427,11 +427,13 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
 .chat-goal-panel.empty > .chat-goal-chip { min-height: 30px; padding: 4px 10px; border: 1px solid var(--border-soft); border-radius: 8px; color: var(--muted-strong); background: var(--surface-hover); font-size: 12px; }
 .chat-goal-panel.empty > .chat-goal-chip:hover:not(:disabled) { color: var(--text-strong); }
 @media (max-width: 760px), (pointer: coarse) { .chat-goal-panel.empty > .chat-goal-chip { min-height: 44px; } }
+@media (max-width: 760px) { .chat-composer-context .chat-goal-panel.empty > .chat-goal-chip { border-color: transparent; background: transparent; } }
 /* The empty findings table explains itself and offers the next action. */
 .findings-empty-row > td { padding: 36px 16px; }
 .findings-empty-row .standard-empty-state { margin-inline: auto; border: 0; background: transparent; }
 .findings-table .findings-empty-row > td::before { content: none; }
 .chat-composer-context .chat-goal-panel.empty { margin: 2px 0 0 2px; }
+@media (max-width: 760px) { .chat-composer-context .chat-goal-panel.empty { margin-left: 8px; } }
 @media (max-width: 760px) {
   /* Phone chrome: status chips read as ghost icons; the assistant header stays on one line. */
   .top-bar :where(.connection-chip, .command-trigger, .top-bar-public-ip) { border-color: transparent; background: transparent; box-shadow: none; }
