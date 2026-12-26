@@ -9,6 +9,7 @@ import json
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -551,6 +552,36 @@ async def test_mode_change_exposes_active_runs_and_waits_for_an_explicit_interru
         notebooks.finish_policy_change(project.id)
 
     (await scenario())
+
+
+async def test_changed_settings_keep_the_container_of_a_running_notebook(tmp_path):
+    _store, project, notebooks = await _project(tmp_path)
+    policy = AutomationProjectPolicy(engagement_id=project.id, execution_mode="docker")
+    closed = []
+
+    class Restarted(Exception):
+        """The shared container was replaced; the rest needs a real runtime."""
+
+    class Runtime:
+        async def close_session(self, session_id):
+            closed.append(session_id)
+
+        async def runtime_info(self, **_kwargs):
+            raise Restarted
+
+    notebooks.automation_runtime = Runtime()
+    running = SimpleNamespace(active_run="run")
+    notebooks.workers[(project.id, "running.ipynb")] = running
+    notebooks._sessions[project.id] = ("shared", policy.revision - 1)
+
+    with pytest.raises(NotebookConflict, match="another notebook"):
+        await notebooks._worker_command(project.id, policy)
+    assert closed == []
+
+    running.active_run = None
+    with pytest.raises(Restarted):
+        await notebooks._worker_command(project.id, policy)
+    assert closed == ["shared"]
 
 
 async def test_queued_interrupt_during_kernel_start_remains_interrupted(tmp_path):

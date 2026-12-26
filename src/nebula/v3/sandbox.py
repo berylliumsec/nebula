@@ -1347,6 +1347,9 @@ class ContainerSandboxRunner(SandboxRunner):
             "LANG",
             "LC_ALL",
             "NEBULA_OUTPUT_DIR",
+            # The approved target of a reviewed run with scoped network access.
+            "NEBULA_PORTS",
+            "NEBULA_TARGET",
             "PATH",
             "TZ",
             "TERM",

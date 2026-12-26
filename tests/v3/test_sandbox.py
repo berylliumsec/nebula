@@ -1757,6 +1757,16 @@ async def test_run_stream_cancelled_while_feeding_stdin_removes_container_and_le
     ]
 
 
+def test_a_reviewed_runs_approved_target_is_allowed_in_its_environment(tmp_path):
+    runner = ContainerSandboxRunner(
+        runtime="/usr/bin/podman", workspace_roots=[tmp_path]
+    )
+    target = {"NEBULA_TARGET": "192.0.2.10", "NEBULA_PORTS": "[443]"}
+    assert runner._validate(_request(tmp_path, environment=target)) is None
+    with pytest.raises(SandboxError, match="NEBULA_TOKEN"):
+        runner._validate(_request(tmp_path, environment={"NEBULA_TOKEN": "x"}))
+
+
 def test_workspace_path_with_double_quote_is_rejected_as_unsafe_mount(tmp_path):
     workspace = tmp_path / 'linked "folder"'
     workspace.mkdir()
