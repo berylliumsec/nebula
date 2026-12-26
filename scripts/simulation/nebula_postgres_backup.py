@@ -87,6 +87,9 @@ def _run(arguments: list[str], settings: dict[str, str]) -> bytes:
     environment = {
         key: value for key, value in os.environ.items() if not key.startswith("PG")
     }
+    if "PGPASSFILE" in os.environ:
+        # Core's URL may leave the password to this file.
+        environment["PGPASSFILE"] = os.environ["PGPASSFILE"]
     result = subprocess.run(
         arguments,
         env={**environment, **settings},

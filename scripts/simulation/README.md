@@ -124,7 +124,7 @@ No rollback release or rollback snapshot is kept. A deployment creates:
 | Half-built release and source archive | `releases/.<sha>.<pid>.new`, `.source-<sha>.<pid>.tar` | on a failed `prepare`, or later once that process is gone |
 | Immutable release | `releases/<sha>` | after `promote`/`rollback`, unless in use |
 | Core's retained copy of each staged release | `state/v3/runtime/releases/<sha>` | after `promote`/`rollback`, unless in use |
-| Rollback snapshot or operator backup | `rollback-backups/<name>` | by the next promotion; a `--backup` run keeps its own |
+| Rollback snapshot or operator backup | `rollback-backups/<name>` | by the next promotion; a backup stays with the promotion it was requested for, also when that is resumed without `--backup` |
 | Temporary state and `current` swap files | `.<name>.json.<pid>.tmp`, `.current.<pid>.new` | once that process is gone |
 
 After every `promote` and `rollback`, including a partial promotion
@@ -240,7 +240,9 @@ until no held project has chat work (up to the hold grace plus
 `PROJECT_HOLD_WAIT_SECONDS`), restarts the supervisor and then releases those
 holds, also when activation fails. `hold --reason <why> [--project <id>]...`
 and `release-holds` place and release holds for a stop or wind-down. With
-`--project` only the named projects are held and waited for. Every
+`--project` only the named projects are held and waited for, or released. A
+held project counts as quiet once Core reports it `held` with no active turns;
+an interrupted chat that waits for the operator is listed under `waiting_turns`. Every
 placed hold is saved in `project-holds.json` until Core confirms its release,
 and a host restart releases only the holds it placed. The entry is written
 before the request is sent, so a hold whose answer was lost is still found.
@@ -369,6 +371,8 @@ An available supervisor response always blocks the offline path. Automatic
 legacy recovery after failed candidate health uses only the positive legacy
 classification captured for that same cutover attempt.
 
-Install all three scripts together from a reviewed commit with atomic renames
+Install `nebula_deployer.py` and the four modules it imports
+(`nebula_deploy_gate.py`, `nebula_staged_deployer.py`, `nebula_deploy_cleanup.py`
+and `nebula_postgres_backup.py`) together from a reviewed commit with atomic renames
 while the deploy lock is free. Verify their hashes against the commit. This
 updates deployment automation without restarting Core.

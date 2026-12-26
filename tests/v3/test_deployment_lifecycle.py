@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import asyncio
+import importlib
 import os
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from nebula.v3.database import (
     RuntimeProcessRow,
     RuntimeInstanceRow,
 )
-from sqlalchemy import select, update
+from sqlalchemy import create_engine, select, update
 from nebula.v3.database_pool import PoolSettings
 from nebula.v3.deployments import DeploymentCoordinator, checkpoint_digest
 from nebula.v3.deployment_protocol import (
@@ -921,3 +922,59 @@ async def test_waiting_claim_rechecks_runtime_expiry_after_process_lock(
         )
     with pytest.raises(LeaseLost):
         await asyncio.wait_for(claim, timeout=5)
+
+
+async def test_deployer_reads_the_idle_retirement_that_core_records(
+    host, location, monkeypatch
+):
+    """The simulation deployer accepts a worker that retired during a host swap
+    only on this evidence, so its SQL must match what Core writes."""
+    if not str(location).startswith("postgresql"):
+        pytest.skip("the deployer reads PostgreSQL only")
+    scripts = Path(__file__).resolve().parents[2] / "scripts/simulation"
+    monkeypatch.syspath_prepend(str(scripts))
+    deployer = importlib.import_module("nebula_deployer")
+    coordinator, store = host
+    project, version = str(uuid4()), "a" * 40
+    await store.create(Engagement(id=project, name="Retiring project"))
+    await coordinator.stage(
+        manifest(version), Path("/isolated/releases") / version, "a" * 64
+    )
+    runtime_id = await worker(host, version)
+    lease = await coordinator.coordination.claim_project(project, runtime_id)
+    engine = create_engine(location)
+
+    def rows(query: str) -> list[str]:
+        with engine.connect() as connection:
+            return [
+                {True: "t", False: "f"}.get(value, str(value))
+                for (value,) in connection.exec_driver_sql(query)
+            ]
+
+    monkeypatch.setattr(deployer, "_readonly_postgres_rows", rows)
+
+    def retired(fence: int = lease.fencing_token, owner: str = runtime_id) -> bool:
+        return deployer.recorded_idle_retirement(project, fence, runtime_id=owner)
+
+    try:
+        assert not retired() and not deployer.recorded_version_retirement(version)
+        assert await coordinator.request_project_retirement(lease) is True
+        checkpoint = await coordinator.quiesce_checkpoint(lease, local_blockers=[])
+        assert not retired()
+        await coordinator.release_quiesced_project(lease, checkpoint=checkpoint)
+
+        assert retired()
+        assert deployer.recorded_idle_retirement(project, lease.fencing_token)
+        assert not retired(fence=lease.fencing_token + 1)
+        assert not retired(owner=str(uuid4()))
+        # Still draining: the version leaves only with the retired process.
+        assert not deployer.recorded_version_retirement(version)
+        async with coordinator.database.session() as session:
+            await session.execute(
+                update(RuntimeProcessRow)
+                .where(RuntimeProcessRow.runtime_id == runtime_id)
+                .values(state="retired")
+            )
+        assert deployer.recorded_version_retirement(version)
+    finally:
+        engine.dispose()

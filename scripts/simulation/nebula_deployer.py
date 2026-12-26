@@ -287,9 +287,19 @@ def sha256(path: Path) -> str:
 def atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-    temporary.chmod(0o600)
+    with temporary.open("w") as handle:
+        handle.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        handle.flush()
+        os.fchmod(handle.fileno(), 0o600)
+        # A journal must survive a power loss: without this the rename can
+        # reach the disk before the contents, leaving an empty state file.
+        os.fsync(handle.fileno())
     os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def state() -> dict[str, Any]:
@@ -2342,6 +2352,11 @@ def host_status_snapshot(
         )
     residents = status.get("resident_versions")
     projects = status.get("projects")
+    target = status.get("target_execution_version")
+    if target is not None and (
+        not isinstance(target, str) or not SHA.fullmatch(target)
+    ):
+        raise RuntimeError("Supervisor execution target is invalid")
     if (
         not isinstance(residents, list)
         or any(
@@ -2383,6 +2398,7 @@ def host_status_snapshot(
         "health": deployment_health,
         "api_version": status["api_version"],
         "resident_versions": sorted(set(residents)),
+        "target_execution_version": target,
         "projects": owners,
     }
 
@@ -2557,6 +2573,44 @@ def verified_core_recovery(project_id: str, current: dict[str, Any]) -> bool:
     return len(rows) == 1
 
 
+def recorded_idle_retirement(
+    project_id: str, fencing_token: int, *, runtime_id: str | None = None
+) -> bool:
+    """Whether Core recorded that the owner at this fence retired while idle.
+
+    Core commits this receipt in the transaction that clears the owner, after
+    the worker proved its cleanup. The fence is raised by every claim and never
+    by a release, so project and fence name one ownership grant; ``runtime_id``
+    also checks who held it. Other releases (a host shutdown, a dead owner)
+    record another reason or action and are not accepted.
+    """
+
+    if not _exact_uuid(project_id) or (
+        runtime_id is not None and not _exact_uuid(runtime_id)
+    ):
+        return False
+    rows = _readonly_postgres_rows(
+        "SELECT id FROM deployment_receipts WHERE action = 'project.quiesced' AND "
+        f"result->>'project_id' = '{project_id}' AND "
+        f"result->>'fencing_token' = '{int(fencing_token)}' AND "
+        + (f"result->>'runtime_id' = '{runtime_id}' AND " if runtime_id else "")
+        + "result->>'reason' = 'idle_chat_project' LIMIT 1"
+    )
+    return len(rows) == 1
+
+
+def recorded_version_retirement(version: str) -> bool:
+    """Whether Core recorded every execution worker of this version as retired."""
+
+    if not SHA.fullmatch(version):
+        return False
+    return _readonly_postgres_rows(
+        "SELECT count(*) FILTER (WHERE state = 'retired') > 0 AND "
+        "count(*) FILTER (WHERE state <> 'retired') = 0 FROM runtime_processes "
+        f"WHERE role = 'execution' AND version = '{version}'"
+    ) == ["t"]
+
+
 def require_preserved_workers(
     before: dict[str, Any],
     after: dict[str, Any],
@@ -2564,6 +2618,33 @@ def require_preserved_workers(
     admitted_version: str | None = None,
     accepted_dead_owner: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Refuse every owner change that Core's own records do not explain.
+
+    Core keeps serving projects while the supervisor is replaced. It may start
+    an unowned project on ``admitted_version`` or on its current execution
+    target, under a higher fence, and an idle worker may retire, which Core
+    records. Those two, one after the other included, and a recovery Core
+    verified are accepted; anything else is refused.
+    """
+    # Core starts workers only on its execution target. It is still the old
+    # release here: the target moves to the new one after the host swap.
+    admitting = {admitted_version, after.get("target_execution_version")} - {None}
+    kept_owner_versions: set[str | None] = set()
+
+    def admitted_or_retired(
+        project_id: str, before_fence: int, current: dict[str, Any]
+    ) -> bool:
+        """Whether a project nobody owned at ``before_fence`` got here by itself."""
+        if current["runtime_id"] is None:
+            return current["fencing_token"] == before_fence or (
+                current["fencing_token"] > before_fence
+                and recorded_idle_retirement(project_id, current["fencing_token"])
+            )
+        return (
+            current["fencing_token"] > before_fence
+            and current["runtime_version"] in admitting
+        )
+
     previous_projects = before["projects"]
     current_projects = after["projects"]
     missing = sorted(set(previous_projects) - set(current_projects))
@@ -2573,19 +2654,11 @@ def require_preserved_workers(
     for project_id, previous in previous_projects.items():
         current = current_projects[project_id]
         if previous["runtime_id"] is None:
-            if current["runtime_id"] is None:
-                if current["fencing_token"] != previous["fencing_token"]:
-                    raise RuntimeError(
-                        f"Host restart changed the fencing token for unowned project {project_id}"
-                    )
-                continue
-            if (
-                admitted_version is None
-                or current["runtime_version"] != admitted_version
-                or current["fencing_token"] <= previous["fencing_token"]
-            ):
+            if not admitted_or_retired(project_id, previous["fencing_token"], current):
                 raise RuntimeError(
-                    f"Host restart assigned an unowned project outside the exact admitted release: {project_id}"
+                    f"Host restart changed the fencing token for unowned project {project_id}"
+                    if current["runtime_id"] is None
+                    else f"Host restart assigned an unowned project outside the exact admitted release: {project_id}"
                 )
             continue
         if (
@@ -2603,6 +2676,7 @@ def require_preserved_workers(
             )
             if accepted_transition:
                 if verified_dead_owner_recovery(accepted_dead_owner, current):
+                    kept_owner_versions.add(previous["runtime_version"])
                     continue
                 raise DeadOwnerRecoveryPending(
                     f"Accepted dead owner recovery is not verified for project {project_id}"
@@ -2615,19 +2689,31 @@ def require_preserved_workers(
             ):
                 # Core recovered this project onto a newer incarnation of an
                 # already resident (or the admitted) version and verified it.
+                kept_owner_versions.add(previous["runtime_version"])
+                continue
+            if admitted_or_retired(
+                project_id, previous["fencing_token"], current
+            ) and recorded_idle_retirement(
+                project_id,
+                previous["fencing_token"],
+                runtime_id=previous["runtime_id"],
+            ):
+                # The recorded owner retired while idle. The project is now
+                # unowned, or was opened again on Core's execution target.
                 continue
             raise RuntimeError(
                 f"Host restart changed the existing execution owner for project {project_id}"
             )
-        if previous["runtime_id"] is not None:
-            retained += 1
+        kept_owner_versions.add(previous["runtime_version"])
+        retained += 1
     previous_residents = set(before["resident_versions"])
     current_residents = set(after["resident_versions"])
+    departed = previous_residents - current_residents
     if (
-        not previous_residents <= current_residents
-        or current_residents
-        - previous_residents
-        - ({admitted_version} if admitted_version is not None else set())
+        current_residents - previous_residents - admitting
+        # A version leaves only with its idle workers, never with an owner.
+        or departed & kept_owner_versions
+        or not all(recorded_version_retirement(item) for item in sorted(departed))
     ):
         raise RuntimeError(
             "Host restart changed resident execution versions unexpectedly"
@@ -3275,19 +3361,34 @@ def _await_unanswered_hold(
 
 
 def release_project_holds(
-    *, reason: str, deployment_prefix: str | None = None
+    *,
+    reason: str,
+    deployment_prefix: str | None = None,
+    project_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Release the holds this deployer placed and saved; report each.
 
     ``deployment_prefix`` limits release to holds whose deployment ID starts
     with it, so a host restart never releases an operator's stop holds.
-    ``not_held`` names saved placements that Core never carried out.
+    ``project_ids`` limits it to those projects; one without a saved hold is
+    reported as failed. ``not_held`` names saved placements that Core never
+    carried out.
     """
     saved = _saved_holds()
     released: dict[str, Any] = {}
     not_held: list[str] = []
-    failed: dict[str, str] = {}
+    failed: dict[str, str] = {
+        project_id: "this deployer has no saved hold for this project"
+        for project_id in project_ids or []
+        if project_id not in saved
+    }
+    # Core answers a repeated key from its record and refuses it with another
+    # body, so a retry with a new reason needs its own key. Releasing twice is
+    # safe: Core keeps the first release and resumes only goals still marked.
+    reason_key = hashlib.sha256(reason.encode()).hexdigest()[:16]
     for project_id, entry in sorted(saved.items()):
+        if project_ids is not None and project_id not in project_ids:
+            continue
         if deployment_prefix is not None and not (
             isinstance(entry, dict)
             and str(entry.get("deployment_id", "")).startswith(deployment_prefix)
@@ -3314,7 +3415,7 @@ def release_project_holds(
                 f"engagements/{quote(project_id, safe='')}/hold/"
                 f"{quote(hold_id, safe='')}/release",
                 {"reason": reason},
-                idempotency_key=f"project-hold-release:{hold_id}",
+                idempotency_key=f"project-hold-release:{hold_id}:{reason_key}",
             )
         except (HTTPError, OSError, ValueError, KeyError) as error:
             failed[project_id] = str(error)[:300]
@@ -3343,6 +3444,25 @@ def release_project_holds(
     }
 
 
+def _held_without_active_turns(project_id: str) -> bool:
+    """Whether Core holds this project and none of its turns is active.
+
+    Chat activity also lists a turn that was interrupted and waits for the
+    operator. It runs nothing, a hold does not end it, and none may start
+    while the project is held, so it never becomes idle by waiting.
+    """
+    try:
+        view = api().get(_hold_path(project_id))
+    except (OSError, ValueError):
+        return False  # Unread is not quiet; the caller's bound still applies.
+    return (
+        isinstance(view, dict)
+        and view.get("held") is True
+        and type(view.get("active_turns")) is int
+        and view["active_turns"] == 0
+    )
+
+
 def hold_projects_until_quiet(
     *,
     deployment_id: str,
@@ -3358,6 +3478,8 @@ def hold_projects_until_quiet(
     and any project that becomes busy while this waits is held too. Core stops what is still running after the grace.
     ``held_by_others`` names projects somebody else already holds: they are
     waited for too, but their holds are not this deployer's to release.
+    ``waiting_turns`` names interrupted turns that still wait for the operator
+    in a project Core reports held with no active turn.
     """
     started = time.monotonic()
     deadline = started + grace_seconds + PROJECT_HOLD_WAIT_SECONDS
@@ -3392,11 +3514,18 @@ def hold_projects_until_quiet(
                     "reason": hold["reason"],
                     "deployment_id": hold["deployment_id"],
                 }
+        waiting = {
+            project_id: value["turns"]
+            for project_id, value in busy.items()
+            if _held_without_active_turns(project_id)
+        }
+        busy = {key: value for key, value in busy.items() if key not in waiting}
         if not busy:
             return {
                 "quiet_after_seconds": round(time.monotonic() - started, 1),
                 "holds": held,
                 **({"held_by_others": others} if others else {}),
+                **({"waiting_turns": waiting} if waiting else {}),
             }
         if time.monotonic() >= deadline:
             raise RuntimeError(
@@ -4116,9 +4245,12 @@ def _activate_supervisor_host(
                     )
             if unit_state(SERVICE) == "active":
                 existing["running_operations"] = wait_no_running_operations()
-            existing["restart_boundary"] = wait_quiet_restart_boundary(
-                accepted_dead_owner
-            )
+                existing["restart_boundary"] = wait_quiet_restart_boundary(
+                    accepted_dead_owner
+                )
+            # Otherwise the stop was interrupted after it took the host down.
+            # The journal keeps the boundary taken before that stop, and no
+            # Core is left to ask; only starting the host brings it back.
             readback = _switch_supervisor_host(
                 version,
                 release=release,
@@ -5446,6 +5578,20 @@ def _core_versions(record: dict[str, Any]) -> dict[str, str] | None:
     return versions_in_use(record, status, host_version)
 
 
+def _requested_backups(
+    record: dict[str, Any], version: str | None = None
+) -> list[dict[str, str]]:
+    """Backups the operator asked for, optionally only those before ``version``."""
+    saved = record.get("operator_backups")
+    return [
+        item
+        for item in (saved if isinstance(saved, list) else [])
+        if isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and (version is None or item.get("version") == version)
+    ]
+
+
 def deployment_cleanup(
     *,
     snapshots: bool,
@@ -5456,7 +5602,7 @@ def deployment_cleanup(
     """Delete what deployments created that the running Core does not use.
 
     No rollback release or snapshot is kept. A backup the operator asked for
-    in this run (``keep_snapshots``) stays until the next promotion. Nothing
+    for this promotion (``keep_snapshots``) stays until the next one. Nothing
     is deleted on a path a running process uses, and an unreadable deployment
     status keeps every release. Failures are reported, never raised: the
     deployment's own result stands.
@@ -5500,6 +5646,15 @@ def deployment_cleanup(
         return result
     removed_paths = {item["path"] for item in result["removed"]}
     record = state()
+    requested = [
+        item
+        for item in _requested_backups(record)
+        if os.path.realpath(item["path"]) not in removed_paths
+    ]
+    if requested:
+        record["operator_backups"] = requested
+    else:
+        record.pop("operator_backups", None)
     for field in ("rollback_backup", "initial_backup", "post_state"):
         # The plan names resolved paths; the record keeps the configured ones.
         saved = record.get(field)
@@ -5543,6 +5698,10 @@ def prune_artifacts(*, delete: bool) -> dict[str, Any]:
         and isinstance(record.get("rollback_backup"), str)
         else ()
     )
+    pending = record.get("pending")
+    if isinstance(pending, str):
+        # Requested for a promotion that has not finished yet.
+        keep += tuple(item["path"] for item in _requested_backups(record, pending))
     return deployment_cleanup(
         snapshots=True,
         keep_snapshots=keep,
@@ -5551,18 +5710,27 @@ def prune_artifacts(*, delete: bool) -> dict[str, Any]:
     )
 
 
-def _with_cleanup(action, *, snapshots: bool, backup_fields: tuple[str, ...] = ()):
+def _with_cleanup(
+    action,
+    *,
+    snapshots: bool,
+    backup_fields: tuple[str, ...] = (),
+    version: str | None = None,
+):
     """Run a deployment action, then remove what it no longer needs.
 
     ``snapshots`` says whether rollback snapshots may go: only after a
     promotion to a new candidate. A partial promotion is a result, so it is
     cleaned up too. A failed action removes nothing: ``prepare`` already
     removed its own build scratch, and the next deployment removes the rest.
+    Backups requested for ``version`` stay, also when an earlier run took them.
     """
     result = action()
     kept = tuple(
         result[field] for field in backup_fields if isinstance(result.get(field), str)
     )
+    if version is not None:
+        kept += tuple(item["path"] for item in _requested_backups(state(), version))
     return {
         **result,
         "artifact_cleanup": deployment_cleanup(
@@ -5573,10 +5741,12 @@ def _with_cleanup(action, *, snapshots: bool, backup_fields: tuple[str, ...] = (
 
 def promote(*, backup: bool = False) -> dict[str, Any]:
     """Promote the pending candidate, then delete what nothing uses any more."""
+    pending = state().get("pending")
     return _with_cleanup(
         lambda: _promote(backup=backup),
-        snapshots=isinstance(state().get("pending"), str),
+        snapshots=isinstance(pending, str),
         backup_fields=("operator_backup", "rollback_backup"),
+        version=pending if isinstance(pending, str) else None,
     )
 
 
@@ -5596,6 +5766,13 @@ def _promote(*, backup: bool = False) -> dict[str, Any]:
         operator_backup = str(
             operator_database_backup(f"operator-pre-{pending}-{int(time.time())}")
         )
+        # Saved before promoting: a resumed run has no --backup flag and would
+        # otherwise delete this one as unused.
+        record["operator_backups"] = [
+            *_requested_backups(record),
+            {"path": operator_backup, "version": pending},
+        ]
+        atomic_json(STATE, record)
     result = staged_deployer(record).promote(pending)
     if operator_backup is not None:
         result = {**result, "operator_backup": operator_backup}
@@ -5818,7 +5995,8 @@ def main() -> int:
         action="append",
         help=(
             "hold: hold this project (repeat); without it every project is held, "
-            "as a whole-Core stop needs"
+            "as a whole-Core stop needs. release-holds: release only this "
+            "project's saved hold (repeat); without it every saved hold"
         ),
     )
     parser.add_argument(
@@ -5903,28 +6081,33 @@ def main() -> int:
         "hold",
         "release-holds",
     }:
-        raise RuntimeError("--project and --reason are supported only with hold")
+        raise RuntimeError(
+            "--project and --reason are supported only with hold and release-holds"
+        )
     if args.delete and args.action != "prune-artifacts":
         raise RuntimeError("--delete is supported only with prune-artifacts")
     if args.action == "hold" and not args.reason:
         raise RuntimeError("hold requires --reason")
     if not 0 <= args.grace_seconds <= 3600:
         raise RuntimeError("--grace-seconds must be between 0 and 3600")
+    if args.action == "status":
+        # Reading takes no lock: both files are replaced whole, and a running
+        # promotion is when their contents are wanted.
+        result = {"status": "state", **state(), "project_holds": _saved_holds()}
+        print(json.dumps(result, sort_keys=True))
+        return 0
     lock_path = ROOT / ".deploy.lock"
     with lock_path.open("a+") as lock:
         busy = acquire_deploy_lock(lock, lock_path, args.action)
         result = (
             {"status": "skipped", "reason": "deploy_lock_busy", "holder": busy}
             if busy is not None
-            else {
-                "status": "state",
-                **state(),
-                "project_holds": _saved_holds(),
-            }
-            if args.action == "status"
             else hold_command(args.project, args.reason, args.grace_seconds)
             if args.action == "hold"
-            else release_project_holds(reason=args.reason or "Released by the operator")
+            else release_project_holds(
+                reason=args.reason or "Released by the operator",
+                project_ids=args.project,
+            )
             if args.action == "release-holds"
             else prune_artifacts(delete=args.delete)
             if args.action == "prune-artifacts"

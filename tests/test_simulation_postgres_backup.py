@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from urllib.error import HTTPError
@@ -268,3 +269,21 @@ def test_rollback_preserves_failed_postgres_and_recovers_files_for_retry(
     assert (data / "saved-file").read_text() == "accepted state"
     assert all(not (data / name).exists() for name in backup.BACKUP_FILES)
     assert backup.contains_database_backup(Path(result["preserved_post_state"]))
+
+
+def test_backup_commands_keep_the_password_file_and_no_other_libpq_setting(
+    monkeypatch,
+):
+    monkeypatch.setenv("PGPASSFILE", "/run/secrets/pgpass")
+    monkeypatch.setenv("PGHOST", "another-server")
+    seen = {}
+
+    def run(_arguments, *, env, **_options):
+        seen.update(env)
+        return subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(backup.subprocess, "run", run)
+    backup._run(["pg_dump"], {"PGDATABASE": "nebula"})
+
+    assert seen["PGPASSFILE"] == "/run/secrets/pgpass"
+    assert seen["PGDATABASE"] == "nebula" and "PGHOST" not in seen

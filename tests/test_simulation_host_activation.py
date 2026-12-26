@@ -358,6 +358,104 @@ def test_host_activation_requires_exact_existing_worker_ownership() -> None:
         )
 
 
+def test_host_readback_accepts_admission_on_cores_current_target_only() -> None:
+    target = "b" * 40
+
+    def snapshot(runtime_id, version, fence, target_version=target) -> dict:
+        status = _status(runtime_id=runtime_id, fencing_token=fence)
+        status["projects"][0]["runtime_version"] = version
+        status["target_execution_version"] = target_version
+        return deployer.host_status_snapshot(status)
+
+    unowned = snapshot(None, None, 7)
+    assert deployer.require_preserved_workers(
+        unowned, snapshot("worker-2", target, 8), admitted_version="c" * 40
+    ) == {"retained": 0}
+    for refused in (
+        snapshot("worker-2", target, 7),  # not a new claim
+        snapshot("worker-2", "e" * 40, 8),  # not Core's target
+        snapshot("worker-2", target, 8, None),  # Core names no target
+    ):
+        with pytest.raises(RuntimeError, match="outside the exact admitted release"):
+            deployer.require_preserved_workers(
+                unowned, refused, admitted_version="c" * 40
+            )
+    # A new claim on the target does not explain what became of a live owner.
+    with pytest.raises(RuntimeError, match="changed the existing execution owner"):
+        deployer.require_preserved_workers(
+            snapshot("worker-1", target, 7), snapshot("worker-2", target, 8)
+        )
+
+
+def test_host_readback_accepts_only_a_recorded_idle_retirement(monkeypatch) -> None:
+    project = "7c1e0a52-3f4b-4d6e-9a80-2b5c6d7e8f90"
+    worker = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+    other = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a"
+    version = "b" * 40
+
+    def snapshot(runtime_id, fence, residents=(version,)) -> dict:
+        status = _status(runtime_id=runtime_id, fencing_token=fence)
+        status["projects"][0].update(
+            project_id=project, runtime_version=version if runtime_id else None
+        )
+        status.update(
+            resident_versions=list(residents), target_execution_version=version
+        )
+        return deployer.host_status_snapshot(status)
+
+    receipts: set[int] = set()
+    version_retired = False
+    queries: list[str] = []
+
+    def rows(query: str) -> list[str]:
+        queries.append(query)
+        if "deployment_receipts" in query:
+            return ["r"] if any(f"= '{fence}'" in query for fence in receipts) else []
+        if "runtime_processes" in query:
+            return ["t" if version_retired else "f"]
+        return []
+
+    monkeypatch.setattr(deployer, "_readonly_postgres_rows", rows)
+    before = snapshot(worker, 7)
+
+    # Without Core's receipt an owner that disappeared is refused.
+    with pytest.raises(RuntimeError, match="changed the existing execution owner"):
+        deployer.require_preserved_workers(before, snapshot(None, 7))
+    receipts = {7}
+    assert deployer.require_preserved_workers(before, snapshot(None, 7)) == {
+        "retained": 0
+    }
+    for part in (
+        "'project.quiesced'",
+        "'idle_chat_project'",
+        f"'{project}'",
+        f"'{worker}'",
+    ):
+        assert part in queries[-1]
+    # Retired, then opened again on Core's target.
+    assert deployer.require_preserved_workers(before, snapshot(other, 8)) == {
+        "retained": 0
+    }
+    # A fence that moved on needs a receipt for that later owner too.
+    with pytest.raises(RuntimeError, match="changed the existing execution owner"):
+        deployer.require_preserved_workers(before, snapshot(None, 8))
+    with pytest.raises(RuntimeError, match="fencing token"):
+        deployer.require_preserved_workers(snapshot(None, 7), snapshot(None, 8))
+    receipts = {7, 8}
+    deployer.require_preserved_workers(before, snapshot(None, 8))
+    deployer.require_preserved_workers(snapshot(None, 7), snapshot(None, 8))
+
+    # The last worker of a version takes that version with it, once Core has
+    # recorded every such worker as retired.
+    with pytest.raises(RuntimeError, match="resident execution versions"):
+        deployer.require_preserved_workers(before, snapshot(None, 7, ()))
+    version_retired = True
+    deployer.require_preserved_workers(before, snapshot(None, 7, ()))
+    # Never while the readback still names an owner on that version.
+    with pytest.raises(RuntimeError, match="resident execution versions"):
+        deployer.require_preserved_workers(before, snapshot(worker, 7, ()))
+
+
 def test_host_readback_accepts_only_a_verified_core_recovery(monkeypatch) -> None:
     project = "7c1e0a52-3f4b-4d6e-9a80-2b5c6d7e8f90"
     old_owner = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"

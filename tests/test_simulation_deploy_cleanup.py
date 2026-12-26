@@ -400,3 +400,55 @@ def test_failed_prepare_still_removes_its_candidate(deployer_host, monkeypatch):
         deployer.prepare()
 
     assert list(roots.candidates.iterdir()) == []
+
+
+def test_a_requested_backup_survives_a_promotion_resumed_without_the_flag(
+    deployer_host, monkeypatch
+):
+    outcomes = [RuntimeError("Core kept failing"), "waiting_for_handoffs", "promoted"]
+
+    class Staged:
+        def __init__(self, record):
+            self.record = record
+
+        def promote(self, version):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            if outcome == "promoted":
+                self.record["pending"] = None
+                deployer.atomic_json(deployer.STATE, self.record)
+            return {"status": outcome, "commit": version}
+
+    monkeypatch.setattr(deployer, "BACKUPS", deployer_host.backups)
+    monkeypatch.setattr(deployer, "staged_deployer", Staged)
+    monkeypatch.setattr(deployer, "_core_versions", lambda _record: {})
+    monkeypatch.setattr(deployer, "configured_postgres", lambda _file: {"x": "y"})
+    monkeypatch.setattr(
+        deployer,
+        "snapshot_postgres",
+        lambda directory, _settings: (directory / "postgresql.dump").write_text("d"),
+    )
+    deployer.atomic_json(
+        deployer.STATE, {"deployment_mode": "supervisor", "pending": NEW}
+    )
+
+    def backups():
+        return [item.name for item in deployer.BACKUPS.glob("operator-pre-*")]
+
+    with pytest.raises(RuntimeError, match="kept failing"):
+        deployer.promote(backup=True)
+    taken = backups()
+    assert len(taken) == 1
+    deployer.prune_artifacts(delete=True)
+    assert backups() == taken
+    for status in ("waiting_for_handoffs", "promoted"):
+        assert deployer.promote()["status"] == status
+        assert backups() == taken
+
+    # The next promotion takes no backup and removes this one, as documented.
+    deployer.atomic_json(deployer.STATE, {**deployer.state(), "pending": LIVE})
+    outcomes.append("promoted")
+    deployer.promote()
+    assert backups() == []
+    assert "operator_backups" not in deployer.state()
