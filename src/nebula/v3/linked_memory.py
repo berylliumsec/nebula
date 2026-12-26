@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from pydantic import Field, model_validator
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from .database import (
     LinkedMemoryCardRow,
@@ -32,6 +32,7 @@ from .linked_memory_rules import (
     AVAILABLE_STAGES,
     CURATOR_VERSION,
     OPEN_RUN_STATES,
+    authority_rank,
     card_content_hash,
     kill_switch_engaged,
     project_stream_id,
@@ -215,6 +216,9 @@ class LinkedMemoryStore:
                 LinkedMemorySettingsRow, project_id, with_for_update=True
             )
             actual = row.revision if row is not None else 0
+            was_on = (
+                row is not None and row.stage != "off" and row.stage in AVAILABLE_STAGES
+            )
             if write.expected_revision != actual:
                 raise ConflictError(
                     "Linked memory settings changed; reload before saving"
@@ -243,12 +247,29 @@ class LinkedMemoryStore:
                         updated_at=now,
                     )
                 )
-        if write.stage != "off" and await self.cursor(project_id) is None:
-            # Curate goals that complete from now on, never the backlog of
-            # goals that finished before linked memory was turned on.
-            await self.advance_cursor(
-                project_id, await self.latest_event_sequence(project_id)
-            )
+            if write.stage != "off" and not was_on:
+                # Curate goals that complete from now on, never those that
+                # finished before linked memory was turned on or while it was
+                # off. Under the kill switch it is not on yet: without a
+                # cursor, curation starts at the event current when it is.
+                await session.execute(
+                    delete(LinkedMemoryCursorRow).where(
+                        LinkedMemoryCursorRow.engagement_id == project_id
+                    )
+                )
+                if not kill_switch_engaged():
+                    latest = await session.scalar(
+                        select(func.max(OperationEventRow.sequence)).where(
+                            OperationEventRow.operation_id
+                            == project_stream_id(project_id)
+                        )
+                    )
+                    session.add(
+                        LinkedMemoryCursorRow(
+                            engagement_id=project_id,
+                            last_event_sequence=int(latest or 0),
+                        )
+                    )
         return await self.settings(project_id)
 
     async def enabled_projects(self) -> list[str]:
@@ -257,8 +278,11 @@ class LinkedMemoryStore:
         return list(await self.enabled_stages())
 
     async def enabled_stages(self) -> dict[str, str]:
-        if kill_switch_engaged():
-            return {}
+        return {} if kill_switch_engaged() else await self.saved_stages()
+
+    async def saved_stages(self) -> dict[str, str]:
+        """Projects saved with a stage other than off, whatever the kill switch."""
+
         async with self.database.session() as session:
             rows = await session.scalars(
                 select(LinkedMemorySettingsRow).where(
@@ -274,7 +298,7 @@ class LinkedMemoryStore:
     # Event cursor --------------------------------------------------------
 
     async def cursor(self, project_id: str) -> int | None:
-        """The last goal event considered, or None before the first enable."""
+        """The last goal event considered, or None to start at the current one."""
 
         async with self.database.session() as session:
             row = await session.get(LinkedMemoryCursorRow, project_id)
@@ -306,6 +330,16 @@ class LinkedMemoryStore:
                     .where(LinkedMemoryCursorRow.engagement_id == project_id)
                     .values(last_event_sequence=sequence)
                 )
+
+    async def clear_cursor(self, project_id: str) -> None:
+        """Make curation start at the event current when it next runs."""
+
+        async with self.database.session() as session:
+            await session.execute(
+                delete(LinkedMemoryCursorRow).where(
+                    LinkedMemoryCursorRow.engagement_id == project_id
+                )
+            )
 
     # Goal runs -------------------------------------------------------------
 
@@ -348,6 +382,39 @@ class LinkedMemoryStore:
                 revision=1,
             )
             session.add(row)
+            return GoalRun.from_row(row)
+
+    async def resume_run(
+        self, run: GoalRun, session_ids: list[str], position: dict[str, Any]
+    ) -> GoalRun:
+        """Open a goal's run again after the goal completed again.
+
+        Its spend carries over, so the per-goal cap covers every completion.
+        """
+
+        values: dict[str, Any] = {
+            "session_ids": list(session_ids),
+            "position": position,
+            "updated_at": _now(),
+            "revision": run.revision + 1,
+        }
+        if run.state not in OPEN_RUN_STATES:
+            values |= {"state": "pending", "reason": None, "last_error": None}
+        async with self.database.session() as session:
+            result = await session.execute(
+                update(LinkedMemoryGoalRunRow)
+                .where(
+                    LinkedMemoryGoalRunRow.goal_id == run.goal_id,
+                    LinkedMemoryGoalRunRow.engagement_id == run.engagement_id,
+                    LinkedMemoryGoalRunRow.revision == run.revision,
+                )
+                .values(**values)
+            )
+            if not result.rowcount:
+                raise ConflictError("Linked memory goal run changed")
+            row = await session.get(LinkedMemoryGoalRunRow, run.goal_id)
+            assert row is not None
+            await session.refresh(row)
             return GoalRun.from_row(row)
 
     async def open_runs(self, project_id: str) -> list[GoalRun]:
@@ -467,6 +534,45 @@ class LinkedMemoryStore:
                 changed += 1
         return changed
 
+    async def _may_restate(self, session: Any, card_id: str, authority: str) -> bool:
+        """Whether new evidence may bring back a superseded card.
+
+        It needs what superseding needs: authority equal to or stronger than
+        every active card that replaced it, directly or through later cards.
+        """
+
+        seen = {card_id}
+        pending = [card_id]
+        while pending:
+            rows = (
+                await session.execute(
+                    select(
+                        LinkedMemoryCardRow.id,
+                        LinkedMemoryCardRow.state,
+                        LinkedMemoryCardRow.authority,
+                    )
+                    .join(
+                        LinkedMemoryLinkRow,
+                        LinkedMemoryLinkRow.from_card == LinkedMemoryCardRow.id,
+                    )
+                    .where(
+                        LinkedMemoryLinkRow.to_card == pending.pop(),
+                        LinkedMemoryLinkRow.type == "supersedes",
+                        LinkedMemoryLinkRow.state == "accepted",
+                    )
+                )
+            ).all()
+            for newer_id, state, newer_authority in rows:
+                if newer_id in seen:
+                    continue
+                seen.add(newer_id)
+                pending.append(newer_id)
+                if state == "active" and authority_rank(authority) > authority_rank(
+                    newer_authority
+                ):
+                    return False
+        return True
+
     async def commit_chunk(
         self,
         run: GoalRun,
@@ -487,7 +593,13 @@ class LinkedMemoryStore:
 
         now = _now()
         project_id = run.engagement_id
-        counts = {"cards": 0, "attached": 0, "links": 0, "superseded": 0}
+        counts = {
+            "cards": 0,
+            "attached": 0,
+            "reactivated": 0,
+            "links": 0,
+            "superseded": 0,
+        }
         async with self.database.session() as session:
             current = await session.get(
                 LinkedMemoryGoalRunRow, run.goal_id, with_for_update=True
@@ -508,6 +620,30 @@ class LinkedMemoryStore:
                 if existing is not None:
                     card_id = existing.id
                     counts["attached"] += 1
+                    if (
+                        existing.state == "superseded"
+                        and not card.get("quarantined")
+                        and await self._may_restate(session, card_id, card["authority"])
+                    ):
+                        # Stated again after it was replaced: current on the
+                        # new evidence. Any other inactive state stays.
+                        await session.execute(
+                            update(LinkedMemoryCardRow)
+                            .where(
+                                LinkedMemoryCardRow.id == card_id,
+                                LinkedMemoryCardRow.engagement_id == project_id,
+                            )
+                            .values(
+                                state="active",
+                                authority=card["authority"],
+                                applies_when=(card.get("applies_when") or None)
+                                and card["applies_when"][:300],
+                                verified_at=now,
+                                updated_at=now,
+                                revision=existing.revision + 1,
+                            )
+                        )
+                        counts["reactivated"] += 1
                 else:
                     card_id = _id("lmc")
                     session.add(
@@ -584,26 +720,26 @@ class LinkedMemoryStore:
                         LinkedMemoryLinkRow.type == link["type"],
                     )
                 )
-                if present is not None:
-                    continue
-                session.add(
-                    LinkedMemoryLinkRow(
-                        id=_id("lml"),
-                        engagement_id=project_id,
-                        from_card=from_card,
-                        to_card=to_card,
-                        type=link["type"],
-                        state=link["state"],
-                        reason=link["reason"][:300],
-                        basis=link["basis"][:30],
-                        confidence=int(link.get("confidence", 50)),
-                        curator_version=CURATOR_VERSION,
-                        curator_model=model[:200],
-                        created_at=now,
-                        updated_at=now,
+                if present is None:
+                    session.add(
+                        LinkedMemoryLinkRow(
+                            id=_id("lml"),
+                            engagement_id=project_id,
+                            from_card=from_card,
+                            to_card=to_card,
+                            type=link["type"],
+                            state=link["state"],
+                            reason=link["reason"][:300],
+                            basis=link["basis"][:30],
+                            confidence=int(link.get("confidence", 50)),
+                            curator_version=CURATOR_VERSION,
+                            curator_model=model[:200],
+                            created_at=now,
+                            updated_at=now,
+                        )
                     )
-                )
-                counts["links"] += 1
+                    counts["links"] += 1
+                # A saved link still applies: its target may be active again.
                 if (
                     link["type"] == "supersedes"
                     and link["state"] == "accepted"
@@ -635,6 +771,9 @@ class LinkedMemoryStore:
                 "state": final_state or "running",
                 "reason": (reason or None) and reason[:500],
             }
+            if model and reason is None and position != current.position:
+                # The chunk an earlier error held back is curated.
+                values["last_error"] = None
             await session.execute(
                 update(LinkedMemoryGoalRunRow)
                 .where(
@@ -674,20 +813,44 @@ class LinkedMemoryStore:
                     )
                 ).all()
             }
+            backlog = await session.scalar(
+                select(func.count(LinkedMemoryGoalRunRow.goal_id)).where(
+                    LinkedMemoryGoalRunRow.engagement_id == project_id,
+                    LinkedMemoryGoalRunRow.state.in_(OPEN_RUN_STATES),
+                )
+            )
+            spend = (
+                await session.execute(
+                    select(
+                        func.sum(LinkedMemoryGoalRunRow.input_tokens),
+                        func.sum(LinkedMemoryGoalRunRow.output_tokens),
+                        func.sum(LinkedMemoryGoalRunRow.cost_usd),
+                    ).where(LinkedMemoryGoalRunRow.engagement_id == project_id)
+                )
+            ).one()
+            # A finished run's error stays on the run; it needs nothing now.
+            last_error = await session.scalar(
+                select(LinkedMemoryGoalRunRow.last_error)
+                .where(
+                    LinkedMemoryGoalRunRow.engagement_id == project_id,
+                    LinkedMemoryGoalRunRow.state.in_(OPEN_RUN_STATES),
+                    LinkedMemoryGoalRunRow.last_error.is_not(None),
+                )
+                .order_by(LinkedMemoryGoalRunRow.updated_at.desc())
+                .limit(1)
+            )
             run_rows = list(
                 await session.scalars(
                     select(LinkedMemoryGoalRunRow)
                     .where(LinkedMemoryGoalRunRow.engagement_id == project_id)
                     .order_by(LinkedMemoryGoalRunRow.updated_at.desc())
-                    .limit(200)
+                    .limit(20)
                 )
             )
         runs = [GoalRun.from_row(row) for row in run_rows]
-        backlog = [run for run in runs if run.state in OPEN_RUN_STATES]
-        errors = [run for run in runs if run.last_error]
         return {
             "settings": settings.model_dump(mode="json"),
-            "backlog": len(backlog),
+            "backlog": int(backlog or 0),
             "cards": {
                 "active": int(card_counts.get("active", 0)),
                 "quarantined": int(card_counts.get("quarantined", 0)),
@@ -700,12 +863,12 @@ class LinkedMemoryStore:
                 "total": int(sum(link_counts.values())),
             },
             "spend": {
-                "input_tokens": sum(run.input_tokens for run in runs),
-                "output_tokens": sum(run.output_tokens for run in runs),
-                "cost_usd": round(sum(run.cost_usd for run in runs), 6),
+                "input_tokens": int(spend[0] or 0),
+                "output_tokens": int(spend[1] or 0),
+                "cost_usd": round(float(spend[2] or 0.0), 6),
             },
-            "runs": [run.public() for run in runs[:20]],
-            "last_error": errors[0].last_error if errors else None,
+            "runs": [run.public() for run in runs],
+            "last_error": last_error,
         }
 
     async def cards(

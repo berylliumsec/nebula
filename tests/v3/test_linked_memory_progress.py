@@ -195,7 +195,8 @@ async def test_goal_with_an_oversized_answer_lets_later_goals_run(tmp_path):
     memory = LinkedMemoryStore(store)
     runs = [await memory.run(goal.id) for goal in goals]
     assert [run and run.state for run in runs] == ["done", "done"]
-    assert [run.input_tokens for run in runs] == [120, 120]
+    # The oversized answer gets its own prompt after the message before it.
+    assert [run.input_tokens for run in runs] == [240, 120]
 
 
 async def test_repeated_links_commit_once_in_a_worker(execution):
