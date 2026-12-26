@@ -7,6 +7,7 @@ import itertools
 import json
 import socket
 import shutil
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -568,6 +569,284 @@ async def test_after_only_tool_hook_still_receives_a_finished_observation(tmp_pa
         assert observation.status == "complete"
 
     (await scenario())
+
+
+async def observed_tools(tmp_path):
+    """A Git workspace whose command calls are observed for a tool.after hook."""
+
+    manager, store, artifacts, engagement, _sessions = await runtime(tmp_path)
+    await create_tool_chat(store, engagement)
+    workspace = tmp_path / "workspaces" / engagement.id
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    command_hook(workspace, tmp_path / "command-hooks.jsonl")
+    broker = AutomationBroker(
+        manager=manager,
+        store=store,
+        output_service=ToolOutputService(store, artifacts),
+    )
+    scope = await store.get(ScopePolicy, f"scope:{engagement.id}")
+    provenance = workspace_provenance.WorkspaceProvenanceService(store)
+
+    async def other_chat(name: str) -> str:
+        """The confidence of another chat's change to one file."""
+
+        identity = {
+            "engagement_id": engagement.id,
+            "scope_kind": "turn",
+            "scope_id": f"other-{name}",
+        }
+        await provenance.begin(
+            workspace,
+            **identity,
+            actor_id="chat:other",
+            owner_kind="chat",
+            owner_id="other",
+            chat_session_id=None,
+            chat_turn_id=None,
+        )
+        (workspace / name).write_text(name, encoding="utf-8")
+        return (await provenance.finish(workspace, **identity)).confidence
+
+    return manager, store, engagement, workspace, broker, scope, other_chat
+
+
+async def start_hanging_command(store, broker, invocation, scope):
+    task = asyncio.create_task(broker.execute(invocation, scope))
+    for _ in range(400):
+        if [
+            call
+            for call in await store.list_entities(ToolCall)
+            if call.status == ToolCallStatus.RUNNING
+        ]:
+            return task
+        await asyncio.sleep(0.02)
+    raise AssertionError("the command did not start")
+
+
+async def test_cancelled_command_does_not_leave_its_workspace_observation_open(
+    tmp_path, monkeypatch
+):
+    (
+        manager,
+        store,
+        engagement,
+        workspace,
+        broker,
+        scope,
+        other_chat,
+    ) = await observed_tools(tmp_path)
+
+    async def hang(**_arguments):
+        (workspace / "partial.txt").write_text("partial", encoding="utf-8")
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(manager, "run_command", hang)
+    task = await start_hanging_command(
+        store,
+        broker,
+        tool_invocation(engagement, workspace, "run_command", {"command": "x"}, 1),
+        scope,
+    )
+    assert await other_chat("during.txt") == "uncertain_parallel_turns"
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    [observation] = await store.find_entities(
+        WorkspaceProvenanceObservation, {"scope_kind": "tool"}
+    )
+    assert observation.status == "complete"
+    assert "partial.txt" in [row["path"] for row in observation.mutations]
+    assert await other_chat("after.txt") == "exact"
+
+
+async def test_command_waiting_for_approval_is_observed_only_once_it_runs(tmp_path):
+    (
+        manager,
+        store,
+        engagement,
+        workspace,
+        broker,
+        scope,
+        other_chat,
+    ) = await observed_tools(tmp_path)
+    policy = await manager.project_policy(engagement.id)
+    await manager.update_project_policy(
+        engagement.id,
+        approval_policy=AutomationApprovalPolicy.ALWAYS,
+        network_enabled=False,
+        runner_profile_id="runner",
+        max_timeout_ms=30_000,
+        expected_revision=policy.revision,
+    )
+
+    async def ask(step: int):
+        invocation = tool_invocation(
+            engagement, workspace, "run_command", {"command": f"echo {step}"}, step
+        )
+        with pytest.raises(ApprovalRequired) as paused:
+            await broker.execute(invocation, scope)
+        return invocation, paused.value.approval
+
+    # Denied or never answered: nothing of it ran, so nothing overlaps it.
+    await ask(1)
+    assert await other_chat("while-waiting.txt") == "exact"
+
+    invocation, approval = await ask(2)
+    assert await other_chat("before-approval.txt") == "exact"
+    approved = await store.update(
+        Approval,
+        approval.id,
+        {
+            "status": ApprovalStatus.APPROVED,
+            "decided_by": "operator",
+            "decided_at": utc_now(),
+        },
+        expected_revision=approval.revision,
+    )
+    await broker.execute(invocation, scope, approval=approved)
+
+    observation = await workspace_provenance.WorkspaceProvenanceService(store).get(
+        engagement_id=engagement.id, scope_kind="tool", scope_id=approval.tool_call_id
+    )
+    assert (observation.status, observation.confidence) == ("complete", "exact")
+    # Another chat's change made during the wait is not this command's.
+    assert observation.mutations == []
+    assert "before-approval.txt" in [
+        row["path"] for row in observation.attribution["other"]
+    ]
+
+
+async def test_startup_closes_observations_of_a_dead_core_but_not_of_a_live_command(
+    tmp_path, monkeypatch
+):
+    (
+        manager,
+        store,
+        engagement,
+        workspace,
+        _broker,
+        _scope,
+        other_chat,
+    ) = await observed_tools(tmp_path)
+    provenance = workspace_provenance.WorkspaceProvenanceService(store)
+    policy = await manager.project_policy(engagement.id)
+
+    async def left_running(name: str, mode: str) -> None:
+        """What a killed Core leaves of a command it was running."""
+
+        await provenance.begin(
+            workspace,
+            engagement_id=engagement.id,
+            scope_kind="tool",
+            scope_id=f"call-{name}",
+            actor_id=f"chat:{name}",
+            owner_kind="chat",
+            owner_id=name,
+            chat_session_id=None,
+            chat_turn_id=None,
+        )
+        session = await store.create(
+            AutomationSession(
+                engagement_id=engagement.id,
+                execution_mode=mode,
+                owner_kind="chat",
+                owner_id=name,
+                runtime_image=IMAGE,
+                runtime_digest="sha256:" + "a" * 64,
+                runner_profile_id="runner",
+                runner_profile_revision=1,
+                policy_id=policy.id,
+                policy_revision=policy.revision,
+                status=AutomationSessionStatus.READY,
+            )
+        )
+        await store.create(
+            CommandExecution(
+                id=manager._execution_id(f"process-{name}"),
+                engagement_id=engagement.id,
+                session_id=session.id,
+                process_id=f"process-{name}",
+                command="sleep 3600",
+                command_sha256="0" * 64,
+                runtime_digest="sha256:" + "a" * 64,
+                policy_revision=policy.revision,
+                metadata={"tool_call_id": f"call-{name}"},
+            )
+        )
+
+    async def still_open() -> set[str]:
+        return {
+            item.scope_id
+            for item in await store.find_entities(
+                WorkspaceProvenanceObservation, {"status": "active"}
+            )
+        }
+
+    await left_running("ended", "host")
+    await left_running("survivor", "host")
+    await left_running("container", "docker")
+    # A process_io call was working on the surviving command.
+    polling = await store.create(
+        ToolCall(
+            id="call-polling",
+            engagement_id=engagement.id,
+            run_id="turn-poll",
+            risk_class=RiskClass.LOCAL_READ,
+            chat_session_id="chat-poll",
+            chat_turn_id="turn-poll",
+            origin=ToolCallOrigin.CHAT,
+            tool_name="process_io",
+            arguments={"process_id": "process-survivor"},
+        )
+    )
+    await provenance.begin(
+        workspace,
+        engagement_id=engagement.id,
+        scope_kind="tool",
+        scope_id=polling.id,
+        actor_id="chat:poll",
+        owner_kind="chat",
+        owner_id="poll",
+        chat_session_id=None,
+        chat_turn_id=None,
+    )
+    # The runner cannot be reached, and one Host command resists the reaper.
+    healthy = False
+    survivors = {"process-survivor"}
+
+    class Runner:
+        async def available(self):
+            return healthy, "checked"
+
+        async def _force_remove(self, _name):
+            return None
+
+    async def reap():
+        return 0
+
+    monkeypatch.setattr(manager, "_runner", lambda *_args, **_kwargs: Runner())
+    monkeypatch.setattr(manager, "_reap_orphaned_host_processes", reap)
+    monkeypatch.setattr(
+        "nebula.v3.automation_runtime.marked_identities",
+        lambda _kind: survivors,
+        raising=False,
+    )
+    await manager.startup()
+
+    assert await still_open() == {"call-survivor", "call-container", "call-polling"}
+    ended = await provenance.get(
+        engagement_id=engagement.id, scope_kind="tool", scope_id="call-ended"
+    )
+    assert ended.unsupported_reason == "owner_process_ended"
+    assert await other_chat("during.txt") == "uncertain_parallel_turns"
+
+    healthy = True
+    survivors.clear()
+    await manager.startup()
+    assert await still_open() == set()
+    assert await other_chat("after.txt") == "exact"
 
 
 async def test_blocking_before_hook_denies_command_before_runtime_execution(tmp_path):

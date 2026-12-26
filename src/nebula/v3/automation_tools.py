@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .stored_entities import decode_stored
-from .async_utils import resolve_workspace
+from .async_utils import finish_cleanup, resolve_workspace
 
 from copy import deepcopy
 
@@ -82,6 +82,7 @@ from .tools import (
     ToolSpec,
     ParallelismPolicy,
 )
+from .workspace_provenance import WorkspaceProvenanceService
 from .policy import PolicyDecision, PolicyEffect
 
 
@@ -621,7 +622,66 @@ class AutomationBroker:
                 f"tool call {call.id} is {call.status.value}; create an "
                 "explicit new retry request"
             )
-        if call.status == ToolCallStatus.WAITING_APPROVAL:
+        try:
+            return await self._execute_observed(invocation, call, approval)
+        finally:
+            # Cancelled, denied, failed or parked for approval: the call runs
+            # nothing now, so it must not keep a workspace observation open.
+            await finish_cleanup(self._settle_observation(invocation, call.id))
+
+    async def _settle_observation(
+        self, invocation: ToolInvocation, call_id: str
+    ) -> None:
+        try:
+            await WorkspaceProvenanceService(self.store).settle(
+                invocation.workspace,
+                engagement_id=invocation.engagement_id,
+                scope_kind="tool",
+                scope_id=call_id,
+            )
+        except Exception as exc:
+            record_caught_exception(
+                "executions",
+                "automation.workspace_provenance.unsettled",
+                "An ended tool's workspace observation could not be closed; the next Core start closes it.",
+                exc,
+                stage="workspace-provenance",
+                metadata={
+                    "project_id": invocation.engagement_id,
+                    "tool_call_id": call_id,
+                },
+            )
+
+    async def _restart_observation(
+        self, invocation: ToolInvocation, call_id: str
+    ) -> None:
+        """Observe an approved call from now, not from before its approval."""
+
+        try:
+            await WorkspaceProvenanceService(self.store).restart(
+                invocation.workspace,
+                engagement_id=invocation.engagement_id,
+                scope_kind="tool",
+                scope_id=call_id,
+            )
+        except Exception as exc:
+            record_caught_exception(
+                "executions",
+                "automation.workspace_provenance.restart_failed",
+                "Workspace provenance could not be captured for an approved tool call.",
+                exc,
+                stage="workspace-provenance",
+                metadata={
+                    "project_id": invocation.engagement_id,
+                    "tool_call_id": call_id,
+                },
+            )
+
+    async def _execute_observed(
+        self, invocation: ToolInvocation, call: Any, approval: Approval | None
+    ) -> ToolExecutionResult:
+        resumed = call.status == ToolCallStatus.WAITING_APPROVAL
+        if resumed:
             approval = await self._waiting_call_approval(call, approval)
         if call.status == ToolCallStatus.PROPOSED:
             try:
@@ -653,6 +713,8 @@ class AutomationBroker:
                     )
                 ) from exc
         running = await self.ledger.transition(call, ToolCallStatus.RUNNING)
+        if resumed:
+            await self._restart_observation(invocation, call.id)
         owner_kind = invocation.runtime_session_kind or (
             "chat" if invocation.origin.value == "chat" else "mission"
         )

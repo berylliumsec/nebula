@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .stored_entities import decode_stored
 from .advisory_keys import per_id_key
+from .diagnostics import record_caught_exception
 from .database import (
     EntityRow,
     WorkspaceProvenanceIndexRow,
@@ -54,6 +55,7 @@ PROVENANCE_SCHEMA = "nebula.workspace-provenance/v1"
 # A wall-clock budget limits the cost without rejecting a checkout merely for
 # containing many paths or large files. An over-budget receipt stays unsupported.
 SNAPSHOT_TIME_LIMIT_SECONDS = 10.0
+MAX_RECORDED_PATH_CHARS = 4_096
 
 
 class _SnapshotTimeLimit(Exception):
@@ -125,6 +127,29 @@ def _run_git(
 
 def _decode_path(raw: bytes) -> str:
     return raw.decode("utf-8", "surrogateescape")
+
+
+def _recorded_path(path: str) -> str:
+    """The name a receipt stores and shows for one path: always valid text.
+
+    A name that is not UTF-8 is quoted as Git quotes it, with its other bytes
+    as octal escapes (``"caf\\351.txt"``). A valid name is kept as it is,
+    except that one starting with a double quote is quoted too, so no two
+    names are ever recorded alike.
+    """
+
+    raw = path.encode("utf-8", "surrogateescape")
+    if not path.startswith('"') and raw == path.encode("utf-8", "replace"):
+        return path
+    escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+    quoted = '"' + "".join(
+        f"\\{ord(char) - 0xDC00:03o}" if 0xDC80 <= ord(char) <= 0xDCFF else char
+        for char in escaped
+    )
+    if len(quoted) >= MAX_RECORDED_PATH_CHARS:
+        # Escapes can outgrow the stored column; the digest keeps it unique.
+        quoted = f"{quoted[:4_000]}\\sha256:{hashlib.sha256(raw).hexdigest()}"
+    return quoted + '"'
 
 
 def _dirty_entries(output: bytes, *, deadline: float) -> dict[str, str]:
@@ -326,7 +351,9 @@ def _bounded_snapshot(workspace: Path, deadline: float) -> _Snapshot:
         True,
         str(root),
         {
-            relative: _path_state(root, relative, entries[relative], deadline=deadline)
+            _recorded_path(relative): _path_state(
+                root, relative, entries[relative], deadline=deadline
+            )
             for relative in sorted(entries)
         },
     )
@@ -611,6 +638,146 @@ class WorkspaceProvenanceService:
                 "attribution": attribution,
             }
         )
+
+    async def settle(
+        self,
+        workspace: Path,
+        *,
+        engagement_id: str,
+        scope_kind: Literal["turn", "tool"],
+        scope_id: str,
+    ) -> None:
+        """Close the scope's observation if it is still open.
+
+        An open observation makes every overlapping one uncertain, so a scope
+        that ended is closed even when its final snapshot cannot be taken.
+        """
+
+        identity = _observation_id(engagement_id, scope_kind, scope_id)
+        async with self.store.database.session() as session:
+            still_open = await session.scalar(
+                select(WorkspaceProvenanceIndexRow.observation_id).where(
+                    WorkspaceProvenanceIndexRow.observation_id == identity,
+                    WorkspaceProvenanceIndexRow.completed_at.is_(None),
+                )
+            )
+        if still_open is None:
+            return
+        try:
+            await self.finish(
+                workspace,
+                engagement_id=engagement_id,
+                scope_kind=scope_kind,
+                scope_id=scope_id,
+            )
+        except Exception as exc:
+            record_caught_exception(
+                "executions",
+                "automation.workspace_provenance.settle_failed",
+                "An ended tool's workspace changes could not be captured; its observation is closed without them.",
+                exc,
+                stage="workspace-provenance",
+            )
+            await self.abandon(identity, "capture_failed")
+
+    async def abandon(self, observation_id: str, reason: str) -> None:
+        """Close an observation whose changes can no longer be established."""
+
+        async with self.store.transaction(immediate=True) as transaction:
+            session = transaction.session
+            index = await session.get(WorkspaceProvenanceIndexRow, observation_id)
+            if index is None:
+                return
+            await self._lock_workspace(session, index.workspace_key)
+            await session.refresh(index)
+            stored = await self._stored_observation(session, observation_id)
+            if stored is None or stored.status == "complete":
+                return
+            completed_at = utc_now()
+            await transaction.update(
+                WorkspaceProvenanceObservation,
+                observation_id,
+                {
+                    "status": "complete",
+                    "supported": False,
+                    "unsupported_reason": reason,
+                    "confidence": "unsupported",
+                    "completed_at": completed_at,
+                },
+                expected_revision=stored.revision,
+            )
+            index.completed_at = completed_at
+
+    async def restart(
+        self,
+        workspace: Path,
+        *,
+        engagement_id: str,
+        scope_kind: Literal["turn", "tool"],
+        scope_id: str,
+    ) -> None:
+        """Observe a paused scope again, from the workspace as it is now."""
+
+        identity = _observation_id(engagement_id, scope_kind, scope_id)
+        async with self.store.database.session() as session:
+            if await session.get(WorkspaceProvenanceIndexRow, identity) is None:
+                return
+        observed = await asyncio.to_thread(snapshot, workspace)
+        workspace_id = workspace_key(engagement_id, observed.workspace_root)
+        async with self.store.transaction(immediate=True) as transaction:
+            session = transaction.session
+            await self._lock_workspace(session, workspace_id)
+            stored = await self._stored_observation(session, identity)
+            index = await session.get(WorkspaceProvenanceIndexRow, identity)
+            if stored is None or index is None:
+                return
+            baseline_id = await save_map(
+                session, engagement_id, workspace_id, "paths", observed.paths
+            )
+            started_at = utc_now()
+            await transaction.update(
+                WorkspaceProvenanceObservation,
+                identity,
+                {
+                    "workspace_root": observed.workspace_root,
+                    "status": "active",
+                    "supported": observed.supported,
+                    "unsupported_reason": observed.reason,
+                    "confidence": "exact" if observed.supported else "unsupported",
+                    "baseline_snapshot_id": baseline_id,
+                    "current_snapshot_id": None,
+                    "attribution_snapshot_id": None,
+                    "mutations": [],
+                    "concurrent_scope_ids": [],
+                    "started_at": started_at,
+                    "completed_at": None,
+                },
+                expected_revision=stored.revision,
+            )
+            index.workspace_key = workspace_id
+            index.started_at = started_at
+            index.completed_at = None
+
+    async def open_tool_observations(self) -> list[tuple[str, str]]:
+        """Every tool observation still open, as (observation id, tool call id)."""
+
+        async with self.store.database.session() as session:
+            rows = await session.execute(
+                select(
+                    WorkspaceProvenanceIndexRow.observation_id,
+                    WorkspaceProvenanceIndexRow.scope_id,
+                )
+                .join(
+                    EntityRow,
+                    EntityRow.id == WorkspaceProvenanceIndexRow.observation_id,
+                )
+                .where(
+                    WorkspaceProvenanceIndexRow.completed_at.is_(None),
+                    EntityRow.payload["scope_kind"].as_string() == "tool",
+                )
+                .order_by(WorkspaceProvenanceIndexRow.started_at)
+            )
+            return [(observation_id, scope_id) for observation_id, scope_id in rows]
 
     @staticmethod
     def _classify(

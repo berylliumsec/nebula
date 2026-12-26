@@ -101,6 +101,27 @@ def orphaned_marked(kind: str) -> dict[str, list[int]]:
     return found
 
 
+def marked_identities(kind: str) -> set[str]:
+    """Owner identities of every live marked process of ``kind``."""
+
+    prefix = f"{OWNER_ENV}={kind}:".encode()
+    found: set[str] = set()
+    for pid in _pids() if marker_supported() else []:
+        try:
+            environ = (_PROC / str(pid) / "environ").read_bytes()
+        except OSError:
+            # diagnostic-expected: an exited process, or one of another user.
+            continue
+        for entry in environ.split(b"\0"):
+            if entry.startswith(prefix):
+                parsed = _parse_token(
+                    entry[len(OWNER_ENV) + 1 :].decode(errors="replace")
+                )
+                if parsed is not None:
+                    found.add(parsed[1])
+    return found
+
+
 def owner_environment(token: str) -> dict[str, str]:
     return {OWNER_ENV: token}
 

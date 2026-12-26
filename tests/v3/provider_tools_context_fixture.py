@@ -151,6 +151,9 @@ async def initialize(
             "metadata": {
                 **owner.metadata,
                 "mcp_server_ids": [NATIVE_ID],
+                # This journey covers definitions carried across turns; the
+                # default, on_demand, drops them when a new turn starts.
+                "mcp_context_mode": "always_loaded",
                 "tools_enabled": False,
                 "allow_agent_messaging": False,
                 "allow_subagents": False,
