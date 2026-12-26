@@ -2913,6 +2913,11 @@ def create_execution_kernel(
             await start_component(
                 "chat", "follow-ups", chat_queue.startup, chat_queue.shutdown
             )
+            # Started after the runtimes its goal starts and turn stops use, so
+            # it stops first.
+            await start_component(
+                "chat", "project-holds", project_holds.startup, project_holds.shutdown
+            )
             await start_component(
                 "storage",
                 "integrations",

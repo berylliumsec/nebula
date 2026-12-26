@@ -15,6 +15,7 @@ from nebula.v3.chat import ChatService
 from nebula.v3.database import Database
 from nebula.v3.harnesses import HarnessRuntimeService
 from nebula.v3.host_load import HostLoadGate, HostLoadMonitor, HostLoadSnapshot
+from nebula.v3.project_holds import ProjectHoldService
 from nebula.v3.storage import NebulaStore
 from nebula.v3.setup import SetupService
 from nebula.v3.async_utils import drain_callback_tasks, finish_cleanup
@@ -71,6 +72,7 @@ async def close_database_handles(monkeypatch, anyio_backend):
     original_harness = HarnessRuntimeService.__init__
     original_store = NebulaStore.__init__
     original_setup = SetupService.__init__
+    original_holds = ProjectHoldService.__init__
 
     def database(self, *args, **kwargs):
         original_database(self, *args, **kwargs)
@@ -92,7 +94,12 @@ async def close_database_handles(monkeypatch, anyio_backend):
         original_setup(self, *args, **kwargs)
         services.append(self)
 
+    def holds(self, *args, **kwargs):
+        original_holds(self, *args, **kwargs)
+        services.append(self)
+
     monkeypatch.setattr(execution_kernel, "HostLoadGate", QuietHostLoadGate)
+    monkeypatch.setattr(ProjectHoldService, "__init__", holds)
     monkeypatch.setattr(SetupService, "__init__", setup)
     monkeypatch.setattr(AsyncTestClient, "__init__", client)
     monkeypatch.setattr(Database, "__init__", database)

@@ -8040,6 +8040,12 @@ class ChatService:
                     )
                 ):
                     return None
+                saved = saved_goal_dispatch(goal)
+                if requested_at is None and saved and saved[1] == instruction:
+                    # The caller starts the saved resume, as a released hold
+                    # does: its turn is saved with its admission, so Core
+                    # stopping before the start restores it.
+                    requested_at = saved[0]
                 session = await self.store.get(ChatSession, session_id)
                 if session.metadata.get("butler_recovery_case_id"):
                     return None

@@ -4,7 +4,10 @@ A running harness goal with no claim, no live turn, no working subagent and
 no queued follow-up has nothing that will move it again. When two consecutive
 passes see the same goal revision and latest turn, the pass continues it
 after a completed turn (or none), retries it once after an armed transient
-failure, and otherwise pauses it with the reason.
+failure, and otherwise pauses it with the reason. A start or resume saved on
+the goal that no later turn followed was lost before its turn existed (Core
+stopped while preparing it): the pass starts that turn, with its instruction,
+however the turn before it ended.
 
 The second pass lets a continuation this process is still preparing win.
 A goal whose latest turn completed under an earlier owner of the project
@@ -159,6 +162,7 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
     its harness posted subagent reports, is continued on its first pass.
     """
 
+    from .chat_goals import saved_goal_dispatch
     from .harnesses import (
         _HARNESS_GOAL_CONTINUE_INSTRUCTION,
         _HARNESS_GOAL_RETRY_INSTRUCTION,
@@ -174,6 +178,17 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
         if goal.session_id in runtime._dispatching_goal_sessions:
             _count(runtime, "dispatching")
             continue
+        dispatch = saved_goal_dispatch(goal)
+        if (
+            dispatch is not None
+            and latest is not None
+            and latest.created_at.timestamp() >= dispatch[0]
+        ):
+            # A harness turn leaves the saved start on the goal; it is spent.
+            dispatch = None
+        instruction = (
+            dispatch[1] if dispatch is not None else _HARNESS_GOAL_CONTINUE_INSTRUCTION
+        )
         key = (
             goal.revision,
             latest.id if latest is not None else None,
@@ -188,7 +203,7 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
                     _continue_if_reports_owed(
                         runtime,
                         goal,
-                        _HARNESS_GOAL_CONTINUE_INSTRUCTION,
+                        instruction,
                         lambda goal_id=goal.id, key=key: observed.__setitem__(
                             goal_id, key
                         ),
@@ -199,10 +214,12 @@ async def reconcile_idle_harness_goals(runtime: HarnessRuntimeService) -> list[s
                 observed[goal.id] = key
                 _count(runtime, "awaiting_second_pass")
                 continue
-        if latest is None or latest.status == ChatTurnStatus.COMPLETE:
-            actions.append(
-                _dispatch(runtime, goal, _HARNESS_GOAL_CONTINUE_INSTRUCTION, "continue")
-            )
+        if (
+            latest is None
+            or latest.status == ChatTurnStatus.COMPLETE
+            or dispatch is not None
+        ):
+            actions.append(_dispatch(runtime, goal, instruction, "continue"))
         elif _goal_retry_armed(goal, latest):
             actions.append(_retry(runtime, goal, _HARNESS_GOAL_RETRY_INSTRUCTION))
         else:
