@@ -124,7 +124,6 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   const {
     api,
     previewMode,
-    health,
     providers,
     providerCatalog,
     refreshProvider,
@@ -1027,7 +1026,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         {setupStatus?.scratchProjectId && <p className="setup-footnote"><Check size={14} /> Scratch Project is ready.</p>}
         {setupError && <DiagnosticErrorNotice error={setupError} fallback="Setup could not complete the operation." />}
         {currentProjectSetup?.error && <DiagnosticErrorNotice error={currentProjectSetup.error} fallback="Project Terminal setup could not be loaded. Check again." />}
-        {!setupStatus && workspaceState !== "starting" && <p className="setup-footnote">Setup details are unavailable. Core reports runner status: {health?.runner ?? "unknown"}.</p>}
+        {!setupStatus && workspaceState !== "starting" && <p className="setup-footnote">Setup details are unavailable.</p>}
       </section>
       <DiagnosticsPanel hidden={settingsSection !== "diagnostics-settings"} />
       <SettingsGroup id="usage-settings" title="Usage" summary="Provider and harness balances, limits, and activity" open={openAdvancedGroup === "usage-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "usage-settings"}>

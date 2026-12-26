@@ -126,7 +126,7 @@ const INTERNAL_LABELS = new Set([
 ]);
 
 const ACTIVE_STATUSES = new Set(["running", "streaming", "in_progress", "started", "planning", "connecting", "cancelling"]);
-const COMPLETE_STATUSES = new Set(["complete", "completed", "success", "succeeded", "verified", "resolved"]);
+const COMPLETE_STATUSES = new Set(["complete", "completed", "success", "succeeded", "verified", "resolved", "recorded"]);
 const ATTENTION_STATUSES = new Set(["waiting_approval", "waiting_input", "blocked", "paused", "warning"]);
 const FAILED_STATUSES = new Set(["failed", "error", "interrupted", "verification_failed"]);
 const CANCELLED_STATUSES = new Set(["cancelled", "canceled", "declined", "denied", "expired"]);
@@ -348,11 +348,30 @@ function missionHarnessFields(event: RunEvent): Record<string, unknown> {
   };
 }
 
+/** Harness events that record one moment. The turn's own state is in `harness.turn_status` and its end. */
+const HARNESS_RECORDS = new Set(["checkpoint", "message_delta", "notice", "status", "steered", "usage"]);
+/** Harness events about the turn as a whole: each new one replaces the state the last one gave. */
+const HARNESS_TURN_KINDS = new Set(["started", "turn_status", "completed", "interrupted", "error"]);
+
 /** The status a Core mission event kind states by itself; undefined while its work continues. */
 function missionKindStatus(kind: string): string | undefined {
-  switch (kind.slice(kind.lastIndexOf(".") + 1)) {
+  const name = kind.slice(kind.lastIndexOf(".") + 1);
+  if (kind.startsWith("harness.") && HARNESS_RECORDS.has(name)) return "recorded";
+  switch (name) {
+    case "queued":
+    case "recovery_queued":
+    case "approval_resume_queued":
+    case "retry_scheduled":
+    case "scheduled_start_deferred": return "queued";
+    case "stop_requested": return "cancelling";
+    case "created":
+    case "updated":
+    case "notice": return "recorded";
     case "complete":
     case "completed":
+    case "compacted":
+    case "item_completed":
+    case "tool_completed":
     case "verified":
     case "resolved":
     case "effect_reconciled":
@@ -360,7 +379,10 @@ function missionKindStatus(kind: string): string | undefined {
     case "recurrence_scheduled": return "completed";
     case "verification_failed": return "verification_failed";
     case "failed":
+    case "error":
+    case "compaction_failed":
     case "recurrence_failed": return "failed";
+    case "interrupted": return "interrupted";
     case "blocked": return "blocked";
     case "cancelled": return "cancelled";
     case "denied": return "denied";
@@ -370,6 +392,20 @@ function missionKindStatus(kind: string): string | undefined {
 }
 
 const WAITING_APPROVAL_KIND = /^approval\.requested$|\.waiting_approval$|^harness\.approval/;
+
+/** The status one Core mission event reports. */
+export function missionEventStatus(kind: string, fields: Record<string, unknown>): string {
+  if (typeof fields.item_status === "string") return fields.item_status;
+  // Harness notices carry their severity in the nested payload.
+  const nested = fields.payload && typeof fields.payload === "object" ? fields.payload as Record<string, unknown> : {};
+  const severity = [fields.severity, nested.severity].find((value): value is string => typeof value === "string")?.toLowerCase();
+  const own = missionKindStatus(kind);
+  if (own && own !== "recorded") return own;
+  if (severity === "error" || severity === "critical") return "failed";
+  // A past warning needs no decision, so it does not count as waiting for the operator.
+  if (severity === "warning" && !own) return "warning";
+  return own ?? (WAITING_APPROVAL_KIND.test(kind) ? "waiting_approval" : "running");
+}
 
 /** Core nests the new record in `approval.requested` and `tool.proposed`; later events name only its id. */
 function missionRecordFields(event: RunEvent, fields: Record<string, unknown>): Record<string, unknown> {
@@ -382,6 +418,7 @@ function missionRecordFields(event: RunEvent, fields: Record<string, unknown>): 
 
 function missionEventIdentity(event: RunEvent, fields: Record<string, unknown>, harnessTurnId: string, itemId: string | undefined): string {
   if (event.kind.startsWith("harness.") && itemId) return `mission:harness:${harnessTurnId}:${itemId}`;
+  if (event.kind.startsWith("harness.") && HARNESS_TURN_KINDS.has(event.kind.slice("harness.".length))) return `mission:harness-turn:${harnessTurnId}`;
   const prefix = event.kind.split(".")[0] ?? "activity";
   // An approval names its task too, and one task can ask more than once.
   if (prefix === "approval" && typeof fields.approval_id === "string") return `mission:approval:${fields.approval_id}`;
@@ -397,7 +434,7 @@ export function missionLedgerEntries(events: RunEvent[]): ActivityLedgerEntry[] 
   const approvalByTask = new Map<unknown, unknown>();
   const settle = (rawStatus: string, matches: (entry: ActivityLedgerEntry) => boolean) => {
     for (const [identity, entry] of byIdentity) {
-      if (["active", "attention"].includes(entry.status) && matches(entry)) {
+      if (["queued", "active", "attention"].includes(entry.status) && matches(entry)) {
         byIdentity.set(identity, { ...entry, status: normalizeActivityStatus(rawStatus), statusLabel: sourceStatusLabel(rawStatus) });
       }
     }
@@ -428,17 +465,7 @@ export function missionLedgerEntries(events: RunEvent[]): ActivityLedgerEntry[] 
     const rawSummary = typeof fields.summary === "string" ? fields.summary : event.summary;
     const delta = typeof fields.delta === "string" ? fields.delta : undefined;
     const stream = typeof fields.stream === "string" ? fields.stream : "output";
-    const severity = typeof fields.severity === "string" ? fields.severity.toLowerCase() : undefined;
-    const rawStatus = typeof fields.item_status === "string"
-      ? fields.item_status
-      : missionKindStatus(event.kind)
-        ?? (severity === "error" || severity === "critical"
-          ? "failed"
-          : severity === "warning"
-            ? "warning"
-            : WAITING_APPROVAL_KIND.test(event.kind)
-              ? "waiting_approval"
-              : "running");
+    const rawStatus = missionEventStatus(event.kind, fields);
     const status = normalizeActivityStatus(rawStatus);
     const identity = missionEventIdentity(event, fields, harnessTurnId, itemId);
     const existing = byIdentity.get(identity);
@@ -578,8 +605,16 @@ export function activityLedgerFromNative(title: string, status: string, items: N
   return buildActivityLedger({ title, status, entries: nativeLedgerEntries(items) });
 }
 
+/** Nothing runs or waits in line once the mission has ended, even where Core records no end for that step. */
+function settledEntries(run: AgentRunSummary, entries: ActivityLedgerEntry[]): ActivityLedgerEntry[] {
+  const end = run.status === "complete" ? "completed" : run.status === "failed" ? "interrupted" : run.status === "cancelled" ? "cancelled" : undefined;
+  if (!end) return entries;
+  return entries.map((entry) => entry.status === "active" || entry.status === "queued"
+    ? { ...entry, status: normalizeActivityStatus(end), statusLabel: sourceStatusLabel(end) } : entry);
+}
+
 export function activityLedgerFromMission(run: AgentRunSummary, events: RunEvent[]): ActivityLedgerViewModel {
-  return buildActivityLedger({ title: "Mission activity", status: run.status, entries: missionLedgerEntries(events), run });
+  return buildActivityLedger({ title: "Mission activity", status: run.status, entries: settledEntries(run, missionLedgerEntries(events)), run });
 }
 
 export function activityLedgerStatusLabel(status: ActivityLedgerStatus): string {

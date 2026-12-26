@@ -2761,6 +2761,15 @@ describe("ApiClient", () => {
     expect(page.events[0]).toMatchObject({ title: "create_issue", serverId: "tracker" });
   });
 
+  it("counts a project's services by asset", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify([
+      { id: "s1", asset_id: "gateway" }, { id: "s2", asset_id: "gateway" }, { id: "s3", asset_id: "printer" },
+    ]), { status: 200 }));
+    const counts = await new ApiClient({ baseUrl: "http://127.0.0.1:8765", fetch: fetchMock }).countAssetServices("project-1");
+    expect([...counts]).toEqual([["gateway", 2], ["printer", 1]]);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/api/v1/services?engagement_id=project-1");
+  });
+
   it("maps bounded workspace search results and encodes the project path", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
       engagement_id: "project/one",

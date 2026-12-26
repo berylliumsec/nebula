@@ -5,6 +5,10 @@ import { deleteButlerMemory, readButlerMemory, updateButlerMemory, type ButlerMe
 import { logCaughtDiagnostic } from "../diagnostics";
 import styles from "./ButlerMemory.module.css";
 
+// Core's bounds for a saved memory, counted in characters as Core counts them.
+const MEMORY_MIN = 8;
+const MEMORY_MAX = 800;
+
 const scopeLabel: Record<ButlerMemoryScope, string> = {
   global_preference: "Preference",
   global_lesson: "General lesson",
@@ -31,6 +35,9 @@ function MemoryRow({ item, onEdit, onDelete, editing, deleting, busy, disabled, 
   confirmDelete(): void;
 }) {
   const preview = item.content.length > 170 ? `${item.content.slice(0, 170).trimEnd()}…` : item.content;
+  const length = [...draft.trim()].length;
+  const lengthProblem = length > MEMORY_MAX ? `${length} of ${MEMORY_MAX} characters. Shorten it to save.`
+    : length < MEMORY_MIN ? `Use at least ${MEMORY_MIN} characters.` : "";
   return <li className={styles.row}>
     <details>
       <summary><span className={styles.preview}>{preview}</span><small>{scopeLabel[item.scope]} · {item.sourceLabel} · Updated {dateLabel(item.updatedAt)}</small></summary>
@@ -39,8 +46,9 @@ function MemoryRow({ item, onEdit, onDelete, editing, deleting, busy, disabled, 
         {item.sourceRef && <p className={styles.source}>Source reference <code>{item.sourceRef}</code></p>}
         {editing ? <div className={styles.editForm}>
           <label htmlFor={`butler-memory-edit-${item.id}`}>Memory content</label>
-          <textarea id={`butler-memory-edit-${item.id}`} value={draft} onChange={(event) => setDraft(event.target.value)} rows={4} maxLength={4000} autoFocus />
-          <div className={styles.actions}><button className="button primary" type="button" disabled={busy || disabled || !draft.trim() || draft.trim() === item.content} onClick={save}>{busy ? "Saving…" : "Save changes"}</button><button className="button quiet" type="button" disabled={busy} onClick={cancel}>Cancel</button></div>
+          <textarea id={`butler-memory-edit-${item.id}`} value={draft} onChange={(event) => setDraft(event.target.value)} rows={4} aria-invalid={lengthProblem ? true : undefined} aria-describedby={lengthProblem ? `butler-memory-limit-${item.id}` : undefined} autoFocus />
+          {lengthProblem && <p className={styles.note} id={`butler-memory-limit-${item.id}`}>{lengthProblem}</p>}
+          <div className={styles.actions}><button className="button primary" type="button" disabled={busy || disabled || Boolean(lengthProblem) || draft.trim() === item.content} onClick={save}>{busy ? "Saving…" : "Save changes"}</button><button className="button quiet" type="button" disabled={busy} onClick={cancel}>Cancel</button></div>
         </div> : deleting ? <div className={styles.deleteConfirm}>
           <p>Delete this memory? Butler will no longer use it.</p>
           <div className={styles.actions}><button className="button danger" type="button" disabled={busy || disabled} onClick={confirmDelete}>{busy ? "Deleting…" : "Delete memory"}</button><button className="button quiet" type="button" disabled={busy} onClick={cancel}>Cancel</button></div>

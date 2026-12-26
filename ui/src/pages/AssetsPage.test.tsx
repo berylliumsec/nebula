@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -43,5 +43,19 @@ describe("add asset dialog", () => {
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Core rejected the asset.");
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
     expect(workspace.addAsset).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts each asset's services from Core's records and claims no observation time", async () => {
+    const asset = (id: string) => ({ id, displayName: id, kind: "host", exposure: "unknown", criticality: "medium", tags: [] });
+    const countAssetServices = vi.fn(async () => new Map([["gateway", 2]]));
+    Object.assign(workspace, { api: { countAssetServices }, assets: [asset("gateway"), asset("printer")] });
+    try {
+      render(<MemoryRouter initialEntries={["/projects/project-1/assets"]}><DialogProvider><AssetsPage /></DialogProvider></MemoryRouter>);
+      const services = (name: string) => within(screen.getByRole("row", { name: new RegExp(name) })).getAllByRole("cell")[3];
+      await waitFor(() => expect(services("gateway")).toHaveTextContent("2"));
+      expect(services("printer")).toHaveTextContent("0");
+      expect(within(screen.getByRole("region", { name: "Asset totals" })).getByText("Services").previousElementSibling).toHaveTextContent("2");
+      expect(screen.queryByText(/observed$/i)).not.toBeInTheDocument();
+    } finally { Object.assign(workspace, { api: undefined, assets: [] }); }
   });
 });

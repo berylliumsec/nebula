@@ -46,7 +46,8 @@ export function feedbackFromButlerEvent(current: ButlerTurnFeedback | undefined,
   if (event.type === "started") return advance(current, "Butler is working", at, event.turnId);
   if (event.type === "reasoning_delta") return advance(current, "Butler is thinking", at, event.turnId);
   if (event.type === "delta" || event.type === "message_delta") return advance(current, "Butler is writing a reply", at, event.turnId);
-  if (event.type === "tool_started") return advance(current, `Using ${toolLabel(event.displayName)}`, at, event.turnId);
+  if (event.type === "tool_queued") return advance(current, shortLabel(`${toolLabel(event.displayName)}: ${event.detail}`), at, event.turnId);
+  if (event.type === "tool_started" || event.type === "tool_admitted") return advance(current, `Using ${toolLabel(event.displayName)}`, at, event.turnId);
   if (event.type === "tool_completed") return advance(current,
     event.status === "failed" ? `${toolLabel(event.displayName)} failed; Butler is reviewing the result` : `Finished ${toolLabel(event.displayName)}; Butler is continuing`, at, event.turnId);
   if (event.type === "approval_required") return advance(current, "Approval needed to continue", at, event.turnId);

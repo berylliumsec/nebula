@@ -204,4 +204,17 @@ describe("provider stream follow", () => {
     await expect(pending).resolves.toBeUndefined();
     expect(seen(events)).toEqual(["started", "connection:reconnecting", "connection:connected", "approval_required"]);
   });
+
+  it("reports a call that waits for tool capacity, and its start", async () => {
+    const call = {turn_id: "turn", tool_call_id: "call", capability: "terminal.run", display_name: "Terminal", step: 1, epoch: "runtime-a"};
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(stream([
+      started("runtime-a"), {type: "tool_started", ...call, sequence: 2},
+      {type: "tool_queued", ...call, detail: "Waiting for shared host tool capacity", sequence: 3},
+      {type: "tool_admitted", ...call, sequence: 4}, {...done, sequence: 5, epoch: "runtime-a"},
+    ]));
+    const events: ChatStreamEvent[] = [];
+    await new ApiClient({baseUrl: "http://core/api/v1", fetch}).streamChat(request, event => events.push(event));
+    expect(seen(events)).toEqual(["started", "tool_started", "tool_queued", "tool_admitted", "done"]);
+    expect(events[2]).toMatchObject({toolCallId: "call", detail: "Waiting for shared host tool capacity"});
+  });
 });

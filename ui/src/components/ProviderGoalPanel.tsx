@@ -98,6 +98,9 @@ function ReviewChoice({ checked, onChange }: { checked: boolean; onChange(value:
   </label>;
 }
 
+/** The most children Core lets one goal start. */
+const MAX_CHILD_BUDGET = 32;
+
 export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstimate, tokenBudgetAvailable = true, settingsBusy = false, showFullGoal = false, onCreate, onClone, onChange, onWorkDispatched }: {
   api: ApiClient;
   sessionId?: string;
@@ -127,6 +130,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const invalidTimeBudget = timeBudget !== "" && (!Number.isInteger(Number(timeBudget)) || Number(timeBudget) < 30);
   const [stepBudget, setStepBudget] = useState("");
   const [childBudget, setChildBudget] = useState("");
+  const invalidChildBudget = childBudget !== "" && (!Number.isInteger(Number(childBudget)) || Number(childBudget) < 0 || Number(childBudget) > MAX_CHILD_BUDGET);
   const [requiresReview, setRequiresReview] = useState(false);
   const [transition, setTransition] = useState<"block" | "complete" | "send_back">();
   const [reason, setReason] = useState("");
@@ -234,7 +238,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   // The form's values as a new goal: what Add goal saves and a clone starts.
   const formDraft = (): ProviderGoalDraft | undefined => {
     const completionCriteria = criteria.split("\n").map(item => item.trim()).filter(Boolean);
-    if (!objective.trim() || !completionCriteria.length || invalidTimeBudget) return undefined;
+    if (!objective.trim() || !completionCriteria.length || invalidTimeBudget || invalidChildBudget) return undefined;
     return {
       objective: objective.trim(),
       completionCriteria,
@@ -315,7 +319,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const saveGoal = async () => {
     if (!goal || !sessionId || busy) return;
     const completionCriteria = criteria.split("\n").map(item => item.trim()).filter(Boolean);
-    if (!objective.trim() || !completionCriteria.length || invalidTimeBudget) return;
+    if (!objective.trim() || !completionCriteria.length || invalidTimeBudget || invalidChildBudget) return;
     if (invalidResumeInstruction) return;
     const body = (revision: number) => ({
       expectedRevision: revision,
@@ -461,16 +465,17 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
         {!tokenBudgetAvailable && <small>Token limits need usage reported by the harness. Step and time limits remain available.</small>}
         <label>Active time limit (minutes, 30 minimum)<input type="number" min="30" step="1" value={timeBudget} onChange={event => setTimeBudget(event.target.value)} /></label>
         <label>Step budget<input type="number" min="1" value={stepBudget} onChange={event => setStepBudget(event.target.value)} /></label>
-        <label>Child budget<input type="number" min="0" value={childBudget} onChange={event => setChildBudget(event.target.value)} /></label>
+        <label>Child budget<input type="number" min="0" max={MAX_CHILD_BUDGET} aria-invalid={invalidChildBudget || undefined} value={childBudget} onChange={event => setChildBudget(event.target.value)} /></label>
       </div></details>
+      {invalidChildBudget && <small role="alert">Child budget: use a whole number from 0 to {MAX_CHILD_BUDGET}, or leave it empty.</small>}
       <ReviewChoice checked={requiresReview} onChange={setRequiresReview} />
-      <div><button className="button secondary" type="button" onClick={() => setExpanded(false)}>Cancel</button><button className="button primary" type="button" disabled={busy || invalidTimeBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim()} onClick={() => void create()}>{busy ? <LoaderCircle className="spin" size={14} /> : <Flag size={14} />} Save draft</button></div>
+      <div><button className="button secondary" type="button" onClick={() => setExpanded(false)}>Cancel</button><button className="button primary" type="button" disabled={busy || invalidTimeBudget || invalidChildBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim()} onClick={() => void create()}>{busy ? <LoaderCircle className="spin" size={14} /> : <Flag size={14} />} Save draft</button></div>
     </div>}
     {error && <p role="alert">{error}</p>}
   </section>;
 
   const terminal = goal.status === "completed" || goal.status === "cancelled";
-  const formIncomplete = invalidTimeBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim();
+  const formIncomplete = invalidTimeBudget || invalidChildBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim();
   const cloneButton = onClone && <button className="button quiet chat-goal-clone" type="button" aria-expanded={cloningGoal} disabled={busy} onClick={beginGoalClone}><Copy size={14} aria-hidden="true" /> Clone goal</button>;
   const goalFields = <>
       <label>Objective<textarea value={objective} maxLength={20_000} required onChange={event => setObjective(event.target.value)} /></label>
@@ -484,8 +489,9 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
         {!tokenBudgetAvailable && <small>Token tracking is unavailable for this harness. Remove an existing token limit to resume.</small>}
         <label>Active time limit (minutes, 30 minimum)<input type="number" min="30" step="1" value={timeBudget} onChange={event => setTimeBudget(event.target.value)} /></label>
         <label>Step budget<input type="number" min="1" value={stepBudget} onChange={event => setStepBudget(event.target.value)} /></label>
-        <label>Child budget<input type="number" min="0" value={childBudget} onChange={event => setChildBudget(event.target.value)} /></label>
+        <label>Child budget<input type="number" min="0" max={MAX_CHILD_BUDGET} aria-invalid={invalidChildBudget || undefined} value={childBudget} onChange={event => setChildBudget(event.target.value)} /></label>
       </div></details>
+      {invalidChildBudget && <small role="alert">Child budget: use a whole number from 0 to {MAX_CHILD_BUDGET}, or leave it empty.</small>}
       <ReviewChoice checked={requiresReview} onChange={setRequiresReview} />
   </>;
   const proposal = goal.status === "blocked" ? goal.completionProposal : undefined;
@@ -572,7 +578,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     </div>}
     {editingGoal && !terminal && <div className="chat-goal-form" data-selection-actions-disabled ref={editFormRef}>
       {goalFields}
-      <div><button className="button quiet" type="button" disabled={busy} onClick={() => setEditingGoal(false)}>Back</button><button className="button primary" type="button" disabled={busy || invalidTimeBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim()} onClick={() => void saveGoal()}>{busy ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null} Save changes</button></div>
+      <div><button className="button quiet" type="button" disabled={busy} onClick={() => setEditingGoal(false)}>Back</button><button className="button primary" type="button" disabled={busy || invalidTimeBudget || invalidChildBudget || invalidResumeInstruction || !objective.trim() || !criteria.trim()} onClick={() => void saveGoal()}>{busy ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null} Save changes</button></div>
     </div>}
     {addingNote && !terminal && <div className="chat-goal-form chat-goal-note-form" data-selection-actions-disabled>
       <label>Supervisor note<textarea value={noteText} maxLength={GOAL_NOTE_CHARACTERS} autoFocus placeholder="Guidance for the agent; it reaches a running turn" onChange={event => setNoteText(event.target.value)} /></label>

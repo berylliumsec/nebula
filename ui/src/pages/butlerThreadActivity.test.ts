@@ -58,4 +58,13 @@ describe("Butler thread activity", () => {
     expect(activityFromSavedResults("m1", [{ toolCallId: "call-1", capability: "goal.resume", status: "succeeded", evidenceIds: [], receipt: {} }]))
       .toEqual([expect.objectContaining({ assistantId: "m1", toolCallId: "call-1", status: "succeeded" })]);
   });
+
+  it("shows a step that waits for tool capacity as queued, with the reason, until it runs", () => {
+    const call = { turnId: "turn-1", toolCallId: "call-1", capability: "terminal.run" };
+    const running = activityFromEvent(undefined, event({ type: "tool_started", ...call, arguments: {}, step: 1 }));
+    const queued = activityFromEvent(running, event({ type: "tool_queued", ...call, detail: "Waiting for tool capacity" }))!;
+    expect(activityLedgerFromNative("Steps", "streaming", queued.cards).entries[0]).toMatchObject({ status: "queued", statusLabel: "Queued", summary: "Waiting for tool capacity" });
+    const admitted = activityFromEvent(queued, event({ type: "tool_admitted", ...call }))!;
+    expect(admitted.cards[0]).toMatchObject({ status: "running", summary: undefined });
+  });
 });

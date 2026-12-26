@@ -1,5 +1,6 @@
 import {fireEvent, render, screen, waitFor} from "@testing-library/react";
 import {beforeEach, expect, it, vi} from "vitest";
+import {ApiError} from "../api/client";
 import {ButlerSourceAdd} from "./ButlerSourceAdd";
 
 const state = vi.hoisted(() => ({workspace: {} as Record<string, unknown>, hash: vi.fn()}));
@@ -57,4 +58,27 @@ it("refuses a switched project before sending private input", async () => {
   expect(api.ingestKnowledgeUrlSource).not.toHaveBeenCalled();
   expect(onSaved).not.toHaveBeenCalled();
   expect(await screen.findByText(/Reconnect and select the original project/)).toBeVisible();
+});
+
+const submitUrl = (url: string) => {
+  fireEvent.change(screen.getByRole("textbox", {name: "Source URL"}), {target: {value: url}});
+  fireEvent.submit(screen.getByRole("button", {name: "Add source"}).closest("form")!);
+};
+
+it("does not send a URL longer than Core accepts", async () => {
+  const {api} = setup();
+  submitUrl(`https://e.test/${"a".repeat(2048)}`);
+  expect(await screen.findByText(/at most 2048 characters/)).toBeVisible();
+  expect(api.ingestKnowledgeUrlSource).not.toHaveBeenCalled();
+});
+
+it("says a refused source was not added, and keeps an unanswered one uncertain", async () => {
+  const {api, onUncertain} = setup();
+  api.ingestKnowledgeUrlSource.mockRejectedValueOnce(new ApiError("The address is not public.", 422));
+  submitUrl("https://e.test/a");
+  expect(await screen.findByText(/The source was not added. The address is not public./)).toBeVisible();
+  expect(onUncertain).not.toHaveBeenCalled();
+  api.ingestKnowledgeUrlSource.mockRejectedValueOnce(new ApiError("Unconfirmed", 409, undefined, {state: "uncertain"}));
+  submitUrl("https://e.test/a");
+  await waitFor(() => expect(onUncertain).toHaveBeenCalledOnce());
 });

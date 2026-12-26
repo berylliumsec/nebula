@@ -5617,6 +5617,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         }, assistantId));
       }
     }
+    if (streamEvent.type === "tool_queued" || streamEvent.type === "tool_admitted") {
+      const wait = streamEvent.type === "tool_queued"
+        ? { status: "queued", summary: streamEvent.detail }
+        : { status: "running", summary: undefined };
+      setToolCards((current) => current.map((item) => item.toolCallId === streamEvent.toolCallId ? { ...item, ...wait } : item));
+    }
     if (streamEvent.type === "tool_completed") {
       if (streamEvent.status === "complete" || streamEvent.status === "failed") setWaitingCallback(undefined);
       setToolCards((current) => current.some((item) => item.toolCallId === streamEvent.toolCallId)

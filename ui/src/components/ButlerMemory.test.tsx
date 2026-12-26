@@ -138,4 +138,26 @@ describe("ButlerMemory", () => {
     expect(screen.getByText("Recheck parser length before publishing")).toBeVisible();
     expect(screen.queryByText("Prefer concise progress summaries")).not.toBeInTheDocument();
   });
+
+  it("keeps a stored memory over Core's limit readable and editable, and saves only what Core accepts", async () => {
+    const user = userEvent.setup();
+    const long = { ...preference, content: "a".repeat(900) };
+    const request = vi.fn().mockResolvedValue(response([long]));
+    render(<ButlerMemory api={client(request)} projectId="project-a" coreState="online" />);
+    await user.click(screen.getByRole("button", { name: "Memory" }));
+    await user.click(await screen.findByText(/^a{170}…$/));
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const editor = screen.getByRole("textbox", { name: "Memory content" });
+    const save = screen.getByRole("button", { name: "Save changes" });
+    expect(editor).toHaveValue(long.content);
+    await user.type(editor, "b");
+    expect(editor).toHaveValue(`${long.content}b`);
+    expect(screen.getByText("901 of 800 characters. Shorten it to save.")).toBeVisible();
+    expect(save).toBeDisabled();
+    await user.clear(editor); await user.type(editor, "Short");
+    expect(screen.getByText("Use at least 8 characters.")).toBeVisible();
+    expect(save).toBeDisabled();
+    await user.type(editor, " and clear");
+    expect(save).toBeEnabled();
+  });
 });

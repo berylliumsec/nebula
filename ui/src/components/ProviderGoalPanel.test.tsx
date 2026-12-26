@@ -659,3 +659,18 @@ it("keeps the clone form and its edits when the new chat cannot be created", asy
   expect(await screen.findByRole("alert")).toHaveTextContent("Choose an assistant and model");
   expect(within(form).getByLabelText("Objective")).toHaveValue("Inspect again");
 });
+
+it("shows a stored child budget over Core's limit and saves once it is within it", () => {
+  const updateChatGoal = vi.fn(() => new Promise(() => {}));
+  render(<DialogProvider><ProviderGoalPanel api={{ updateChatGoal } as unknown as ApiClient} sessionId="session" goal={{ ...draft, childBudget: 40 }} onChange={vi.fn()} /></DialogProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "Edit goal" }));
+  const budget = screen.getByLabelText("Child budget");
+  const save = screen.getByRole("button", { name: /Save/ });
+  expect(budget).toHaveValue(40);
+  expect(save).toBeDisabled();
+  expect(screen.getByRole("alert")).toHaveTextContent("from 0 to 32");
+  fireEvent.change(budget, { target: { value: "32" } });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  fireEvent.click(save);
+  expect(updateChatGoal).toHaveBeenCalledWith("session", expect.objectContaining({ childBudget: 32 }));
+});
