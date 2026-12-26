@@ -2075,6 +2075,47 @@ for (const recoverable of [false, true]) {
   });
 }
 
+test("Send now stops an interrupted response Core is still recovering", async ({ page }) => {
+  const sessionId = "follow-send-now";
+  const waiting = "Waiting for Core to resume the interrupted response before this message. Stop that response to send this one now";
+  let cancelRequests = 0;
+  await installProviderFollowCore(page, sessionId, "Interrupted work", async (path, route) => {
+    if (path.endsWith(`/chat/sessions/${sessionId}/messages`)) { await route.fulfill({ json: [followMessage(sessionId, "stuck-prompt", 1, "user", "Keep working on the goal.")] }); return true; }
+    if (path.endsWith(`/chat/sessions/${sessionId}/state`)) {
+      // Not busy: only the interrupted response itself keeps the chat waiting.
+      await route.fulfill({ json: followState(sessionId, 1, "stuck-turn", cancelRequests ? "cancelled" : "recovering", false) });
+      return true;
+    }
+    if (path.endsWith(`/chat/sessions/${sessionId}/pending-turn`)) {
+      await route.fulfill({ json: cancelRequests ? null : {
+        ...entity, id: "stuck-turn", session_id: sessionId, started_at: entity.created_at, status: "interrupted", revision: 2,
+        content: "", reasoning: "", tool_call_ids: [], error: "Core restarted before this response completed.", recoverable: true,
+      } });
+      return true;
+    }
+    if (path.endsWith("/chat/turns/stuck-turn/hooks")) { await route.fulfill({ json: [] }); return true; }
+    if (path.endsWith("/chat/turns/stuck-turn/cancel")) {
+      cancelRequests += 1;
+      await route.fulfill({ json: { ...entity, id: "stuck-turn", session_id: sessionId, status: "cancelled", tool_call_ids: [] } });
+      return true;
+    }
+    return false;
+  });
+  const durable = await installCoreQueueFixture(page);
+  const items = ["First follow-up", "Second follow-up"].map((content, index) => ({ id: `item-${index}`, key: `item-${index}`, status: "queued", ...(index ? {} : { detail: waiting }), request: { messages: [{ content }] } }));
+  durable.queue.items.push(...items);
+
+  await openWorkspace(page, `/?view=chat&session=${sessionId}`, "Workbench");
+  const queue = page.getByRole("region", { name: "Core follow-up queue" });
+  await expect(queue.getByText(waiting, { exact: true })).toBeVisible();
+  await page.locator(".chat-composer textarea").fill("Do this instead.");
+  await expect(page.getByRole("button", { name: "Send now", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Send queued message 2 now", exact: true }).click();
+  await expect.poll(() => cancelRequests).toBe(1);
+  expect(durable.actions).toEqual(["interrupt"]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+});
+
 test("editing a sent message replaces its turns inside the same conversation", async ({ page }, testInfo) => {
   const sessionId = "chat-edit-in-place";
   const provider = {

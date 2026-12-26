@@ -17,7 +17,7 @@ from .async_utils import MaybeAsync, call_async
 
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
-from typing import Any, Awaitable, Callable, Literal, Sequence, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Collection, Literal, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .harnesses import HarnessRuntimeService
@@ -1207,8 +1207,14 @@ class ChatGoalService:
         defer_start: bool = False,
         hold_id: str | None = None,
         ended_turn_id: str | None = None,
+        automatic: bool = False,
     ) -> ChatGoal:
         """Apply one goal action.
+
+        ``automatic`` marks a pause Core decided itself: a response that ended,
+        a spent budget, a resume that could not start. It pauses this goal
+        alone, because nothing would resume the goals below it again. Only the
+        operator's or Butler's pause covers them too.
 
         ``ended_turn_id`` names the turn whose end pauses the goal, so a retry
         of that turn may resume it.
@@ -1273,6 +1279,10 @@ class ChatGoalService:
                 }
         elif body.action == "pause":
             if goal.status != ChatGoalStatus.RUNNING:
+                if not automatic and hold_id is None:
+                    stopped = await self._stop_pending_recovery(goal, marked)
+                    if stopped is not None:
+                        return stopped
                 raise ConflictError("only a running goal can be paused")
             changes = {
                 "status": ChatGoalStatus.PAUSED,
@@ -1327,7 +1337,10 @@ class ChatGoalService:
                         "Paused while project recovery is held. Its interrupted "
                         "step is unresolved and needs reconciliation before resuming."
                     )
-            propagate = ChatGoalStatus.PAUSED
+            # A hold pauses each goal it covers itself, with its mark. One
+            # paused from here would carry none and miss the release.
+            if not automatic and hold_id is None:
+                propagate = ChatGoalStatus.PAUSED
         elif body.action == "resume":
             if goal.status not in {ChatGoalStatus.PAUSED, ChatGoalStatus.BLOCKED}:
                 raise ConflictError("only a paused or blocked goal can be resumed")
@@ -1361,13 +1374,16 @@ class ChatGoalService:
                 raise ConflictError(
                     "the interrupted response needs recovery before the goal can resume"
                 )
+            # A released hold may resume past a response Core resumes itself, but
+            # it is no recovery of the goal's own turn: the rest applies to it.
+            recovering = allow_pending_recovery and hold_id is None
             # Every spent budget refuses resume the same way, before the goal
             # changes, instead of starting a run that dispatch pauses again.
-            # Restart recovery (allow_pending_recovery) may still finish the
+            # Restart recovery (``recovering``) may still finish the
             # turn that was running on the last step or tokens: that turn is
             # already counted, and refusing it would leave it unresumable and
             # unsettled. A spent time budget settles that turn instead.
-            if not allow_pending_recovery:
+            if not recovering:
                 if (
                     goal.step_budget is not None
                     and goal.current_step >= goal.step_budget
@@ -1418,7 +1434,7 @@ class ChatGoalService:
                 # blocked goal waited on belongs to that block only.
                 "operator_action_request_id",
             }
-            if not allow_pending_recovery:
+            if not recovering:
                 # The operator's resume clears the callback-stall record;
                 # Core's own resume after a stall keeps it.
                 cleared.add(GOAL_CALLBACK_STALL)
@@ -1437,7 +1453,7 @@ class ChatGoalService:
                     "proposal": goal.metadata[GOAL_COMPLETION_PROPOSAL_KEY],
                     "reviewed_at": now.isoformat(),
                 }
-            if not allow_pending_recovery:
+            if not recovering:
                 instruction = (
                     sent_back_instruction(goal.resume_instruction, body.reason)
                     if goal.awaiting_completion_review
@@ -1532,12 +1548,12 @@ class ChatGoalService:
         # side rolls the whole stop back instead of leaving children changed
         # under an unchanged parent.
         for attempt in range(1, REVISE_ATTEMPTS + 1):
-            if propagate == ChatGoalStatus.CANCELLED:
-                children = await self._descendants(goal)
-            elif propagate is not None:
-                children = await self.list_children(session_id)
-            else:
-                children = []
+            children = await self._descendants(goal) if propagate is not None else []
+            resuming = (
+                await self._awaiting_recovery(children)
+                if propagate == ChatGoalStatus.PAUSED
+                else set()
+            )
             try:
                 async with self.store.transaction() as transaction:
                     updated = await transaction.update(
@@ -1551,10 +1567,11 @@ class ChatGoalService:
                                 propagate,
                                 now,
                                 operator_recovery_pause=retain_execution_claim,
+                                resuming=resuming,
                             )
                         )
                 if propagate == ChatGoalStatus.CANCELLED:
-                    await self._stop_vendor_responses([goal, *children])
+                    await self._stop_cancelled_responses([goal, *children])
                 return updated
             except RevisionConflict:
                 # diagnostic-expected: a running child charged its own usage
@@ -1564,6 +1581,69 @@ class ChatGoalService:
                 # itself still fails the operator's request.
                 if attempt == REVISE_ATTEMPTS:
                     raise
+                if (await self.store.get(ChatGoal, goal.id)).revision != goal.revision:
+                    raise
+        raise ConflictError("goal children kept changing; retry the request")
+
+    async def _awaiting_recovery(self, goals: list[ChatGoal]) -> set[str]:
+        """The paused goals whose interrupted response Core is about to resume."""
+
+        from .chat import core_is_resuming_goal
+
+        found: set[str] = set()
+        for goal in goals:
+            if (
+                goal.status != ChatGoalStatus.PAUSED
+                or OPERATOR_RECOVERY_PAUSE in goal.metadata
+            ):
+                continue
+            turns = await self.store.list_session_entities(
+                ChatTurn,
+                goal.session_id,
+                statuses=[
+                    ChatTurnStatus.INTERRUPTED.value,
+                    ChatTurnStatus.ROUTING.value,
+                ],
+            )
+            if any(
+                turn.goal_id == goal.id and core_is_resuming_goal(turn, goal)
+                for turn in turns
+            ):
+                found.add(goal.id)
+        return found
+
+    async def _stop_pending_recovery(
+        self, goal: ChatGoal, marked: dict[str, Any]
+    ) -> ChatGoal | None:
+        """Keep a goal paused that Core would resume by itself; None if it won't.
+
+        Its family stays paused with it, as for a pause of a running goal.
+        """
+
+        if goal.id not in await self._awaiting_recovery([goal]):
+            return None
+        for _ in range(REVISE_ATTEMPTS):
+            children = await self._descendants(goal)
+            resuming = await self._awaiting_recovery(children)
+            try:
+                async with self.store.transaction() as transaction:
+                    updated = await transaction.update(
+                        ChatGoal,
+                        goal.id,
+                        {"metadata": marked},
+                        expected_revision=goal.revision,
+                    )
+                    await self._propagate_parent_stop(
+                        transaction,
+                        children,
+                        ChatGoalStatus.PAUSED,
+                        utc_now(),
+                        resuming=resuming,
+                    )
+                return updated
+            except RevisionConflict:
+                # diagnostic-expected: a child moved after it was read. A
+                # change to this goal itself fails the operator's request.
                 if (await self.store.get(ChatGoal, goal.id)).revision != goal.revision:
                     raise
         raise ConflictError("goal children kept changing; retry the request")
@@ -1601,6 +1681,7 @@ class ChatGoalService:
                     ),
                     allow_pending_recovery=allow_pending_recovery,
                     hold_id=hold_id,
+                    automatic=True,
                 )
             except ConflictError:
                 # diagnostic-expected: only a moved revision is retried; every
@@ -2257,16 +2338,17 @@ class ChatGoalService:
             engagement_id=parent.engagement_id,
         )
 
-    async def _stop_vendor_responses(self, goals: list[ChatGoal]) -> None:
-        """Stop the harness responses that work for goals just cancelled.
+    async def _stop_cancelled_responses(self, goals: list[ChatGoal]) -> None:
+        """Stop the responses that work for goals just cancelled.
 
-        A provider response sees its released claim at its next step. A vendor's
-        own loop (Claude Code, Codex, Grok) asks Core for nothing and would run
-        to its end. ``goals`` are as read before the cancel, with their claims.
+        A running provider response sees its released claim at its next step. One
+        parked on an approval or a background command does not: a later decision
+        would still run its action. A vendor's own loop (Claude Code, Codex,
+        Grok) asks Core for nothing and would run to its end. ``goals`` are as
+        read before the cancel, with their claims.
         """
 
-        if self.harness_runtime is None:
-            return
+        stop_provider = self.store.provider_response_stopper
         by_session = {goal.session_id: goal for goal in goals}
         live = tuple(
             status for status in ChatTurnStatus if status not in _ENDED_TURN_STATUSES
@@ -2279,8 +2361,21 @@ class ChatGoalService:
                 continue
             try:
                 turn = await self.store.get(ChatTurn, row.id)
-                if turn.harness_turn_id and (
-                    turn.goal_id == goal.id or turn.id == goal.execution_claim_id
+                if (
+                    turn.backend == ChatBackend.PROVIDER
+                    and turn.goal_id == goal.id
+                    and turn.status
+                    in {
+                        ChatTurnStatus.WAITING_APPROVAL,
+                        ChatTurnStatus.WAITING_CALLBACK,
+                    }
+                    and stop_provider is not None
+                ):
+                    await stop_provider(turn.id)
+                elif (
+                    self.harness_runtime is not None
+                    and turn.harness_turn_id
+                    and (turn.goal_id == goal.id or turn.id == goal.execution_claim_id)
                 ):
                     await self.harness_runtime.cancel_turn(
                         turn.harness_turn_id, reason="Goal cancelled"
@@ -2318,6 +2413,7 @@ class ChatGoalService:
         now: datetime,
         *,
         operator_recovery_pause: bool = False,
+        resuming: Collection[str] = (),
     ) -> None:
         for child in children:
             if child.status in {ChatGoalStatus.COMPLETED, ChatGoalStatus.CANCELLED}:
@@ -2335,7 +2431,7 @@ class ChatGoalService:
                 status == ChatGoalStatus.PAUSED
                 and child.status != ChatGoalStatus.RUNNING
             ):
-                if operator_recovery_pause:
+                if operator_recovery_pause or child.id in resuming:
                     await transaction.update(
                         ChatGoal,
                         child.id,

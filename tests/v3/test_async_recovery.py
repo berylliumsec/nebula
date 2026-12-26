@@ -40,6 +40,7 @@ from nebula.v3.runtime_platform import RuntimeToolComponents
 from nebula.v3.sandbox import AnalysisOnlyRunner
 from nebula.v3.storage import NebulaStore
 from nebula.v3.tools import (
+    AmbiguousToolState,
     AnalysisTool,
     StoreToolEvidenceRecorder,
     StoreToolLedger,
@@ -423,3 +424,56 @@ async def test_async_real_tool_loop_and_restart_replay_committed_result_once(tmp
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("apart", [0, 0.05])
+async def test_two_brokers_with_one_key_run_the_tool_once(tmp_path, apart):
+    store = await asyncio.to_thread(NebulaStore, tmp_path / "ledger.db")
+    await store.create(Engagement(id="project", name="Project"))
+    runs = []
+
+    async def read(_arguments):
+        runs.append(1)
+        await asyncio.sleep(0.2)
+        return {"value": 1}
+
+    async def execute(delay):
+        registry = ToolRegistry()
+        registry.register(
+            AnalysisTool(
+                ToolSpec(
+                    name="fixture_read",
+                    description="Read",
+                    input_schema={"type": "object"},
+                    output_schema={"type": "object"},
+                    risk_class=RiskClass.LOCAL_READ,
+                ),
+                read,
+            )
+        )
+        broker = ToolBroker(
+            registry=registry,
+            policy_engine=PolicyEngine(),
+            runner=AnalysisOnlyRunner(),
+            ledger=StoreToolLedger(store, enforce_run_budget=False),
+            workspace_resolver=lambda _: tmp_path,
+        )
+        await asyncio.sleep(delay)
+        return await broker.execute(
+            ToolInvocation(
+                engagement_id="project",
+                run_id="turn",
+                tool_name="fixture_read",
+                arguments={},
+                workspace=tmp_path,
+                idempotency_key="chat:turn:step:1",
+            ),
+            ScopePolicy(engagement_id="project"),
+        )
+
+    outcomes = await asyncio.gather(execute(0), execute(apart), return_exceptions=True)
+
+    assert len(runs) == 1
+    refused = [item for item in outcomes if isinstance(item, Exception)]
+    assert len(refused) == 1
+    assert isinstance(refused[0], AmbiguousToolState)

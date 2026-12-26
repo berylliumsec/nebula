@@ -15532,10 +15532,33 @@ class HarnessRuntimeService:
                 goal = await goals.get(session_id)
             except NotFoundError:  # diagnostic-expected: the goal was removed
                 return
-            if goal.status != ChatGoalStatus.RUNNING:
-                return
             if goal.execution_claim_id not in {None, chat_turn_id}:
                 # A newer turn already owns the goal and settles it itself.
+                return
+            released: dict[str, Any] = (
+                {
+                    "execution_owner_id": None,
+                    "execution_claim_id": None,
+                    "execution_claimed_at": None,
+                }
+                if goal.execution_claim_id == chat_turn_id
+                else {}
+            )
+            if goal.status != ChatGoalStatus.RUNNING:
+                # Paused by the operator or a hold while the turn ran. It stays
+                # so, but the ended turn's claim would block a later resume.
+                if released:
+                    try:
+                        await self.store.update(
+                            ChatGoal,
+                            goal.id,
+                            released,
+                            expected_revision=goal.revision,
+                        )
+                    except (
+                        ConflictError
+                    ):  # diagnostic-expected: retry a concurrent goal revision
+                        continue
                 return
             now = utc_now()
             window = RUNTIME_STOP_CONTINUE_WINDOW_SECONDS
@@ -15557,14 +15580,9 @@ class HarnessRuntimeService:
                         "error": pause_reason[:300],
                     },
                     GOAL_RUNTIME_STOP_CONTINUES: [*recent, now.isoformat()],
-                }
+                },
+                **released,
             }
-            if goal.execution_claim_id == chat_turn_id:
-                changes.update(
-                    execution_owner_id=None,
-                    execution_claim_id=None,
-                    execution_claimed_at=None,
-                )
             try:
                 await self.store.update(
                     ChatGoal, goal.id, changes, expected_revision=goal.revision
@@ -15586,9 +15604,17 @@ class HarnessRuntimeService:
         await self._pause_goal(session_id, pause_reason)
 
     async def _pause_goal(
-        self, session_id: str, reason: str, *, settling_turn_id: str | None = None
+        self,
+        session_id: str,
+        reason: str,
+        *,
+        settling_turn_id: str | None = None,
+        stopped: bool = False,
     ) -> None:
         """Pause a running goal; a settling turn pauses only a goal it still owns.
+
+        ``stopped`` says that the operator stopped the turn, which pauses the
+        goals below this one too.
 
         Pausing clears the goal's execution claim. A turn's cleanup can start
         the goal's next turn (a subagent report) before it settles itself, and
@@ -15617,6 +15643,7 @@ class HarnessRuntimeService:
                             reason=goal.pause_reason(reason)[:2_000],
                         ),
                         ended_turn_id=settling_turn_id,
+                        automatic=not stopped,
                     )
                 )
                 return
@@ -15709,6 +15736,7 @@ class HarnessRuntimeService:
                     turn.session_id,
                     "The harness response stopped or failed. Review its saved state, then resume the goal.",
                     settling_turn_id=turn.id,
+                    stopped=turn.status == ChatTurnStatus.CANCELLED,
                 )
             )
             return

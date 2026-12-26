@@ -116,6 +116,7 @@ export function QueuedMessages({ queue: controller, label, sentWhen, error, onSe
               <span className={styles.body}>
                 <span className={styles.message} title={text}>{text}</span>
                 {upNext && <small role="status">Up next</small>}
+                {item.status === "queued" && item.detail && <small role="status">{item.detail}</small>}
                 {item.status === "needs_review" && <small data-tone="attention">Needs review{item.detail ? ` · ${item.detail}` : ""}</small>}
                 {item.status === "failed" && <small data-tone="attention">Failed{item.detail ? ` · ${item.detail}` : ""}</small>}
                 {(item.status === "claiming" || item.status === "sending") && <small>Sending…</small>}

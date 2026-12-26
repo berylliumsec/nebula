@@ -5510,6 +5510,8 @@ class SubagentService:
             return
         self._resuming_turns.add(latest.id)
         try:
+            if await self.chat._stop_turn_of_cancelled_goal(latest):
+                return
             (
                 await self.chat.start_provider_turn(
                     (await self.chat.prepare_resume(latest.id))

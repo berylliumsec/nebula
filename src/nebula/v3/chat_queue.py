@@ -12,7 +12,13 @@ from .runtime_holds import routable, unavailable_detail
 from .stored_entities import decode_stored
 from .project_hold_gate import active_hold, held_detail, is_held
 from .async_utils import cancel_and_join
-from .chat import ChatCompletionRequest, ChatHistoryConflict, unarchive_chat_session
+from .chat import (
+    ChatCompletionRequest,
+    ChatHistoryConflict,
+    core_resumes_turn,
+    recovery_attempt_failed,
+    unarchive_chat_session,
+)
 from .browser_companion import BrowserCompanion
 from .browser_engine import BrowserEngineRegistry
 from .harnesses import (
@@ -26,6 +32,7 @@ from .database import EntityRow, database_unavailable
 from .domain import (
     ChatAgentMessage,
     ChatAgentMessageStatus,
+    ChatGoal,
     ChatQueue,
     ChatSession,
     ChatBackend,
@@ -41,6 +48,10 @@ from .diagnostics import record_caught_exception, create_diagnostic_task
 
 TERMINAL = {"complete", "failed", "cancelled", "interrupted"}
 EDITABLE = {"queued", "needs_review"}
+RECOVERY_WAIT_DETAIL = (
+    "Waiting for Core to resume the interrupted response before this message. "
+    "Stop that response to send this one now"
+)
 # Follow-up item states after which Core never reads the request again.
 RETIRED_ITEM_STATUSES = {"complete", "cancelled"}
 # Settled follow-ups kept, without their request bodies, so a replayed enqueue
@@ -775,6 +786,41 @@ class ChatQueueService:
             row["id"] == item_id and row["status"] in EDITABLE for row in current.items
         )
 
+    async def _core_resumes(self, header) -> bool:
+        """Whether Core still resumes this interrupted response by itself.
+
+        It has not stopped or failed then, only paused: the follow-ups behind
+        it wait for its real end. Once an attempt failed, none may ever
+        succeed (its provider is gone, say), so they are offered for review
+        like those behind any response that stopped.
+        """
+        if (
+            header.status != "interrupted"
+            or header.backend != ChatBackend.PROVIDER.value
+        ):
+            return False
+        turn = await self.store.get(ChatTurn, header.id)
+        goal = await self.store.get(ChatGoal, turn.goal_id) if turn.goal_id else None
+        return core_resumes_turn(turn, goal) and not recovery_attempt_failed(turn)
+
+    async def _explain_wait(self, queue, waiting: bool):
+        """Say on the next follow-up, and only there, that it waits for Core's
+        recovery, or on none."""
+        if waiting and queue.paused:
+            return queue
+        items = [dict(row) for row in queue.items]
+        first = next((row for row in items if row["status"] in EDITABLE), None)
+        for row in items:
+            if row.get("detail") == RECOVERY_WAIT_DETAIL:
+                del row["detail"]
+        if waiting and first is not None and first["status"] == "queued":
+            first["detail"] = RECOVERY_WAIT_DETAIL
+        if items == queue.items:
+            return queue
+        return await self.store.update(
+            ChatQueue, queue.id, {"items": items}, expected_revision=queue.revision
+        )
+
     async def _never_reached_vendor(self, turn) -> bool:
         if turn.backend != ChatBackend.HARNESS.value or turn.status != "interrupted":
             return False
@@ -948,6 +994,10 @@ class ChatQueueService:
                 return
             self._undispatched.pop(sending["id"], None)
             turn = await self.turn(queue.session_id, sending["turn_id"])
+            resumes = await self._core_resumes(turn)
+            queue = await self._explain_wait(queue, resumes)
+            if resumes:
+                return
             if turn.status in TERMINAL:
                 if recovering and await self._never_reached_vendor(turn):
                     # Core stopped between saving this follow-up's response
@@ -1014,6 +1064,10 @@ class ChatQueueService:
         if not item or item["status"] == "needs_review":
             return
         latest = await self.latest_turn(queue.session_id)
+        resumes = latest is not None and await self._core_resumes(latest)
+        queue = await self._explain_wait(queue, resumes)
+        if resumes:
+            return
         if latest and latest.status not in TERMINAL:
             if latest.status == "waiting_callback" and item["status"] == "queued":
                 # A subagent wait can last as long as its subagents run; end

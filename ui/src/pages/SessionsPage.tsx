@@ -7062,7 +7062,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     && !harnessControlBusy,
   );
   const canStopAndSend = Boolean(
-    (sending || authoritativeProviderBusy)
+    // An interrupted response is stopped for this message too: it has not ended.
+    (sending || authoritativeProviderBusy || (runtimeKind === "provider" && Boolean(interruptedRecovery)))
     && (runtimeKind === "provider" || (selectedHarness?.capabilities?.interruption === true && (harnessProgress?.turnId || harnessActivity?.turnId)))
     && !harnessControlBusy,
   );

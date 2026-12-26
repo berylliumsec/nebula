@@ -47,6 +47,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from .async_utils import cancel_and_join
+from .chat import core_resumes_turn
 from .chat_goals import ChatGoalService, saved_goal_dispatch
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import (
@@ -72,6 +73,7 @@ from .project_hold_gate import (
     active_holds,
     hold_chain,
 )
+from .recovery_markers import OPERATOR_RECOVERY_PAUSE
 from .storage import ConflictError, NotFoundError, revise_latest
 
 ACTIVE_TURN_STATUSES = [
@@ -391,9 +393,12 @@ class ProjectHoldService:
         ):
             return hold
         try:
-            resumed = await self.goals.write_latest(goal.session_id, "resume")
+            interrupted = await self._resumed_by_core(goal)
+            if interrupted is None or interrupted.goal_id != goal.id:
+                resumed = await self.goals.write_latest(goal.session_id, "resume")
+                starts.append((goal.session_id, _resume_turn(resumed)))
+            # Otherwise recovery resumes it with its interrupted response.
             outcome = "resumed"
-            starts.append((goal.session_id, _resume_turn(resumed)))
         except Exception as exc:
             # diagnostic-expected: the refusal is the outcome the operator sees.
             outcome = f"left paused: {str(exc)[:300] or type(exc).__name__}"
@@ -799,14 +804,24 @@ class ProjectHoldService:
                 restored.append(ProjectHoldRestore(goal_id=goal.id, outcome=outcome))
                 continue
             try:
-                resumed = await self.goals.write_latest(
-                    goal.session_id,
-                    "resume",
-                    hold_id=hold.id,
-                    check=lambda latest: _require_marked(latest, hold.id),
-                )
+                interrupted = await self._resumed_by_core(goal)
+                if interrupted is not None and interrupted.goal_id == goal.id:
+                    # Recovery resumes the goal together with its own response.
+                    # Resuming it here would start it without that response.
+                    await self._clear_mark(goal.id, hold.id, interrupted.error)
+                else:
+                    resumed = await self.goals.write_latest(
+                        goal.session_id,
+                        "resume",
+                        hold_id=hold.id,
+                        allow_pending_recovery=interrupted is not None,
+                        check=lambda latest: _require_resumable(latest, hold.id),
+                    )
+                    if interrupted is None:
+                        starts.append((goal.session_id, _resume_turn(resumed)))
+                    # Otherwise the goal continues, with the instruction its
+                    # resume saved, once Core has finished that response.
                 outcome = "resumed"
-                starts.append((goal.session_id, _resume_turn(resumed)))
             except Exception as exc:
                 # diagnostic-expected: the refusal is recorded in the hold's
                 # restored_goals. A goal that cannot resume (a spent budget,
@@ -816,6 +831,19 @@ class ProjectHoldService:
                 await self._clear_mark(goal.id, hold.id)
             restored.append(ProjectHoldRestore(goal_id=goal.id, outcome=outcome))
         return restored
+
+    async def _resumed_by_core(self, goal: ChatGoal) -> ChatTurn | None:
+        """The interrupted response of the goal's chat that recovery resumes.
+
+        Usually the goal's own, which resumes the goal with it.
+        """
+
+        for turn in await self.store.list_session_entities(
+            ChatTurn, goal.session_id, statuses=[ChatTurnStatus.INTERRUPTED.value]
+        ):
+            if core_resumes_turn(turn, goal if turn.goal_id == goal.id else None):
+                return turn
+        return None
 
     async def _move_mark(self, goal: ChatGoal, hold_id: str, other: ProjectHold) -> str:
         def plan(latest: ChatGoal) -> dict[str, Any] | None:
@@ -853,7 +881,11 @@ class ProjectHoldService:
             return f"move failed: {type(exc).__name__}"
         return f"still held by {other.id}"
 
-    async def _clear_mark(self, goal_id: str, hold_id: str) -> None:
+    async def _clear_mark(
+        self, goal_id: str, hold_id: str, reason: str | None = None
+    ) -> None:
+        """Take the hold's mark off a goal it leaves paused, for ``reason``."""
+
         def plan(latest: ChatGoal) -> dict[str, Any] | None:
             if latest.metadata.get(HOLD_MARKER) != hold_id:
                 return None
@@ -862,7 +894,8 @@ class ProjectHoldService:
                     key: value
                     for key, value in latest.metadata.items()
                     if key != HOLD_MARKER
-                }
+                },
+                **({"blocked_reason": reason} if reason else {}),
             }
 
         try:
@@ -967,9 +1000,11 @@ def _require_running(goal: ChatGoal) -> None:
         raise ConflictError("goal is no longer running")
 
 
-def _require_marked(goal: ChatGoal, hold_id: str) -> None:
+def _require_resumable(goal: ChatGoal, hold_id: str) -> None:
     if goal.metadata.get(HOLD_MARKER) != hold_id:
         raise ConflictError("goal no longer carries this hold's mark")
+    if goal.metadata.get(OPERATOR_RECOVERY_PAUSE):
+        raise ConflictError("the operator paused this goal during project recovery")
 
 
 def project_holds_router(service: ProjectHoldService) -> APIRouter:
