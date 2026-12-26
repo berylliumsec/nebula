@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ReportTemplateSettings } from "./ReportTemplateSettings";
 
-const workspace = vi.hoisted(() => ({ api: { listReportTemplates: vi.fn(), createReportTemplate: vi.fn() }, engagement: { id: "alpha" } }));
+const workspace = vi.hoisted(() => ({ api: { listReportTemplates: vi.fn(), createReportTemplate: vi.fn(), updateReportTemplate: vi.fn() }, engagement: { id: "alpha" } }));
 vi.mock("../../state/WorkspaceContext", () => ({ useWorkspace: () => workspace }));
 vi.mock("../DialogSystem", () => ({ useConfirmation: () => vi.fn() }));
 vi.mock("../../diagnostics", () => ({ logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({ error }: { error: string }) => <p role="alert">{error}</p> }));
@@ -34,4 +34,14 @@ it("keeps the project's default when a template is imported before its list was 
   const spec = { format: "nebula-report-template/v1", name: "New form", sections: [{ key: "summary", heading: "Summary" }] };
   await userEvent.upload(screen.getByLabelText("Template file"), new File([JSON.stringify(spec)], "form.json", { type: "application/json" }));
   await waitFor(() => expect(workspace.api.createReportTemplate).toHaveBeenCalledWith("alpha", spec, false));
+});
+
+it("changes the default in one save, so a failure keeps the old one", async () => {
+  workspace.api.listReportTemplates.mockResolvedValue([template("a", "Old form", true), template("b", "New form", false)]);
+  workspace.api.updateReportTemplate.mockRejectedValue(new Error("Core is busy"));
+  render(<ReportTemplateSettings />);
+  await userEvent.click(await screen.findByRole("button", { name: "Make New form the default" }));
+  await screen.findByRole("alert");
+  expect(workspace.api.updateReportTemplate.mock.calls).toEqual([["b", 1, { isDefault: true }]]);
+  expect(screen.getByRole("button", { name: "Old form is the default" })).toBeVisible();
 });

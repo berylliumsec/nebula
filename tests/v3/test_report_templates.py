@@ -6,6 +6,7 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -545,3 +546,71 @@ async def test_a_whole_section_edit_keeps_text_written_after_it(tmp_path: Path):
         store, report.id, edit.id, accept=True, expected_revision=report.revision
     )
     assert report.sections[0].body == "Butler draft"
+
+
+async def _default_client(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Project"))
+    other = await store.create(Engagement(name="Other"))
+    client = TestClient(
+        create_app(
+            store,
+            artifact_store=ArtifactStore(tmp_path / "artifacts"),
+            auth_token="test-token",
+        ),
+        headers={"Authorization": "Bearer test-token"},
+    )
+
+    async def add(engagement_id, is_default):
+        answer = await client.post(
+            "/api/v1/report-templates",
+            json={
+                "engagement_id": engagement_id,
+                "is_default": is_default,
+                "spec": SPEC,
+            },
+        )
+        assert answer.status_code == 201, answer.text
+        return answer.json()
+
+    async def defaults(engagement_id=project.id):
+        rows = await store.list_entities(ReportTemplate, engagement_id=engagement_id)
+        return [row.id for row in rows if row.is_default]
+
+    return client, project, other, add, defaults
+
+
+def _choose(client, template, revision=None):
+    return client.patch(
+        f"/api/v1/report-templates/{template['id']}",
+        json={
+            "expected_revision": revision or template["revision"],
+            "changes": {"is_default": True},
+        },
+    )
+
+
+async def test_making_a_template_the_default_replaces_the_old_one(tmp_path):
+    client, project, other, add, defaults = await _default_client(tmp_path)
+    foreign = await add(other.id, True)
+    old = await add(project.id, True)
+    new = await add(project.id, False)
+
+    stale = await _choose(client, new, revision=9)
+    assert stale.status_code == 409
+    assert await defaults() == [old["id"]]
+
+    assert (await _choose(client, new)).status_code == 200
+    assert await defaults() == [new["id"]]
+    imported = await add(project.id, True)
+    assert await defaults() == [imported["id"]]
+    assert await defaults(other.id) == [foreign["id"]]
+
+
+async def test_two_browsers_choosing_a_default_leave_exactly_one(tmp_path):
+    client, project, _, add, defaults = await _default_client(tmp_path)
+    await add(project.id, True)
+    first, second = await add(project.id, False), await add(project.id, False)
+    answers = await asyncio.gather(_choose(client, first), _choose(client, second))
+    assert 200 in [answer.status_code for answer in answers]
+    assert len(await defaults()) == 1

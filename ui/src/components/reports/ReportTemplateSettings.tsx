@@ -94,9 +94,7 @@ function ProjectReportTemplates() {
     setBusy(template.id);
     setError(undefined);
     try {
-      for (const other of templates ?? []) {
-        if (other.isDefault && other.id !== template.id) await api.updateReportTemplate(other.id, other.revision, { isDefault: false });
-      }
+      // Core takes the mark from the previous default in the same save.
       await api.updateReportTemplate(template.id, template.revision, { isDefault: true });
       await load();
     } catch (caught) {

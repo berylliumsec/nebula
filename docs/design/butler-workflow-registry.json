@@ -5835,7 +5835,7 @@
     },
     {
       "key": "ui/src/components/reports/ReportTemplateSettings.tsx::updateReportTemplate",
-      "count": 3
+      "count": 2
     },
     {
       "key": "ui/src/components/reports/ReportWorkspace.tsx::downloadReportPdf",
