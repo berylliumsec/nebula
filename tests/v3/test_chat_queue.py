@@ -258,47 +258,61 @@ async def test_follow_up_is_reviewed_when_the_conversation_moves_provider(tmp_pa
     (await run())
 
 
-async def test_restart_and_capability_change_never_blindly_replay(tmp_path):
+async def _claimed_by_an_earlier_core(store, service, request):
+    queue = await enqueue(service, request)
+    items = queue.items
+    items[0]["status"] = "claiming"
+    return await store.update(
+        ChatQueue, queue.id, {"items": items}, expected_revision=queue.revision
+    )
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_restart_sends_an_unlinked_claim_exactly_once(tmp_path, held):
+    """A claim holds no response: the response and its link end it together."""
     store, service, request = await setup_queue(tmp_path)
+    queue = await _claimed_by_an_earlier_core(store, service, request)
+    # A project hold at startup leaves the claim to the ordinary worker pass.
+    await service.step(queue, recovering=not held)
+    queue = await service.get("s")
+    assert queue.items[0]["status"] == "queued" and not queue.paused
+    assert (await store.count(ChatTurn)) == 0
 
-    async def run():
-        queue = await enqueue(service, request)
-        items = queue.items
-        items[0]["status"] = "claiming"
-        queue = await store.update(
-            ChatQueue, queue.id, {"items": items}, expected_revision=queue.revision
-        )
-        await service.step(queue, recovering=True)
-        assert (await service.get("s")).items[0]["status"] == "needs_review"
-        assert (await store.count(ChatTurn)) == 0
-        queue = await service.get("s")
-        queue = await service.write(
-            "s",
-            QueueWrite(
-                action="retry",
-                item_id=queue.items[0]["id"],
-                expected_revision=queue.revision,
-            ),
-        )
-        from nebula.v3.domain import ProviderProfile
-
-        profile = await store.get(ProviderProfile, request.provider_id)
-        (
-            await store.update(
-                ProviderProfile,
-                profile.id,
-                {"enabled": False},
-                expected_revision=profile.revision,
+    await service.step(queue)
+    queue = await service.get("s")
+    turn_id = queue.items[0]["turn_id"]
+    assert queue.items[0]["status"] == "sending" and turn_id
+    # The stalled dispatcher of the earlier Core cannot link a second response.
+    with pytest.raises(ConflictError):
+        async with store.transaction(immediate=True) as transaction:
+            await link_queue_turn(
+                transaction, (queue.id, queue.revision, queue.items[0]["id"]), "other"
             )
-        )
-        queue = await service.write(
-            "s", QueueWrite(action="resume", expected_revision=queue.revision)
-        )
-        await service.step(queue)
-        assert (await service.get("s")).items[-1]["status"] == "needs_review"
-        assert (await store.count(ChatTurn)) == 0
 
-    (await run())
+    # With its response saved, a further restart never queues it again.
+    restarted = ChatQueueService(store, service.chat, None)
+    await restarted.step(await restarted.get("s"), recovering=True)
+    for _ in range(3):
+        await restarted.step(await restarted.get("s"))
+    assert (await store.count(ChatTurn)) == 1
+    assert all(item["status"] != "queued" for item in (await restarted.get("s")).items)
+
+
+async def test_capability_change_after_a_restart_is_reviewed_not_sent(tmp_path):
+    store, service, request = await setup_queue(tmp_path)
+    queue = await _claimed_by_an_earlier_core(store, service, request)
+    await service.step(queue, recovering=True)
+    profile = await store.get(ProviderProfile, request.provider_id)
+    await store.update(
+        ProviderProfile,
+        profile.id,
+        {"enabled": False},
+        expected_revision=profile.revision,
+    )
+    await service.step(await service.get("s"))
+    queue = await service.get("s")
+    assert queue.items[-1]["status"] == "needs_review" and queue.paused
+    assert (await store.count(ChatTurn)) == 0
 
 
 async def test_two_devices_cannot_overwrite_same_revision(tmp_path):

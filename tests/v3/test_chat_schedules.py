@@ -752,6 +752,68 @@ async def test_an_edit_does_not_lose_a_scheduled_runs_outcome(tmp_path, monkeypa
     assert latest.last_status == "complete" and latest.enabled is False
 
 
+@pytest.mark.parametrize("lost", ["record_failed", "core_stopped", "core_stopped_late"])
+async def test_a_started_occurrence_is_recorded_not_reported_as_skipped(
+    tmp_path, monkeypatch, lost
+):
+    """Its turn is saved before its schedule: what comes between loses only that."""
+    store, _chat = await _due_goal(tmp_path)
+    schedules = ChatScheduleService(store)
+    provider = _GatedProvider("provider", local=True)
+    chat = ChatService(store, provider_factory=lambda _: provider, worker_id="old")
+    reached, ended = asyncio.Event(), asyncio.Event()
+
+    async def record_run(*_args, **_kwargs):
+        if lost == "record_failed":
+            raise RuntimeError("the database connection closed")
+        reached.set()
+        await ended.wait()
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ChatScheduleService, "record_run", record_run)
+        if lost == "record_failed":
+            await chat.fire_due_schedules()
+            await asyncio.wait_for(provider.entered.wait(), 20)
+        else:
+            tick = asyncio.create_task(chat.fire_due_schedules())
+            await asyncio.wait_for(reached.wait(), 20)
+            await asyncio.wait_for(provider.entered.wait(), 20)
+    (turn,) = await store.list_entities(ChatTurn)
+    assert (await schedules.get("session")).last_status is None
+
+    after = chat
+    if lost != "record_failed":
+        answering = FakeProvider("provider", local=True)
+        after = ChatService(
+            store, provider_factory=lambda _: answering, worker_id="new"
+        )
+        await after.startup()
+        await after.resume_turns_stopped_by_core()
+        if lost == "core_stopped_late":
+            async with asyncio.timeout(20):
+                while (
+                    await store.get(ChatTurn, turn.id)
+                ).status != ChatTurnStatus.COMPLETE:
+                    await asyncio.sleep(0.02)
+    await after.fire_due_schedules()
+    latest = await schedules.get("session")
+    assert latest.last_turn_id == turn.id
+    assert latest.last_status in {"started", "complete"}, latest.skip_reason
+    assert latest.skip_reason is None and latest.next_run_at > utc_now()
+
+    provider.release.set()
+    await _fire_and_settle(after)
+    await after.fire_due_schedules()
+    assert (await schedules.get("session")).last_status == "complete"
+    assert len(await store.list_entities(ChatTurn)) == 1
+    if lost != "record_failed":
+        ended.set()
+        await asyncio.gather(tick, return_exceptions=True)
+        await after.shutdown()
+    await chat.shutdown()
+
+
 async def test_a_run_whose_end_nothing_recorded_is_settled_later(tmp_path):
     """It ended before its start was saved, or while Core was restarting."""
     store, chat = await _due_goal(tmp_path)

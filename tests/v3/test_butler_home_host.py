@@ -435,3 +435,42 @@ async def test_a_failed_investigation_keeps_its_cause_in_the_outcome(store):
         "Butler could not finish the investigation "
         "(ValueError: A delegated Butler investigation needs attention)."
     )
+
+
+async def test_a_check_fired_before_an_outage_is_not_started_twice(
+    tmp_path, monkeypatch
+):
+    from nebula.v3 import butler_recovery
+
+    store = NebulaStore(tmp_path / "butler.db")
+    await store.create(Engagement(id="p", name="Project"))
+    await store.create(
+        ChatSession(
+            id="butler",
+            engagement_id="p",
+            title="Butler",
+            backend=ChatBackend.PROVIDER,
+            provider_profile_id="provider",
+            model="model",
+            metadata={"control_assistant": True},
+        )
+    )
+    await _act(store, "p")
+    _write_mandate(tmp_path)
+    before = ButlerRecoveryService(store, instructions_root=tmp_path)
+    before.agent = None
+    # Core fired this check and stopped before capturing it.
+    assert await before.fire_global_periodic_check("p", WORKER)
+    assert await store.count(ButlerRecoveryCase) == 0
+
+    # It is back once the next check is due already.
+    monkeypatch.setattr(
+        butler_recovery, "utc_now", lambda: utc_now() + timedelta(minutes=6)
+    )
+    after = ButlerRecoveryService(store, instructions_root=tmp_path)
+    after.agent = None
+    for _ in range(3):
+        await after.process_project("p", WORKER)
+
+    (case,) = await store.list_entities(ButlerRecoveryCase)
+    assert case.signal == "butler.global_periodic_check"

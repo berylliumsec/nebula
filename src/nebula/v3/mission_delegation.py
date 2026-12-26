@@ -744,12 +744,12 @@ class DelegatedMissionService:
                 if root_turn.status in _TERMINAL_TURNS and not core_still_resumes(
                     root_turn
                 ):
-                    # The final turn of a Core that stopped before the harness
-                    # saw it is asked for again.
+                    # A turn of a Core that stopped before the harness saw it
+                    # is asked for again: the Mission's first or its last.
                     unsent = bool(
-                        run.metadata.get("synthesis_started")
-                        and root_turn.harness_turn_id
+                        root_turn.harness_turn_id
                     ) and await self.harness.never_reached_vendor(root_turn)
+                    first = unsent and not run.metadata.get("synthesis_started")
                     if root_turn.status != ChatTurnStatus.COMPLETE and not unsent:
                         status = (
                             RunStatus.INTERRUPTED
@@ -772,8 +772,9 @@ class DelegatedMissionService:
                             return
                         # A child may have finished after the parent response. A
                         # fresh supervisor turn incorporates those late reports.
-                        if children and (
-                            unsent or not run.metadata.get("synthesis_started")
+                        if first or (
+                            children
+                            and (unsent or not run.metadata.get("synthesis_started"))
                         ):
                             if await is_held(
                                 self.store,
@@ -796,7 +797,10 @@ class DelegatedMissionService:
                                 continue
                             try:
                                 await self._synthesize(
-                                    run, calls=calls, artifact_queries=artifact_queries
+                                    run,
+                                    calls=calls,
+                                    artifact_queries=artifact_queries,
+                                    first=first,
                                 )
                             except _MissionStopping:
                                 # diagnostic-expected: a stop came first and
@@ -846,8 +850,10 @@ class DelegatedMissionService:
                     (await self._finish(run, RunStatus.INTERRUPTED, reason))
 
     async def _synthesize(
-        self, run: AgentRun, *, calls: int, artifact_queries: int
+        self, run: AgentRun, *, calls: int, artifact_queries: int, first: bool = False
     ) -> None:
+        """Start the Mission's last turn, or with ``first`` its unsent first one."""
+
         # The last turn may use what the Mission has left, never a new allowance.
         calls_left = (
             None
@@ -865,6 +871,8 @@ class DelegatedMissionService:
         chat = await self.store.get(ChatSession, session_id)
         cloud_confirmed = run.runtime_snapshot.get("remote_mcp_confirmed", False)
         prompt = "All delegated work has settled. Review the child reports in this conversation and give the final Mission result with evidence and unresolved issues. This turn ends the Mission, so start no further subagents."
+        if first:
+            prompt = self._prompt(run.objective, run.metadata.get("stages") or [])
         if chat.backend == ChatBackend.PROVIDER:
             request = ChatCompletionRequest(
                 engagement_id=run.engagement_id,
@@ -885,14 +893,36 @@ class DelegatedMissionService:
                 allow_cloud_tool_results=cloud_confirmed,
                 stream=True,
             )
-            request._subagents_closed = True
+            request._subagents_closed = not first
             prepared = await self.chat.prepare_owned(request)
             turn = prepared.turn
             if turn is None:
                 raise ValueError("Mission synthesis turn was not persisted")
-            await self._link_synthesis(run.id, turn, admit=True)
+            await self._link_supervisor_turn(run.id, turn, last=not first, admit=True)
             (await self.chat.start_provider_turn(prepared))
         else:
+            # The last turn keeps what the chat saved; an unsent first turn saved
+            # its runtime options and its subagents' runtime only on the run.
+            snapshot = run.runtime_snapshot
+            options = snapshot.get("runtime_options") or {}
+            same_runtime = chat.harness_profile_id == run.harness_profile_id
+            first_choices: dict[str, Any] = (
+                {
+                    "harness_reasoning_effort": options.get("reasoning_effort")
+                    if same_runtime
+                    else None,
+                    "harness_service_tier": options.get("service_tier")
+                    if same_runtime
+                    else None,
+                    "provider_subagent": {
+                        "provider_profile_id": snapshot.get("subagent_provider_id"),
+                        "model": snapshot.get("subagent_model"),
+                        "max_active": run.budget.max_concurrency,
+                    },
+                }
+                if first
+                else {}
+            )
             session, turn, harness_turn = await self.harness.prepare_chat(
                 engagement_id=run.engagement_id,
                 profile_id=chat.harness_profile_id or "",
@@ -905,16 +935,17 @@ class DelegatedMissionService:
                 allow_cloud_knowledge=cloud_confirmed,
                 max_tool_calls=calls_left,
                 max_artifact_queries=queries_left,
-                subagents_closed=True,
+                subagents_closed=not first,
+                **first_choices,
             )
             # Linked first: a stop after the start would have it written twice.
-            await self._link_synthesis(run.id, turn)
+            await self._link_supervisor_turn(run.id, turn, last=not first)
             (await self.harness.start_chat_turn(harness_turn.id))
 
-    async def _link_synthesis(
-        self, run_id: str, turn: ChatTurn, *, admit: bool = False
+    async def _link_supervisor_turn(
+        self, run_id: str, turn: ChatTurn, *, last: bool, admit: bool = False
     ) -> None:
-        """Name a Mission's last turn, admitting a provider's with it."""
+        """Name a Mission's new turn, admitting a provider's with it."""
 
         async with self.store.transaction(immediate=True) as transaction:
             current = await transaction.get_locked(AgentRun, run_id)
@@ -928,7 +959,7 @@ class DelegatedMissionService:
                     {
                         "metadata": {
                             **current.metadata,
-                            "synthesis_started": True,
+                            **({"synthesis_started": True} if last else {}),
                             "supervisor_chat_turn_id": turn.id,
                         }
                     },

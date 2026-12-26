@@ -396,6 +396,8 @@ class ChatQueueService:
         # row outside this set has no owner: its failure review lost a revision
         # race, or Core restarted mid-dispatch.
         self._inflight = set()
+        # Claims this process made; any other claim is an earlier Core's.
+        self._claimed = set()
         # Item id -> dispatches of it that lost the database before its turn.
         self._undispatched = {}
         # Queue id -> revision at which ``step`` found nothing to act on.
@@ -975,6 +977,15 @@ class ChatQueueService:
         )
         if sending:
             if sending["status"] == "claiming":
+                if sending["id"] not in self._inflight and (
+                    recovering or sending["id"] not in self._claimed
+                ):
+                    # A Core that is gone made this claim. A response is saved
+                    # with its link in one transaction, which also ends the
+                    # claim, so none exists and nothing was sent: it is queued
+                    # again. A dispatcher still alive cannot link it twice.
+                    await self._requeue_claim(queue.id, sending["id"])
+                    return
                 if sending["id"] not in self._inflight:
                     if sending[
                         "id"
@@ -986,13 +997,12 @@ class ChatQueueService:
                         await self.review(
                             queue,
                             sending["id"],
-                            "Core restarted during dispatch. Review before retrying as a new message"
-                            if recovering
-                            else "Dispatch was interrupted before a response was linked. Review before retrying as a new message",
+                            "Dispatch was interrupted before a response was linked. Review before retrying as a new message",
                         )
                     )
                 return
             self._undispatched.pop(sending["id"], None)
+            self._claimed.discard(sending["id"])
             turn = await self.turn(queue.session_id, sending["turn_id"])
             resumes = await self._core_resumes(turn)
             queue = await self._explain_wait(queue, resumes)
@@ -1092,6 +1102,7 @@ class ChatQueueService:
             )
             return
         self._inflight.add(item["id"])
+        self._claimed.add(item["id"])
         try:
             request = await self.authorization_valid(item)
             request._operator_message = True

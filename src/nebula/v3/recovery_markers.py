@@ -56,6 +56,9 @@ RUNTIME_STOP_REVIEW_SUFFIX = (
 # ChatTurn.request_snapshot key: this failed turn's goal was retried
 # automatically; a provider turn's saved outcome note says so.
 TURN_GOAL_AUTO_RETRY = "goal_auto_retry"
+# ChatTurn.request_snapshot key, saved with a goal turn's failure: it was
+# transient, so the goal is due a retry even if Core stops before arming it.
+TURN_GOAL_RETRY_DUE = "goal_retry_due"
 # ChatGoal.metadata key: Core interrupted one of this goal's turns because its
 # callback wait made no progress, and resumed it. A record only: every stall is
 # resumed. A completed turn or an operator resume clears the mark.

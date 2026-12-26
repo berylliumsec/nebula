@@ -11027,6 +11027,8 @@ class HarnessRuntimeService:
 
         from .harness_startup_scope import startup_may_settle
 
+        # Only the deliveries end here. Their turns are settled below like any
+        # other the stopped Core left: charged, and their goals continued.
         for approval in await pending_deliveries(self.store):
             try:
                 turn = await approval_harness_turn(self.store, approval)
@@ -11035,12 +11037,12 @@ class HarnessRuntimeService:
                 # or unreadable request records. Retire only this delivery,
                 # never infer a new owner or prevent unrelated sessions from
                 # starting.
-                (await self._fail_unbound_approval(approval))
+                (await self._fail_unbound_approval(approval, settle=False))
                 continue
             if turn is not None:
-                (await self._fail_approval_delivery(approval, turn))
+                (await self._fail_approval_delivery(approval, turn, settle=False))
             else:
-                (await self._fail_unbound_approval(approval))
+                (await self._fail_unbound_approval(approval, settle=False))
         # Filtered in SQL rather than read from the oldest 1,000 turns: a Core
         # with more harness turns than that must still settle its newest ones.
         # Unreadable records are skipped and each turn settles alone, so one
@@ -11065,6 +11067,21 @@ class HarnessRuntimeService:
                     "harnesses",
                     "harnesses.restart_recovery.turn_failed",
                     "A harness turn the previous Core was running could not be settled at startup.",
+                    exc,
+                    stage="startup-recovery",
+                )
+        # Both turns can be saved as ended before the failure is charged and
+        # its goal retried or paused. The saved diagnostic still says which.
+        async for goal in self.store.iter_readable_entities(
+            ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
+        ):
+            try:
+                (await self._settle_goal_failure_lost_with_core(goal))
+            except Exception as exc:
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.restart_recovery.goal_failure_failed",
+                    "A failed goal response the previous Core had not settled could not be settled at startup.",
                     exc,
                     stage="startup-recovery",
                 )
@@ -18878,7 +18895,9 @@ class HarnessRuntimeService:
                 )
             )
 
-    async def _fail_unbound_approval(self, approval: Approval) -> None:
+    async def _fail_unbound_approval(
+        self, approval: Approval, *, settle: bool = True
+    ) -> None:
         """Retire uncertainty using only the saved owner, never conversation search."""
         if approval.continuation is None:
             return
@@ -18899,7 +18918,7 @@ class HarnessRuntimeService:
                 or turn.chat_session_id == approval.chat_session_id
             )
         ):
-            (await self._fail_approval_delivery(approval, turn))
+            (await self._fail_approval_delivery(approval, turn, settle=settle))
         else:
             (
                 await record_delivery(
@@ -18912,7 +18931,12 @@ class HarnessRuntimeService:
             )
 
     async def _fail_approval_delivery(
-        self, approval: Approval, turn: HarnessTurn, *, sent: bool = True
+        self,
+        approval: Approval,
+        turn: HarnessTurn,
+        *,
+        sent: bool = True,
+        settle: bool = True,
     ) -> None:
         detail = "Decision recorded, but the original request is no longer connected. No work was replayed; start a new response."
         (
@@ -18920,7 +18944,7 @@ class HarnessRuntimeService:
                 self.store, approval.id, turn.id, "failed", detail, sent=sent
             )
         )
-        if turn.status not in {
+        if not settle or turn.status not in {
             HarnessTurnStatus.RUNNING,
             HarnessTurnStatus.WAITING_APPROVAL,
         }:
@@ -25904,6 +25928,31 @@ class HarnessRuntimeService:
                 stage="turn-stop",
                 metadata={"entity_type": "harness_turn", "entity_id": turn_id},
             )
+
+    async def _settle_goal_failure_lost_with_core(self, goal: ChatGoal) -> None:
+        """Charge a goal's failed turn, then retry or pause it as Core would have."""
+
+        from .chat import unsettled_goal_failure
+
+        latest = await self.store.list_session_entities(
+            ChatTurn, goal.session_id, newest_first=True, limit=1
+        )
+        if not latest or not unsettled_goal_failure(latest[0], goal):
+            return
+        owner = latest[0]
+        turn = await self.store.get(HarnessTurn, owner.harness_turn_id or "")
+        if (
+            not isinstance(turn.metadata.get("diagnostic"), dict)
+            and goal.execution_claim_id != owner.id
+        ):
+            return
+        streamed = await self._streamed_turn_usage(turn)
+        usage = streamed.get("usage", turn.usage)
+        (
+            await self._account_terminal_chat_usage(
+                turn, usage, usage_reported=usage.total_tokens > 0
+            )
+        )
 
     async def _settle_orphaned_chat_turn(self, chat_turn: ChatTurn) -> bool:
         """Close an open chat turn whose harness turn has already ended.
