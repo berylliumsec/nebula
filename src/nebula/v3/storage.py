@@ -586,6 +586,7 @@ class StoreTransaction:
         self.oversight_projects_changed: set[str] = set()
         self.provider_usage_profiles_changed: set[str] = set()
         self._locked_operation_streams: set[str] = set()
+        self._ordered_projects: set[str] = set()
 
     def _runtime_activity(
         self, kind: str, entity_id: str, payload: Mapping[str, Any]
@@ -701,16 +702,35 @@ class StoreTransaction:
         await self.lock_shared_rows()
         return await self.session.get(EntityRow, row.id, populate_existing=True)
 
-    async def lock_operation_stream(self, operation_id: str) -> None:
+    async def order_project_writes(self, project_id: str | None) -> None:
+        """Join the project's write order before this unit locks a row of it."""
+
+        if not project_id or project_id in self._ordered_projects:
+            return
+        from .runtime_checkpoint_generation import order_host_writes
+
+        await order_host_writes(self.session, project_id)
+        self._ordered_projects.add(project_id)
+
+    async def _order_row_write(self, row: EntityRow) -> None:
+        await self.order_project_writes(
+            row.id if row.kind == Engagement.entity_kind else row.engagement_id
+        )
+
+    async def lock_operation_stream(
+        self, operation_id: str, *, project_id: str | None = None
+    ) -> None:
         """Serialize project-event sequence assignment before goal row writes.
 
         SQLite serializes writers when the row update begins. PostgreSQL needs
         the same project advisory lock before updating a goal, since a parent
         stop may update child goals later in the same transaction.
+        ``project_id`` joins that project's write order first.
         """
 
         if operation_id in self._locked_operation_streams:
             return
+        await self.order_project_writes(project_id)
         if self.session.bind and self.session.bind.dialect.name == "postgresql":
             (
                 await self.session.execute(
@@ -721,6 +741,7 @@ class StoreTransaction:
         self._locked_operation_streams.add(operation_id)
 
     async def lock_project(self, engagement_id: str) -> Engagement:
+        await self.order_project_writes(engagement_id)
         row = await self.session.get(EntityRow, engagement_id, with_for_update=True)
         if row is None or row.kind != Engagement.entity_kind:
             raise NotFoundError(f"engagements entity not found: {engagement_id}")
@@ -745,6 +766,12 @@ class StoreTransaction:
     async def get_locked(self, model: type[EntityT], entity_id: str) -> EntityT:
         """Read a record's newest revision and lock it until this unit ends."""
 
+        if self.session.bind and self.session.bind.dialect.name == "postgresql":
+            await self.order_project_writes(
+                await self.session.scalar(
+                    select(EntityRow.engagement_id).where(EntityRow.id == entity_id)
+                )
+            )
         row = await self.session.scalar(
             select(EntityRow)
             .where(EntityRow.id == entity_id, EntityRow.kind == model.entity_kind)
@@ -758,6 +785,7 @@ class StoreTransaction:
     async def add(self, entity: Entity) -> Entity:
         if isinstance(entity, ChatSession):
             await self._guard_project_chat_start(entity.engagement_id)
+        await self.order_project_writes(entity_engagement_id(entity))
         stamp_creating_incarnation(entity)
         row = EntityRow(
             id=entity.id,
@@ -804,6 +832,8 @@ class StoreTransaction:
     async def add_chat_messages(self, messages: Sequence[ChatMessage]) -> None:
         """Insert a transcript snapshot in one flush; messages have no search projection."""
 
+        for project_id in sorted({item.engagement_id or "" for item in messages}):
+            await self.order_project_writes(project_id)
         self.session.add_all(
             [
                 EntityRow(
@@ -932,11 +962,13 @@ class StoreTransaction:
 
             (
                 await self.lock_operation_stream(
-                    project_stream_id(transition_subject.engagement_id)
+                    project_stream_id(transition_subject.engagement_id),
+                    project_id=transition_subject.engagement_id,
                 )
             )
             if goal_transition:
                 before_goal = decode_stored(ChatGoal, row.payload)
+        await self._order_row_write(row)
         # The statement synchronizes the cached row even when it matches
         # nothing, so the revision this update read is kept for the error.
         read_revision = row.revision
@@ -1040,6 +1072,7 @@ class StoreTransaction:
                 model.entity_kind, entity_id, expected_revision, row.revision
             )
         self._runtime_activity(row.kind, row.id, row.payload)
+        await self._order_row_write(row)
         (await self.session.delete(row))
         document = await self.session.get(SearchDocumentRow, entity_id)
         if document is not None:
@@ -1079,7 +1112,7 @@ class StoreTransaction:
         # The connection-based APIs take the same stream lock. Acquire it
         # before either the retry lookup or MAX(sequence), including callers
         # that have no goal row to lock first.
-        (await self.lock_operation_stream(operation_id))
+        (await self.lock_operation_stream(operation_id, project_id=engagement_id))
         existing = None
         if idempotency_key:
             existing = await self.session.scalar(

@@ -307,7 +307,7 @@ async def _append_project_event(
     if payload.project_id != engagement_id:
         raise ValueError("oversight event project does not match its stream")
     stream_id = project_stream_id(engagement_id)
-    (await transaction.lock_operation_stream(stream_id))
+    (await transaction.lock_operation_stream(stream_id, project_id=engagement_id))
     (await _ensure_project_state(transaction, engagement_id))
     event = await transaction.append_operation_event(
         stream_id,
@@ -716,7 +716,11 @@ async def ingest_agent_report(
             and turn.backend != ChatBackend.HARNESS
         ):
             raise ConflictError("agent report source does not match the turn runtime")
-        (await transaction.lock_operation_stream(project_stream_id(turn.engagement_id)))
+        (
+            await transaction.lock_operation_stream(
+                project_stream_id(turn.engagement_id), project_id=turn.engagement_id
+            )
+        )
         existing = await _entity_in_transaction(
             transaction, ButlerAgentReport, report_id
         )
@@ -1148,7 +1152,11 @@ async def acknowledge_incident(
 
     (await store.get(Engagement, engagement_id))
     async with store.transaction(immediate=True) as transaction:
-        (await transaction.lock_operation_stream(project_stream_id(engagement_id)))
+        (
+            await transaction.lock_operation_stream(
+                project_stream_id(engagement_id), project_id=engagement_id
+            )
+        )
         incident = await _entity_in_transaction(transaction, ButlerIncident, record_id)
         if incident is None or incident.engagement_id != engagement_id:
             raise NotFoundError("Butler incident not found in this project")
@@ -1282,7 +1290,8 @@ class ButlerOversightService:
                 now = utc_now()
                 (
                     await transaction.lock_operation_stream(
-                        project_stream_id(goal.engagement_id)
+                        project_stream_id(goal.engagement_id),
+                        project_id=goal.engagement_id,
                     )
                 )
                 (await transaction.add(_watch_for_goal(current, recovered=True)))

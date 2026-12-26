@@ -998,7 +998,9 @@ class IncidentNotifier:
             if goal is not None:
                 goal_ids = [goal.id]
         async with self.store.transaction(immediate=True) as transaction:
-            await transaction.lock_operation_stream(project_stream_id(project_id))
+            await transaction.lock_operation_stream(
+                project_stream_id(project_id), project_id=project_id
+            )
             incident = await _entity_in_transaction(
                 transaction, ButlerIncident, record_id
             )
@@ -1372,7 +1374,9 @@ async def _signal_butler(
             )
         )
         async with store.transaction(immediate=True) as transaction:
-            await transaction.lock_operation_stream(project_stream_id(record.project_id))
+            await transaction.lock_operation_stream(
+                project_stream_id(record.project_id), project_id=record.project_id
+            )
             await _append_project_event(
                 transaction,
                 engagement_id=record.project_id,

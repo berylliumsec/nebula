@@ -5,10 +5,11 @@ every checkpoint input change, including changes made by retained releases.
 A missing counter means zero; counters are never deleted on project removal.
 """
 
-from sqlalchemy import BigInteger, String, column, select, table
+from sqlalchemy import BigInteger, String, column, exists, literal, select, table
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from .database import ProjectOwnershipRow
 from .runtime_coordination import CoordinationConflict
 
 
@@ -56,3 +57,36 @@ async def assert_checkpoint_generation(session, project_id: str, expected: int) 
         raise CoordinationConflict(
             "Project state changed during checkpoint; retry with a fresh snapshot"
         )
+
+
+async def order_host_writes(session, project_id: str) -> None:
+    """Take the project's counter before the first row a host unit locks.
+
+    The triggers lock the counter after the row they follow, and keep it until
+    commit. A unit writing two rows therefore holds it when it asks for the
+    second, while a unit that already locked that row waits for the counter:
+    PostgreSQL ends one of them as a deadlock. Taking it first makes such
+    units run in turn. The counter's value does not change.
+
+    An execution worker's transactions already run one at a time. A project a
+    worker owns keeps the triggers' order, which its worker uses too.
+    """
+    if session.bind is None or session.bind.dialect.name != "postgresql":
+        return
+    connection = (await session.connection()).sync_connection
+    if connection is None or connection.info.get("execution_owned") is not None:
+        return
+    unowned = select(literal(project_id), literal(0)).where(
+        ~exists().where(
+            ProjectOwnershipRow.project_id == project_id,
+            ProjectOwnershipRow.runtime_id.is_not(None),
+        )
+    )
+    await session.execute(
+        pg_insert(_generations)
+        .from_select(["project_id", "generation"], unowned)
+        .on_conflict_do_update(
+            index_elements=["project_id"],
+            set_={"generation": _generations.c.generation},
+        )
+    )

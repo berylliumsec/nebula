@@ -140,6 +140,45 @@ async def test_cancellation_rolls_back_and_releases_connection(tmp_path):
     (await exercise())
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("ending", ["commit", "rollback", "connection"])
+async def test_cancellation_while_a_connection_returns_keeps_its_pool_slot(
+    tmp_path, ending
+):
+    """Every stopped task used to be able to take one slot from the pool."""
+
+    database = Database(tmp_path / "core.db")
+    await database.initialize()
+    running: list[asyncio.Task] = []
+
+    async def work() -> None:
+        if ending == "connection":
+            async with database.connection() as connection:
+                await connection.execute(text("SELECT 1"))
+                await connection.commit()
+                running.append(asyncio.current_task())
+            return
+        async with database.session() as session:
+            await session.execute(text("SELECT 1"))
+            running.append(asyncio.current_task())
+            if ending == "rollback":
+                raise ValueError("refused")
+
+    def returning(*_args) -> None:
+        if running:
+            running.pop().cancel()
+
+    engine = database.engine.sync_engine
+    event.listen(engine.pool, "reset", returning)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(work())
+        assert not running
+        assert database.engine.sync_engine.pool.checkedout() == 0
+    finally:
+        await database.dispose()
+
+
 async def test_psycopg_socket_wait_raises_a_cancel_that_meets_readiness():
     # Importing nebula.v3.database installs the cancel-safe wait.
     import psycopg.waiting

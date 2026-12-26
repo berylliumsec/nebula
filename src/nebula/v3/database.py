@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 
+from builtins import BaseExceptionGroup
 import asyncio
 import fcntl
 import os
@@ -1420,7 +1421,20 @@ def database_unavailable(error: BaseException) -> bool:
     return raised_in == __name__ or raised_in.partition(".")[0] in _DATABASE_MODULES
 
 
-class _WriterSlotConnection(AsyncConnection):
+class _JoinedConnection(AsyncConnection):
+    """A connection whose return to the pool finishes despite cancellation.
+
+    SQLAlchemy never checks in a connection whose return was cancelled, so
+    each such cancellation would take one slot from the pool for good.
+    """
+
+    __slots__ = ()
+
+    async def close(self) -> None:
+        await finish_cleanup(super().close())
+
+
+class _WriterSlotConnection(_JoinedConnection):
     """A writer connection that returns its writer slot when it is closed."""
 
     __slots__ = ("_release_slot",)
@@ -1439,6 +1453,16 @@ class _WriterSlotConnection(AsyncConnection):
             await super().close()
         finally:
             self._return_slot()
+
+
+async def _finish_commit(session: AsyncSession) -> None:
+    try:
+        await finish_cleanup(session.commit())
+    except BaseExceptionGroup as failure:
+        # diagnostic-expected: the caller was cancelled while a commit failed;
+        # it ends as cancelled, with the failure as the cause.
+        cancellation, error = failure.exceptions
+        raise cancellation from error
 
 
 # An execution worker's writers all wait for one per-runtime advisory key, so
@@ -1885,7 +1909,7 @@ class Database:
                     gated._return_slot()
                     raise
             else:
-                connection = await self.engine.connect()
+                connection = await _JoinedConnection(self.engine)
             try:
                 if options is None and self.execution_runtime_id is not None:
                     # The first transaction may begin after connect returns.
@@ -1986,13 +2010,16 @@ class Database:
             with self.performance.span("db.session"):
                 yield session
                 with self.performance.span("db.commit"):
-                    await session.commit()
+                    # The statements stay cancellable; the commit, which also
+                    # returns the connection to the pool, is joined.
+                    await session.flush()
+                    await _finish_commit(session)
         except PoolTimeoutError as exc:
             self.pool_state["timeouts"] += 1
-            await session.rollback()
+            await finish_cleanup(session.rollback())
             raise DatabaseBusyError("Database connection capacity is busy") from exc
         except BaseException:
-            await session.rollback()
+            await finish_cleanup(session.rollback())
             raise
         finally:
             transaction_site.reset(site)

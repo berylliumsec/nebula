@@ -822,6 +822,8 @@ class ChatCompletionRequest(NebulaModel):
     _queue_claim: tuple[str, int, str] | None = PrivateAttr(default=None)
     _runtime_command_id: str | None = PrivateAttr(default=None)
     _goal_dispatch_requested_at: float | None = PrivateAttr(default=None)
+    # A goal's automatic continuation saves its turn with its admission.
+    _admit_with_turn: bool = PrivateAttr(default=False)
     # Set by the chat route when a durable runner holds the project's work
     # lane for this non-streamed request. A project chat then keeps a durable
     # turn, so the lane is released before the provider is called and later
@@ -7971,7 +7973,7 @@ class ChatService:
             settings = await ChatScheduleService(self.store).turn_settings(
                 turn.session_id
             )
-            continued = await self.prepare_async(
+            continued = await self._prepare_admitted(
                 ChatCompletionRequest(
                     provider_id=session.provider_profile_id or turn.provider_profile_id,
                     engagement_id=turn.engagement_id,
@@ -8236,6 +8238,11 @@ class ChatService:
             engagement_id,
             images_supported=images_supported,
         )
+
+    async def _prepare_admitted(self, request: ChatCompletionRequest) -> PreparedChat:
+        """Prepare a turn saved with its admission, so a restart restores it."""
+        request._admit_with_turn = True
+        return await self.prepare_async(request)
 
     async def prepare(self, request: ChatCompletionRequest) -> PreparedChat:
         """Prepare a request on the caller's event loop."""
@@ -22315,7 +22322,9 @@ class ChatService:
                 (await stage_snapshot_parts(transaction, snapshot_parts))
                 (await transaction.add(turn))
                 await self.agent_messages.stage_delivered(transaction, carried)
-                if requested_at is not None:
+                if requested_at is not None or (
+                    source is not None and source._admit_with_turn
+                ):
                     # A restart between preparation and launching the producer
                     # restores this exact turn from the saved admission.
                     await self.provider_scheduler.enqueue(turn)

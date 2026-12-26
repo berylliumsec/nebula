@@ -336,6 +336,61 @@ async def test_recovered_goal_turn_continues_the_goal(tmp_path):
     assert continued[0].turn.id != turn.id
 
 
+async def test_restart_starts_a_continuation_stopped_before_its_start(
+    tmp_path, monkeypatch
+):
+    """Core stopped after saving a goal's next turn, before admitting it."""
+
+    store, engagement, profile, session = await _conversation(tmp_path, "continued")
+    goal = await _running_goal(store, engagement, session)
+    finished = await store.create(
+        ChatTurn(
+            engagement_id=engagement.id,
+            session_id=session.id,
+            goal_id=goal.id,
+            provider_profile_id=profile.id,
+            model="model-a",
+            status=ChatTurnStatus.COMPLETE,
+            request_snapshot={"model_request": _model_request()},
+        )
+    )
+
+    def core() -> ChatService:
+        return ChatService(
+            store, provider_factory=lambda _: FakeProvider(profile.id, local=True)
+        )
+
+    service = core()
+    inside = asyncio.Event()
+
+    async def stopped(*_args, **_kwargs):
+        inside.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(service, "start_provider_turn", stopped)
+    continuing = asyncio.create_task(
+        service._continue_running_goal_after_turn(
+            SimpleNamespace(turn=finished, source_request=None)
+        )
+    )
+    await asyncio.wait_for(inside.wait(), 10)
+    continuing.cancel()
+    await asyncio.gather(continuing, return_exceptions=True)
+    await service.shutdown()
+    [saved] = [
+        turn
+        for turn in await store.list_session_entities(ChatTurn, session.id)
+        if turn.id != finished.id
+    ]
+
+    restarted = core()
+    await restarted.startup()
+    async with asyncio.timeout(10):
+        while (await store.get(ChatTurn, saved.id)).status != ChatTurnStatus.COMPLETE:
+            await asyncio.sleep(0.01)
+    await restarted.shutdown()
+
+
 async def test_idle_running_goal_continues_after_two_idle_passes(tmp_path):
     store, engagement, profile, session = await _conversation(tmp_path, "idle-goal")
     goal = await _running_goal(store, engagement, session)

@@ -5145,7 +5145,8 @@ class SubagentService:
                 # shared rows, the project's event stream, then the goal.
                 await transaction.lock_shared_rows()
                 await transaction.lock_operation_stream(
-                    project_stream_id(turn.engagement_id)
+                    project_stream_id(turn.engagement_id),
+                    project_id=turn.engagement_id,
                 )
                 paused = await self._debit_goal(
                     goal_id,
