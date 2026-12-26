@@ -307,7 +307,10 @@ async def _pause(
 ) -> str:
     await runtime._pause_goal(
         goal.session_id,
-        f"The goal's latest response ended {latest.status.value} and "
+        # An operator's message at a spent limit runs without the goal; how it
+        # ended says nothing about why the goal stops.
+        goal.spent_limit_reason()
+        or f"The goal's latest response ended {latest.status.value} and "
         "nothing is running for it. Review that response, then resume the goal.",
     )
     _count(runtime, "paused")

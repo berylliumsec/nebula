@@ -501,7 +501,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   ]).values()];
   const liveTokens = Math.max(0, Math.floor(liveTokenEstimate ?? 0));
   const displayedTokens = goal.usage.totalTokens + liveTokens;
-  const tokenLabel = goal.usageUnknown ? `at least ${displayedTokens.toLocaleString()} tokens · usage incomplete` : liveTokens > 0 ? `~${displayedTokens.toLocaleString()} tokens` : `${displayedTokens.toLocaleString()} tokens`;
+  const tokenLabel = goal.usageUnknown ? `at least ${displayedTokens.toLocaleString()} tokens · usage incomplete` : liveTokens > 0 || goal.usageEstimated ? `~${displayedTokens.toLocaleString()} tokens` : `${displayedTokens.toLocaleString()} tokens`;
   // A stored "running" goal makes no progress while no worker serves its project.
   const waiting = goal.status === "running" ? goal.executionWaiting : undefined;
   const handoffSessionId = goal.handoffTargetSessionId ?? goal.handoffSourceSessionId;

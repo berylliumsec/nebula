@@ -8,6 +8,8 @@ from .recovery_markers import (
     GOAL_PROVIDER_RETRY,
     GOAL_RESUME_DISPATCH,
     GOAL_RUNTIME_STOP_CONTINUES,
+    GOAL_USAGE_ESTIMATED,
+    GOAL_USAGE_UNKNOWN,
     OPERATOR_RECOVERY_PAUSE,
 )
 from .async_utils import MaybeAsync, call_async
@@ -21,7 +23,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from .advisory_keys import per_id_key
 from .chat_subagents import SUBAGENT_LIMIT_CEILING
@@ -1105,6 +1107,41 @@ class ChatGoalService:
         )
         return any(turn.status not in _ENDED_TURN_STATUSES for turn in holders)
 
+    async def _with_known_usage(self, goal: ChatGoal) -> ChatGoal:
+        """``goal`` without an unknown-usage mark that only a stopped turn left.
+
+        Older releases marked usage unknown for good when a turn was stopped
+        before the vendor reported its first model call. Only a completed
+        answer without usage means the harness does not report any.
+        """
+
+        if goal.metadata.get(GOAL_USAGE_UNKNOWN) is not True:
+            return goal
+        total = EntityRow.payload["usage"]["total_tokens"].as_integer()
+        async with self.store.database.session() as database:
+            unreported = await database.scalar(
+                select(EntityRow.id)
+                .where(
+                    EntityRow.kind == ChatTurn.entity_kind,
+                    EntityRow.chat_session_id == goal.session_id,
+                    EntityRow.payload["goal_id"].as_string() == goal.id,
+                    EntityRow.payload["status"].as_string()
+                    == ChatTurnStatus.COMPLETE.value,
+                    func.coalesce(total, 0) == 0,
+                )
+                .limit(1)
+            )
+        if unreported is not None:
+            return goal
+        metadata = {
+            key: value
+            for key, value in goal.metadata.items()
+            if key != GOAL_USAGE_UNKNOWN
+        }
+        return goal.model_copy(
+            update={"metadata": {**metadata, GOAL_USAGE_ESTIMATED: True}}
+        )
+
     async def _unheard_dispatch(self, goal: ChatGoal) -> str | None:
         """The saved start or resume instruction no turn has carried yet.
 
@@ -1258,9 +1295,10 @@ class ChatGoalService:
                 raise ConflictError(
                     "goal was handed off; continue in its linked provider chat"
                 )
+            goal = await self._with_known_usage(goal)
             if (
                 goal.token_budget is not None
-                and goal.metadata.get("usage_unknown") is True
+                and goal.metadata.get(GOAL_USAGE_UNKNOWN) is True
             ):
                 raise ConflictError(
                     "remove the token limit before resuming; harness usage was unavailable"
@@ -1622,7 +1660,11 @@ class ChatGoalService:
                 (await self.store.get(ChatSession, session_id)), body.token_budget
             )
         )
-        if body.token_budget is not None and goal.metadata.get("usage_unknown") is True:
+        goal = await self._with_known_usage(goal)
+        if (
+            body.token_budget is not None
+            and goal.metadata.get(GOAL_USAGE_UNKNOWN) is True
+        ):
             raise ConflictError(
                 "token usage was unavailable in an earlier harness turn"
             )
@@ -1668,6 +1710,7 @@ class ChatGoalService:
                         if change
                         else {}
                     ),
+                    "metadata": goal.metadata,
                     "objective": body.objective,
                     "completion_criteria": body.completion_criteria,
                     "plan": body.plan,

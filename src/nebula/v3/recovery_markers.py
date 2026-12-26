@@ -25,6 +25,10 @@ GOAL_PROVIDER_RETRY = "provider_auto_retry"
 # ChatGoal.metadata key: the last explicit resume and its dispatch instruction.
 # An idle worker can continue it if the latest turn predates that request.
 GOAL_RESUME_DISPATCH = "resume_dispatch"
+# Goal metadata: a completed answer reported no token usage, so a token limit
+# cannot be kept; or a stopped turn was charged an estimate of its prompt.
+GOAL_USAGE_UNKNOWN = "usage_unknown"
+GOAL_USAGE_ESTIMATED = "usage_estimated"
 # ChatGoal.metadata key: when Core continued this goal by itself after its
 # runtime stopped mid-turn (a deployment handoff, a lost lease, a crash or a
 # Core restart). Recent entries are a record only: every stop is continued,

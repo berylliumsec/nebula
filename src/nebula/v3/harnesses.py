@@ -74,7 +74,7 @@ import shlex
 import sys
 from builtins import BaseExceptionGroup
 from abc import ABC, abstractmethod
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -124,9 +124,12 @@ from .project_instructions import (
     load_project_instructions,
     project_instructions_text,
 )
+from .context import estimate_tokens
 from .recovery_markers import (
     GOAL_PROVIDER_RETRY,
     GOAL_RUNTIME_STOP_CONTINUES,
+    GOAL_USAGE_ESTIMATED,
+    GOAL_USAGE_UNKNOWN,
     RUNTIME_STOP_CONTINUE_WINDOW_SECONDS,
     HARNESS_QUEUED_CORE_RESTART_PAUSE,
     HARNESS_RUNTIME_STOP,
@@ -13488,6 +13491,7 @@ class HarnessRuntimeService:
         prompt: str,
         chat_session_id: str | None,
         goal_id: str | None = None,
+        operator_message: bool = False,
         harness_session_id: str | None,
         mcp_server_ids: list[str] | None,
         title: str | None = None,
@@ -14290,6 +14294,15 @@ class HarnessRuntimeService:
             saved_goal = None
         if goal_id is not None and (saved_goal is None or saved_goal.id != goal_id):
             raise HarnessStateError("goal does not belong to this conversation")
+        if (
+            saved_goal is not None
+            and (operator_message or goal_id is None)
+            and saved_goal.spent_limit_reason() is not None
+        ):
+            # Only turns Core starts for the goal name it without being a
+            # message. A message at a spent limit runs as an ordinary turn,
+            # not charged to the goal, which pauses once nothing of it runs.
+            saved_goal = goal_id = None
         goal = (
             saved_goal
             if saved_goal and saved_goal.status == ChatGoalStatus.RUNNING
@@ -18065,6 +18078,63 @@ class HarnessRuntimeService:
                 )
         return mode, skill, left_out
 
+    async def _retry_hooks(self, original: ChatTurn) -> tuple[list[str], list[str]]:
+        """The lifecycle hooks a retry keeps, and what it leaves out."""
+
+        from .native_hooks import discover_native_hooks
+
+        saved = original.request_snapshot.get("hook_snapshots", [])
+        if not saved:
+            return [], []
+        workspace = await resolve_workspace(
+            self.workspace_resolver, original.engagement_id
+        )
+        available = Counter(item.id for item in discover_native_hooks(workspace))
+        kept = [item["id"] for item in saved if available[item["id"]] == 1]
+        return kept, [
+            f"The lifecycle hook {item.get('name') or item['id']!r} is no longer "
+            "available, so it was not run."
+            for item in saved
+            if item["id"] not in kept
+        ]
+
+    async def _goal_for_retry(self, original: ChatTurn) -> tuple[str | None, str]:
+        """The goal a retried turn belongs to, running again if its failure paused it.
+
+        Also returns the pause it lifted, for a retry that then cannot start.
+
+        A failed turn pauses its goal, so retrying that turn is how the
+        operator continues the goal. An ended goal takes no further turn; its
+        message is then retried as an ordinary one.
+        """
+
+        from .chat_goals import ChatGoalService
+
+        if original.goal_id is None:
+            return None, ""
+        try:
+            goal = await self.store.get(ChatGoal, original.goal_id)
+        except NotFoundError:  # diagnostic-expected: the goal was removed; its message is retried without it
+            return None, ""
+        if goal.status in {ChatGoalStatus.COMPLETED, ChatGoalStatus.CANCELLED}:
+            return None, ""
+        if goal.status == ChatGoalStatus.RUNNING:
+            return goal.id, ""
+
+        def still_paused_by_it(latest: ChatGoal) -> None:
+            if latest.status != ChatGoalStatus.PAUSED or latest.linked_turn_ids[
+                -1:
+            ] != [original.id]:
+                raise HarnessStateError(
+                    f"this response belongs to a goal that is {latest.status.value} "
+                    "for another reason; resume the goal to continue it"
+                )
+
+        await ChatGoalService(self.store, self).write_latest(
+            original.session_id, "resume", check=still_paused_by_it
+        )
+        return goal.id, goal.blocked_reason or "The response could not be retried."
+
     async def retry_turn(
         self, turn_id: str, *, actor_id: str = "system"
     ) -> HarnessTurn:
@@ -18148,85 +18218,94 @@ class HarnessRuntimeService:
                 ),
                 [],
             )
-            _, _, replacement = await self.prepare_chat(
-                engagement_id=original.engagement_id,
-                profile_id=retry_profile_id,
-                model=retry_model,
-                prompt=str(original.metadata.get("user_prompt") or original.prompt),
-                client_surface=str(
-                    original.metadata.get("client_surface") or "browser"
-                ),
-                content_blocks=[
-                    ChatContentBlock.model_validate(block)
-                    for block in original.metadata.get("image_blocks", [])
-                ],
-                chat_session_id=chat.id,
-                harness_session_id=None,
-                mcp_server_ids=None,
-                citations=[
-                    ChatCitation.model_validate(item)
-                    for item in original.metadata.get("citations", [])
-                    if isinstance(item, dict)
-                ],
-                allow_remote_mcp=bool(
-                    original_chat_turn.request_snapshot.get(
-                        "remote_mcp_confirmed", False
-                    )
-                ),
-                include_knowledge=bool(
-                    original_chat_turn.request_snapshot.get("knowledge_enabled", False)
-                ),
-                allow_cloud_knowledge=bool(
-                    original_chat_turn.request_snapshot.get(
-                        "cloud_knowledge_confirmed", False
-                    )
-                ),
-                provider_subagent=(
-                    original_chat_turn.request_snapshot.get("provider_subagent")
-                    if isinstance(
-                        original_chat_turn.request_snapshot.get("provider_subagent"),
-                        dict,
-                    )
-                    else None
-                ),
-                allow_agent_messaging=(
-                    original_chat_turn.request_snapshot.get("allow_agent_messaging")
-                    is True
-                ),
-                goal_id=original_chat_turn.goal_id,
-                hook_ids=[
-                    item["id"]
-                    for item in original_chat_turn.request_snapshot.get(
-                        "hook_snapshots", []
-                    )
-                ],
-                skill_selections=[
-                    {"name": item["name"], "path": item["path"]}
-                    for item in original_chat_turn.request_snapshot.get(
-                        "skill_snapshots", []
-                    )
-                ],
-                allowed_tool_names=original_chat_turn.request_snapshot.get(
-                    "allowed_tool_names"
-                ),
-                allow_mcp_catalog=original_chat_turn.request_snapshot.get(
-                    "allow_mcp_catalog", True
-                ),
-                ssh_environment_ids=ssh_selection,
-                control_assistant=chat.metadata.get("control_assistant") is True,
-                planning_enabled=True if blocked_plan is not None else None,
-                harness_mode=retry_mode,
-                harness_skill=retry_skill,
-                max_tool_calls=original_chat_turn.max_tool_calls,
-                max_artifact_queries=original_chat_turn.max_artifact_queries,
-                context_attachments=attachments,
-                runtime_context=(
-                    "\n\nNebula-selected context:\n"
-                    + json.dumps(attachments, ensure_ascii=False)
-                    if attachments
-                    else None
-                ),
-            )
+            hook_ids, missing_hooks = await self._retry_hooks(original_chat_turn)
+            left_out += missing_hooks
+            goal_id, lifted_pause = await self._goal_for_retry(original_chat_turn)
+            try:
+                _, _, replacement = await self.prepare_chat(
+                    engagement_id=original.engagement_id,
+                    profile_id=retry_profile_id,
+                    model=retry_model,
+                    prompt=str(original.metadata.get("user_prompt") or original.prompt),
+                    client_surface=str(
+                        original.metadata.get("client_surface") or "browser"
+                    ),
+                    content_blocks=[
+                        ChatContentBlock.model_validate(block)
+                        for block in original.metadata.get("image_blocks", [])
+                    ],
+                    chat_session_id=chat.id,
+                    harness_session_id=None,
+                    mcp_server_ids=None,
+                    citations=[
+                        ChatCitation.model_validate(item)
+                        for item in original.metadata.get("citations", [])
+                        if isinstance(item, dict)
+                    ],
+                    allow_remote_mcp=bool(
+                        original_chat_turn.request_snapshot.get(
+                            "remote_mcp_confirmed", False
+                        )
+                    ),
+                    include_knowledge=bool(
+                        original_chat_turn.request_snapshot.get(
+                            "knowledge_enabled", False
+                        )
+                    ),
+                    allow_cloud_knowledge=bool(
+                        original_chat_turn.request_snapshot.get(
+                            "cloud_knowledge_confirmed", False
+                        )
+                    ),
+                    provider_subagent=(
+                        original_chat_turn.request_snapshot.get("provider_subagent")
+                        if isinstance(
+                            original_chat_turn.request_snapshot.get(
+                                "provider_subagent"
+                            ),
+                            dict,
+                        )
+                        else None
+                    ),
+                    allow_agent_messaging=(
+                        original_chat_turn.request_snapshot.get("allow_agent_messaging")
+                        is True
+                    ),
+                    goal_id=goal_id,
+                    hook_ids=hook_ids,
+                    skill_selections=[
+                        {"name": item["name"], "path": item["path"]}
+                        for item in original_chat_turn.request_snapshot.get(
+                            "skill_snapshots", []
+                        )
+                    ],
+                    allowed_tool_names=original_chat_turn.request_snapshot.get(
+                        "allowed_tool_names"
+                    ),
+                    allow_mcp_catalog=original_chat_turn.request_snapshot.get(
+                        "allow_mcp_catalog", True
+                    ),
+                    ssh_environment_ids=ssh_selection,
+                    control_assistant=chat.metadata.get("control_assistant") is True,
+                    planning_enabled=True if blocked_plan is not None else None,
+                    harness_mode=retry_mode,
+                    harness_skill=retry_skill,
+                    max_tool_calls=original_chat_turn.max_tool_calls,
+                    max_artifact_queries=original_chat_turn.max_artifact_queries,
+                    context_attachments=attachments,
+                    runtime_context=(
+                        "\n\nNebula-selected context:\n"
+                        + json.dumps(attachments, ensure_ascii=False)
+                        if attachments
+                        else None
+                    ),
+                )
+            except (
+                Exception
+            ):  # diagnostic-expected: re-raised once the goal is paused again
+                if lifted_pause:
+                    await self._pause_goal(chat.id, lifted_pause)
+                raise
             replacement = await self.store.update(
                 HarnessTurn,
                 replacement.id,
@@ -25022,8 +25101,16 @@ class HarnessRuntimeService:
             )
             if goal is not None:
                 metadata = dict(goal.metadata)
+                charged = usage
                 if not usage_reported:
-                    metadata["usage_unknown"] = True
+                    # Stopped before the vendor reported its first model call:
+                    # only the prompt can have been spent. An estimate keeps
+                    # the goal's token limit usable.
+                    prompt_tokens = estimate_tokens(settled.prompt)
+                    charged = ChatTokenUsage(
+                        input_tokens=prompt_tokens, total_tokens=prompt_tokens
+                    )
+                    metadata[GOAL_USAGE_ESTIMATED] = True
                 if retrying:
                     # The goal stays running; the idle-goal reconciler starts
                     # its continuation after a short wait.
@@ -25035,9 +25122,9 @@ class HarnessRuntimeService:
                     }
                 changes: dict[str, Any] = {
                     "usage": ChatTokenUsage(
-                        input_tokens=goal.usage.input_tokens + usage.input_tokens,
-                        output_tokens=goal.usage.output_tokens + usage.output_tokens,
-                        total_tokens=goal.usage.total_tokens + usage.total_tokens,
+                        input_tokens=goal.usage.input_tokens + charged.input_tokens,
+                        output_tokens=goal.usage.output_tokens + charged.output_tokens,
+                        total_tokens=goal.usage.total_tokens + charged.total_tokens,
                     ),
                     "metadata": metadata,
                 }
@@ -25209,7 +25296,7 @@ class HarnessRuntimeService:
                     )
                     metadata = dict(goal.metadata)
                     if not usage_reported:
-                        metadata["usage_unknown"] = True
+                        metadata[GOAL_USAGE_UNKNOWN] = True
                     # A completed turn ends a transient failure streak.
                     metadata.pop(GOAL_PROVIDER_RETRY, None)
                     changes: dict[str, Any] = {"usage": combined, "metadata": metadata}

@@ -22,7 +22,7 @@ from .harnesses import (
 )
 from .chat_turn_headers import latest_turn_header, turn_header
 from .conditional_reads import conditional, content_etag, revision_etag
-from .database import EntityRow, transient_database_error
+from .database import EntityRow, database_unavailable
 from .domain import (
     ChatAgentMessage,
     ChatAgentMessageStatus,
@@ -805,7 +805,7 @@ class ChatQueueService:
             stage="queue",
             operation_failed=True,
         )
-        if transient_database_error(exc):
+        if database_unavailable(exc):
             # While the database is still away this raises; ``step`` then
             # returns the claim to the queue once it can be read again.
             self._undispatched[item_id] = self._undispatched.get(item_id, 0) + 1
@@ -1003,6 +1003,7 @@ class ChatQueueService:
         self._inflight.add(item["id"])
         try:
             request = await self.authorization_valid(item)
+            request._operator_message = True
             if request.backend == ChatBackend.PROVIDER:
                 # Model and effort are conversation settings the operator can
                 # change while earlier work runs; the follow-up is the next turn,

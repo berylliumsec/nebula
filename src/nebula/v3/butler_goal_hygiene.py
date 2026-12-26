@@ -46,6 +46,7 @@ from .recoverable_refusal import (
 )
 from .project_hold_gate import HOLD_MARKER, active_hold
 from .recovery_markers import (
+    GOAL_USAGE_UNKNOWN,
     HARNESS_DEPLOYMENT_STOP_PAUSE_PREFIX,
     HARNESS_QUEUED_DEPLOYMENT_STOP_PAUSE_PREFIX,
     HARNESS_QUEUED_RUNTIME_STOP_PAUSE_PREFIX,
@@ -223,7 +224,7 @@ def _budgets_bind(goal: ChatGoal) -> bool:
         return True
     if goal.token_budget is not None and (
         goal.usage.total_tokens >= goal.token_budget
-        or goal.metadata.get("usage_unknown") is True
+        or goal.metadata.get(GOAL_USAGE_UNKNOWN) is True
     ):
         return True
     return (

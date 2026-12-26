@@ -473,6 +473,12 @@ it("shows incomplete harness usage and lets the operator remove an existing toke
   await waitFor(() => expect(updateChatGoal).toHaveBeenCalledWith("session", expect.not.objectContaining({ tokenBudget: 100 })));
 });
 
+it("marks goal usage that is partly an estimate", () => {
+  const goal: ChatGoal = { ...draft, status: "paused", usage: { ...draft.usage, totalTokens: 120 }, usageEstimated: true };
+  render(<DialogProvider><ProviderGoalPanel api={{} as ApiClient} sessionId="session" goal={goal} onChange={vi.fn()} /></DialogProvider>);
+  expect(screen.getByText(/~120 tokens/)).toBeVisible();
+});
+
 it("saves the closure review choice when creating and editing a goal", async () => {
   const createChatGoal = vi.fn().mockResolvedValue({ ...draft, completionRequiresReview: true });
   const created = render(<DialogProvider><ProviderGoalPanel api={{ createChatGoal } as unknown as ApiClient} sessionId="session" onChange={vi.fn()} /></DialogProvider>);

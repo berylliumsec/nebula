@@ -6852,7 +6852,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     if (runtimeProfilesLoading || !api || !message.harnessTurnId || harnessControlBusy) return;
     const approved = await confirm({
       title: "Retry harness turn?",
-      message: "This starts a linked new turn and preserves the failed execution unchanged.",
+      message: "This starts a linked new turn and preserves the failed execution unchanged. If the failure paused a goal, the goal resumes.",
       confirmLabel: "Start retry",
     });
     if (!approved) return;

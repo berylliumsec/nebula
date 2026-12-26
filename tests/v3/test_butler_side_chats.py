@@ -240,3 +240,21 @@ async def test_harness_butler_side_chat_gets_its_own_butler_session(tmp_path):
     assert (await store.get(HarnessSession, vendor.id)).status == (
         HarnessSessionStatus.RUNNING
     )
+
+
+@pytest.mark.anyio
+async def test_a_side_chat_before_butlers_first_reply_says_to_wait(tmp_path):
+    store = NebulaStore(tmp_path / "butler-side.db")
+    thread, messages = await _thread(store, busy=True)
+    for message in messages[1:]:
+        await store.delete(ChatMessage, message.id)
+    client = TestClient(create_app(store, auth_token="test-token"))
+
+    refused = await client.post(
+        f"/api/v1/chat/sessions/{thread.id}/fork",
+        headers=AUTH,
+        json={"through_latest": True, "butler_side_chat": True},
+    )
+
+    assert refused.status_code == 409
+    assert "after its first reply" in refused.json()["detail"]

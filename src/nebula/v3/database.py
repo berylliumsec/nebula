@@ -9,6 +9,7 @@ import os
 import sqlite3
 import sys
 import time
+import traceback
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -1385,6 +1386,38 @@ def transient_database_error(error: BaseException) -> bool:
             error, (OperationalError, InterfaceError)
         )
     return isinstance(error, (DisconnectionError, OSError, TimeoutError))
+
+
+_DATABASE_MODULES = ("sqlalchemy", "psycopg", "psycopg_pool", "sqlite3", "aiosqlite")
+# Library code a database call waits in; the frame that called it decides.
+_WAITING_MODULES = ("asyncio", "contextlib", "selectors", "socket", "ssl")
+
+
+def database_unavailable(error: BaseException) -> bool:
+    """``transient_database_error`` for callers whose work is not only SQL.
+
+    A missing executable and an unanswered vendor are ``OSError`` and
+    ``TimeoutError`` too. Those count here only when database code raised them.
+    """
+    if isinstance(error, (DBAPIError, DisconnectionError)):
+        return transient_database_error(error)
+    if isinstance(error, PoolTimeoutError):
+        return True
+    if not isinstance(error, (OSError, TimeoutError)):
+        return False
+    modules = [
+        str(frame.f_globals.get("__name__") or "")
+        for frame, _line in traceback.walk_tb(error.__traceback__)
+    ]
+    raised_in = next(
+        (
+            name
+            for name in reversed(modules)
+            if name.partition(".")[0] not in _WAITING_MODULES
+        ),
+        "",
+    )
+    return raised_in == __name__ or raised_in.partition(".")[0] in _DATABASE_MODULES
 
 
 class _WriterSlotConnection(AsyncConnection):

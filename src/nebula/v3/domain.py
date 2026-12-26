@@ -4146,6 +4146,23 @@ class ChatGoal(Entity):
             )
         return elapsed
 
+    def spent_limit_reason(self, now: datetime | None = None) -> str | None:
+        """Why the goal can take no further turn, or None while its limits hold."""
+
+        if self.step_budget is not None and self.current_step >= self.step_budget:
+            return "Goal step budget is exhausted."
+        if (
+            self.token_budget is not None
+            and self.usage.total_tokens >= self.token_budget
+        ):
+            return "Goal token budget is exhausted."
+        if (
+            self.time_budget_seconds is not None
+            and self.active_elapsed_seconds(now) >= self.time_budget_seconds
+        ):
+            return "Goal active-time budget is exhausted."
+        return None
+
 
 # What a Butler monitor can wake on. Each is a field Core compares between
 # passes; "replies" (a new goal reply) is opt-in and rate-limited.

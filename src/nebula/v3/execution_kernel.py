@@ -11253,6 +11253,7 @@ def create_execution_kernel(
                 else None
             )
         request = isolate_settings_assistant_request(request, scoped_chat)
+        request._operator_message = True
         if request.session_id:
             with store.database.read_only():
                 selected_chat = await store.get(ChatSession, request.session_id)
@@ -11325,6 +11326,7 @@ def create_execution_kernel(
                 content_blocks=request.messages[-1].content_blocks,
                 chat_session_id=request.session_id,
                 goal_id=request.goal_id,
+                operator_message=True,
                 harness_session_id=request.harness_session_id,
                 mcp_server_ids=request.mcp_server_ids,
                 runtime_context=runtime_context,
