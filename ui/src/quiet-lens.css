@@ -172,6 +172,14 @@
 :root[data-theme="quiet-lens"] .button.primary { border: 1px solid var(--blue); border-radius: 999px; }
 :root[data-theme="quiet-lens"] .button.secondary { border-radius: 999px; }
 :root[data-theme="quiet-lens"] .panel { background: color-mix(in srgb, var(--surface) 78%, var(--canvas)); }
+/* Record lists share the card contour. Their menus still overflow, so the ends are rounded instead of clipped. */
+:root[data-theme="quiet-lens"] .page .data-panel { border: 1px solid var(--border-soft); border-radius: var(--radius-panel); }
+:root[data-theme="quiet-lens"] .page .data-panel > .data-toolbar { padding: 10px 12px; }
+:root[data-theme="quiet-lens"] .knowledge-model-status:not(.error) { border-color: var(--border-soft); border-radius: var(--radius-panel); background: var(--surface); }
+:root[data-theme="quiet-lens"] .page .data-panel > :last-child { border-bottom: 0; border-radius: 0 0 calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px); }
+:root[data-theme="quiet-lens"] .page .data-panel > .table-footer { background: transparent; }
+/* Nested empty states sit on their panel instead of painting a darker patch over it. */
+:root[data-theme="quiet-lens"] :is(.panel, .session-layout, .settings-section) .empty-state:not(.mini) { background: transparent; }
 :root[data-theme="quiet-lens"] .page-header h1 { letter-spacing: -.045em; }
 :root[data-theme="quiet-lens"] .chat-composer {
   border: 1px solid var(--border);
@@ -352,6 +360,7 @@
     border-radius: 999px;
     background: var(--blue-muted);
     content: "";
+    margin-left: 0;
     transform: translateX(-50%);
   }
   :root[data-theme="quiet-lens"] .sessions-page .chat-composer { border-radius: 24px; }
@@ -362,6 +371,15 @@
   }
   :root[data-theme="quiet-lens"] .mobile-conversation-title strong,
   :root[data-theme="quiet-lens"] .mobile-conversation-title small { display: block; width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; }
+  :root[data-theme="quiet-lens"] .mobile-conversation-title small { display: flex; justify-content: center; }
+  :root[data-theme="quiet-lens"] .mobile-conversation-title small > svg { flex: 0 0 auto; }
+  /* The Workbench strip already names the view and holds its one action, so the
+     large title below it stays for assistive technology only. */
+  :root[data-theme="quiet-lens"] .mobile-workbench-focus { padding-inline: 16px 12px; }
+  :root[data-theme="quiet-lens"] .mobile-workbench-focus strong { color: var(--text-strong); font-size: 20px; font-weight: var(--weight-semibold); letter-spacing: -.02em; }
+  :root[data-theme="quiet-lens"] .mobile-view-header { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  :root[data-theme="quiet-lens"] .mobile-companion-nav button > :is(svg, img) { height: 24px; }
+  :root[data-theme="quiet-lens"] .chat-goal-panel.empty > .chat-goal-chip { border-radius: 999px; }
   :root[data-theme="quiet-lens"] .sessions-page .chat-scroll { padding-left: 44px; padding-right: 16px; }
   :root[data-theme="quiet-lens"] .sessions-page .chat-composer {
     width: calc(100% - 48px);
@@ -576,6 +594,9 @@
     padding: 2px;
     border-radius: 0;
     background: transparent;
+    /* Keep the selected section clear of the fade at the end of the row. */
+    padding-inline-end: 38px;
+    scroll-padding-inline: 38px;
     scrollbar-width: none;
     -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);
     mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);

@@ -23,6 +23,7 @@
 .managed-browser-toolbar select { max-width: 100%; }
 .managed-assistant-browser button, .managed-assistant-browser input, .managed-assistant-browser select { min-height: 44px; }
 .managed-browser-screen { position: relative; min-height: 100px; overflow: auto; }
+.managed-browser-screen > p { max-width: 44ch; margin: clamp(32px, 14vh, 120px) auto 0; padding: 0 20px; color: var(--muted); font-size: 12px; text-align: center; }
 .managed-browser-screen > img { display: block; width: auto; max-width: 100%; height: auto; touch-action: auto; }
 .managed-browser-capture { max-height: 40vh; overflow: auto; }
 .managed-browser-capture pre { white-space: pre-wrap; overflow-wrap: anywhere; }

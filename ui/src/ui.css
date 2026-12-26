@@ -327,7 +327,13 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
 .compact-terminal-live > .xterm-shell { flex: 1 1 auto; min-height: 0; }
 .compact-terminal-live > .xterm-shell { padding: 0; }
 .compact-terminal-live > .xterm-shell > .xterm { padding: 10px 12px; }
-@media (max-width: 760px) { .compact-terminal-live > .xterm-shell > .xterm { padding-inline: 7px; } }
+/* xterm paints its viewport black behind that padding, which framed the grid. */
+.xterm-shell > .xterm > .xterm-viewport { background-color: transparent; }
+@media (max-width: 760px) {
+  .compact-terminal-live > .xterm-shell > .xterm { padding-inline: 7px; }
+  /* The phone terminal runs edge to edge; rounded corners only cut notches out of its key row. */
+  .terminal-workspace, .container-terminal-live.compact-terminal-live { border-radius: 0; }
+}
 
 /* Keep conversations discoverable at the leading edge of chat controls. */
 .compact-workbench-toolbar .session-conversations-toggle {
@@ -424,6 +430,7 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
 /* The empty findings table explains itself and offers the next action. */
 .findings-empty-row > td { padding: 36px 16px; }
 .findings-empty-row .standard-empty-state { margin-inline: auto; border: 0; background: transparent; }
+.findings-table .findings-empty-row > td::before { content: none; }
 .chat-composer-context .chat-goal-panel.empty { margin: 2px 0 0 2px; }
 @media (max-width: 760px) {
   /* Phone chrome: status chips read as ghost icons; the assistant header stays on one line. */

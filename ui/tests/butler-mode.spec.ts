@@ -321,6 +321,13 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
         const butler = await coreMutation(api, "post", "chat/control-assistant/session", {engagement_id: projectId, backend: "provider", provider_id: model.id, model: "security-model"});
         expect(butler.ok(), await butler.text()).toBe(true);
       }
+      // The model stub decides when chats wait here; other work on this computer must not queue them.
+      const pressureResponse = await api.get("host-pressure");
+      expect(pressureResponse.ok(), await pressureResponse.text()).toBe(true);
+      const pressure = await pressureResponse.json() as {host_id: string; revision: number; saved_thresholds: Record<string, number>};
+      const ungated = await coreMutation(api, "put", "host-pressure", {host_id: pressure.host_id, expected_revision: pressure.revision,
+        thresholds: Object.fromEntries(Object.keys(pressure.saved_thresholds).map(name => [name, 1]))});
+      expect(ungated.ok(), await ungated.text()).toBe(true);
       // The board lists goal chats only. In the other project: a goal chat
       // that keeps working until released, a goal Butler proposed (Idle), a
       // cancelled goal (Completed), and a plain chat without a goal.
@@ -721,8 +728,14 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
         expect(written.ok() || written.status() === 409, await written.text()).toBe(true);
         expect(await goalStatus()).not.toBe("running");
       }).toPass({timeout: 60_000});
-      await pausedCard.getByRole("checkbox", {name: `Select ${workTitle}`}).check();
       const selection = board.getByRole("region", {name: "Selected goal chats"});
+      // A proposed goal can be ticked, but never offers Resume.
+      await proposal.getByRole("checkbox").check();
+      await expect(selection).toContainText("1 selected");
+      await expect(selection.getByRole("button", {name: /^Resume/})).toHaveCount(0);
+      await selection.getByRole("button", {name: "Clear", exact: true}).click();
+      await expect(selection).toHaveCount(0);
+      await pausedCard.getByRole("checkbox", {name: `Select ${workTitle}`}).check();
       await expect(selection).toContainText("1 selected");
       await expect(sectionHead("idle")).toContainText("1 selected");
       await selection.getByRole("button", {name: "Resume 1"}).click();

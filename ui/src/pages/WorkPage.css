@@ -65,7 +65,8 @@
 .work-project-row > button, .work-project-spacer { flex: 0 0 44px; width: 44px; min-height: 44px; }
 .work-project-row > button { display: grid; place-items: center; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
 .work-project-row > button:hover { color: var(--text-strong); background: var(--surface-hover); }
-.work-project-row > a { flex: 1; border-bottom: 0; }
+.work-project-row > a { flex: 1; }
+.work-project-list .work-project-row a:last-child, .work-project-list > .work-project-row:last-child { border-bottom: 0; }
 .work-project-content { flex: 1; min-width: 0; }
 .work-parent-link { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; margin: -8px 0 18px; text-decoration: none; }
 .work-parent-link:hover { color: var(--text-strong); }

@@ -204,7 +204,7 @@
   .workspace-browser[data-detail="true"] :is(.workspace-manager-location, .workspace-entry-list),
   .workspace-browser[data-detail="false"] .workspace-file-preview { display: none; }
   .workspace-manager-detail-back { display: inline-flex; margin-bottom: 8px; }
-  .workspace-manager-filter { max-width: 105px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .workspace-manager-filter { flex: 0 1 auto; min-width: 0; padding-inline: 6px; overflow: hidden; font-size: 12px; white-space: nowrap; }
   .workspace-browser .workspace-entry-row > button:not(.icon-button), .workspace-entry-list > .workspace-table-head { grid-template-columns: minmax(0, 1fr) 64px; }
   .workspace-entry-list > .workspace-table-head { grid-template-columns: minmax(0, 1fr) 64px 38px; }
   .workspace-entry-list > .workspace-table-head > span:nth-child(3), .workspace-entry-row time { display: none; }

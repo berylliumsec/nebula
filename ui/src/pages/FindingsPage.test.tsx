@@ -66,6 +66,12 @@ describe("adding a finding to a report", () => {
     return {user, refresh: (...reports: ReturnType<typeof report>[]) => { workspace.reports = reports as never[]; view.rerender(tree()); }};
   };
 
+  it("shows the day a finding was updated, not only the time", () => {
+    workspace.findings = [finding] as never[];
+    render(tree());
+    expect(within(screen.getByRole("row", {name: /XSS/})).getByText(/Jul 12/)).toHaveAttribute("datetime", finding.updatedAt);
+  });
+
   it("keeps the selected report when the list refreshes, chosen or preselected", async () => {
     const {user, refresh} = await open("r1", "r2");
     refresh(report("r0"), report("r1"), report("r2"));

@@ -242,6 +242,11 @@ async function installTruthfulCore(page: Page) {
       body = {default: null, stages: [], revision: 0, saved_at: null, applied_at: null, pending_apply: false,
         environment_policy: false, next_check_at: null, stage_catalog: [], goals: [],
         counts: {goals: 0, pinned: 0, off_model: 0}, template: "", template_in_butler_md: null, preview: ""};
+    } else if (path.endsWith("/butler/night-mode")) {
+      // Butler mode's header reads the saved status; Core always answers an
+      // object, and the catch-all array crashes the whole page.
+      body = {schedule_enabled: false, start: "23:00", end: "07:00", timezone: "UTC", hold_alerts: false, instructions: "", revision: 0,
+        status: {asleep: false, source: null, until: null, next_start: null}};
     } else if (path.endsWith("/butler/reviewer-models")) {
       body = {default: null, stages: [], revision: 0, saved_at: null, source: "none", environment: null,
         stage_catalog: [], recent: {last: null, stages: []}};
@@ -2387,6 +2392,38 @@ test("phone shell Butler thread keeps its heading and actions legible", async ({
   await activateControl(confirm.getByRole("button", {name: "Cancel"}));
   await expect(confirm).toBeHidden();
   await expect(heading).toBeVisible();
+});
+
+test("Butler board cards and headers use their full width beside the action icons", async ({page}, info) => {
+  const project = {id: "scratch-project", name: "Quarterly payments review"};
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: []}}));
+  await page.route("**/api/v1/butler/board*", route => route.fulfill({json: {
+    counts: {active: 1, idle: 0, completed: 0}, states: {waiting: 1, working: 0, failed: 0}, next_offset: null, truncated: false,
+    projects: [{...project, counts: {active: 1, idle: 0, completed: 0}}],
+    items: [{session_id: "card-chat", title: "Retest the portal redirect fix", project, section: "active", state: "waiting", backend: "provider",
+      model: "model", is_subagent: false, updated_at: entity.updated_at, now: "Approve run_command: curl -sI https://portal.example.test/login",
+      goal: {objective: "Retest", status: "running", current_step: 0, plan_length: 2, revision: 1}}],
+  }}));
+  await page.goto("/butler?project=scratch-project&tab=board");
+  const card = page.getByRole("article", {name: /^Retest the portal redirect fix/});
+  await expect(card).toBeVisible();
+  const cardBox = (await card.boundingBox())!;
+  if (info.project.name === "desktop") {
+    const now = (await card.getByText(/^Approve run_command/).boundingBox())!;
+    expect(cardBox.x + cardBox.width - (now.x + now.width)).toBeLessThanOrEqual(20);
+    const nav = page.getByRole("navigation", {name: "Butler sections"});
+    await nav.getByRole("button", {name: "Project snapshots"}).click();
+    const [frame, tab] = await Promise.all([nav.boundingBox(), nav.getByRole("button", {name: "Project snapshots"}).boundingBox()]);
+    expect(tab!.x + tab!.width).toBeLessThanOrEqual(frame!.x + frame!.width);
+  } else if (page.viewportSize()!.width <= 760) {
+    // On a phone the project's name and total share one line, with the counts under them.
+    const head = page.getByRole("button", {name: /^Quarterly payments review/});
+    const [name, total, counts] = await Promise.all([head.getByText(project.name).boundingBox(), head.getByText("1 goal").boundingBox(), head.getByText("1 active").boundingBox()]);
+    expect(Math.abs(name!.y + name!.height / 2 - (total!.y + total!.height / 2))).toBeLessThanOrEqual(4);
+    expect(counts!.y).toBeGreaterThanOrEqual(name!.y + name!.height - 2);
+  }
+  const box = card.getByRole("checkbox");
+  if (await box.count()) { await box.check(); await expect(box).toBeChecked(); }
 });
 
 test("Butler Needs you request wraps long unbroken text inside its card", async ({page}) => {
@@ -11290,6 +11327,34 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 });
 
+test("phone shell tab indicator, context gauge, and terminal surface stay aligned in Quiet Lens", async ({ page }) => {
+  test.skip((page.viewportSize()?.width ?? 1440) > 760, "Phone geometry.");
+  await page.addInitScript(() => {
+    localStorage.setItem("nebula.theme.paletteVersion", "2");
+    localStorage.setItem("nebula.theme", "quiet-lens");
+  });
+  await installDetailsConversation(page);
+  await page.goto("/?view=chat&session=details-chat");
+  const nav = page.getByRole("navigation", { name: "Mobile operator navigation" });
+  const active = nav.getByRole("button", { name: "Chat", exact: true });
+  await expect(active).toHaveAttribute("aria-current", "page");
+  const offset = await active.evaluate(button => {
+    const pill = getComputedStyle(button, "::before");
+    const icon = button.querySelector("svg")!.getBoundingClientRect();
+    const frame = button.getBoundingClientRect();
+    const shift = new DOMMatrix(pill.transform).m41;
+    const pillCenter = frame.left + parseFloat(pill.left) + parseFloat(pill.marginLeft) + shift + parseFloat(pill.width) / 2;
+    return Math.abs(pillCenter - (icon.left + icon.width / 2));
+  });
+  expect(offset).toBeLessThanOrEqual(1);
+  const labelTops = await nav.locator("button > span").evaluateAll(labels => labels.map(label => Math.round(label.getBoundingClientRect().top)));
+  expect(new Set(labelTops).size).toBe(1);
+  const gauge = await page.locator(".chat-context-meter > span").boundingBox();
+  expect(Math.abs(gauge!.width - gauge!.height)).toBeLessThanOrEqual(1);
+  await nav.getByRole("button", { name: "Terminal", exact: true }).click();
+  await expect(page.locator(".xterm-viewport")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+});
+
 test("phone shell conversation search has one field across dark themes", async ({ page }, testInfo) => {
   await openWorkspace(page, "/?view=chat", "Workbench");
   const mobile = (page.viewportSize()?.width ?? 1440) <= 760;
@@ -12797,6 +12862,8 @@ test("phone shell keeps the terminal in its own tab and the chat edge to edge", 
   await expect(page.locator(".terminal-connection-status")).toHaveAttribute("title", "Connected");
   const terminalBefore = (await terminal.boundingBox())!;
   expect(terminalBefore.width).toBeGreaterThanOrEqual(viewport.width - 2);
+  // Full screen sits beside the title with its whole border on screen.
+  expect((await page.getByRole("button", { name: "Full screen", exact: true }).boundingBox())!.y).toBeGreaterThanOrEqual(0);
 
   // The key row supplies keys a phone keyboard lacks, without leaving the shell.
   const keys = page.getByRole("toolbar", { name: "Terminal keys" });

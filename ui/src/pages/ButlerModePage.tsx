@@ -2367,7 +2367,10 @@ export function ButlerModePage() {
       onAskAbout={askAboutFile} /></Suspense>
     : <Suspense fallback={loading}><ButlerCodeSection api={api} projectId={scopeProject} openPath={openFilePath} /></Suspense>;
 
-  const sectionTabs = <nav className={styles.sections} aria-label="Butler sections">
+  // The tabs scroll sideways in a narrow header, so the open section is brought into view.
+  const sectionTabsRef = useRef<HTMLElement | null>(null);
+  useEffect(() => { sectionTabsRef.current?.querySelector('[aria-current="page"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" }); }, [section]);
+  const sectionTabs = <nav ref={sectionTabsRef} className={styles.sections} aria-label="Butler sections">
     {SECTIONS.map((item) => <button key={item.id} type="button" className={styles.sectionTab} aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>
       {sectionLabel(item)}
       {item.id === "board" && states?.waiting ? <span className={styles.badge} data-state="waiting">{states.waiting}</span> : null}

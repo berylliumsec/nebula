@@ -31,7 +31,7 @@
 .ownSettings select { box-sizing: border-box; width: 100%; min-height: 44px; }
 .ownSettings small { color: var(--muted); }
 .settingsActions { display: flex; flex-wrap: wrap; gap: 8px; }
-.settingsActions button { flex: 1 1 auto; }
+.settingsActions button { flex: 0 0 auto; }
 .ownSettings p { margin: 0; }
 .voiceSettings { display: grid; gap: 4px; margin-top: 12px; }
 .voiceSettings select { min-height: 44px; }

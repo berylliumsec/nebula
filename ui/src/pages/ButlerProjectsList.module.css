@@ -1,5 +1,5 @@
 /* All projects in the iPhone app: stage filter, search, one card per project. */
-.projects { display: flex; min-height: 0; flex: 1 1 auto; flex-direction: column; gap: 10px; padding: 4px 16px 16px; overflow: auto; }
+.projects { display: flex; min-height: 0; flex: 1 1 auto; flex-direction: column; gap: 10px; padding: 12px 16px 16px; overflow: auto; }
 .head { display: flex; align-items: baseline; gap: 8px; min-height: 36px; }
 .head h2 { margin: 0; font-size: 17px; font-weight: var(--weight-semibold); }
 .muted { color: var(--muted); font-size: var(--type-secondary); }
