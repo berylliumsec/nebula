@@ -82,7 +82,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Iterator, Literal, Mapping
 
 from . import dsml
 
@@ -150,9 +150,11 @@ _PARAMETER_PENDING = re.compile(r'<parameter\s+name\s*=\s*"[A-Za-z0-9_.-]{0,128}
 _ELEMENT_CHILD = re.compile(
     r"<(?P<key>[A-Za-z_][\w.-]*)>(?P<value>.*?)</(?P=key)>\s*", re.DOTALL
 )
-# A fence opens or closes at the start of a line; three backticks within one
-# are prose or part of an argument.
-_CODE_FENCE = re.compile(r"^[ \t]{0,3}```", re.MULTILINE)
+# What may stand before a fence on its line: indentation, quote and list marks.
+_FENCE_LEAD = re.compile(r"[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*")
+_FENCE_RUN = re.compile(r"`{3,}")
+# A language and nothing else, as in ``Example: ```xml``.
+_FENCE_LANGUAGE = re.compile(r"[\w+-]+[ \t\r]*(?:\n|\Z)")
 _INTEGER = re.compile(r"^-?\d+$")
 _NUMBER = re.compile(r"^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$")
 
@@ -244,14 +246,63 @@ def _glm_start(text: str, streaming: bool) -> int | None:
     return first
 
 
-def open_code_fence(text: str) -> bool:
-    """Whether ``text`` ends inside a fenced code block."""
+def _code_spans(text: str) -> Iterator[tuple[re.Match[str], int | None]]:
+    """Each code block or one-line code span: its fence and its end, if any.
 
-    return len(_CODE_FENCE.findall(text)) % 2 == 1
+    Three backticks that neither start a line nor pair up on theirs are prose
+    or part of an argument.
+    """
+
+    position = 0
+    while (fence := _FENCE_RUN.search(text, position)) is not None:
+        ticks = f"`{{{len(fence.group())},}}"
+        line_end = text.find("\n", fence.end())
+        same_line = re.compile(ticks).search(
+            text, fence.end(), line_end if line_end >= 0 else len(text)
+        )
+        if same_line is not None:
+            yield fence, same_line.end()
+            position = same_line.end()
+            continue
+        position = fence.end()
+        line_start = text.rfind("\n", 0, fence.start()) + 1
+        if not (
+            _FENCE_LEAD.fullmatch(text, line_start, fence.start())
+            or _FENCE_LANGUAGE.match(text, position)
+        ):
+            continue
+        # The close ends its line, or directly follows a tag.
+        close = re.compile(
+            rf"{ticks}(?=[ \t\r]*(?:\n|\Z))|(?<=[\w\"/]>){ticks}"
+        ).search(text, position)
+        yield fence, close.end() if close is not None else None
+        if close is None:
+            return
+        position = close.end()
+
+
+def open_code_fence(text: str) -> str:
+    """The fence of the code block ``text`` ends inside, or an empty string."""
+
+    for fence, end in _code_spans(text):
+        if end is None:
+            return fence.group()
+    return ""
+
+
+def _code_span_at(text: str, index: int) -> tuple[bool, bool]:
+    """Whether ``index`` is inside code, and whether that code is closed."""
+
+    for fence, end in _code_spans(text):
+        if fence.start() > index:
+            break
+        if end is None or end > index:
+            return True, end is not None
+    return False, False
 
 
 def _in_code_fence(text: str, index: int) -> bool:
-    return open_code_fence(text[:index])
+    return _code_span_at(text, index)[0]
 
 
 def _fenced_example(text: str, index: int, streaming: bool) -> bool:
@@ -261,9 +312,8 @@ def _fenced_example(text: str, index: int, streaming: bool) -> bool:
     a finished reply can tell.
     """
 
-    return _in_code_fence(text, index) and (
-        streaming or _CODE_FENCE.search(text, index) is not None
-    )
+    fenced, closed = _code_span_at(text, index)
+    return fenced and (streaming or closed)
 
 
 def _line_start(text: str, index: int) -> bool:
@@ -614,7 +664,7 @@ def _parse_named(body: str, tools: ToolSchemas) -> list[MarkupCall] | None:
 
 
 def _parse_tool_call(
-    frame: re.Match[str], before: str, tools: ToolSchemas | None
+    frame: re.Match[str], fenced: bool, tools: ToolSchemas | None
 ) -> list[MarkupCall] | None:
     """GLM names the tool first; Qwen and Hermes write one JSON object.
 
@@ -629,9 +679,7 @@ def _parse_tool_call(
         calls = _parse_named(body, tools)
     else:
         calls = _parse_glm(body)
-    if open_code_fence(before) and not (
-        calls and all(call.name in (tools or {}) for call in calls)
-    ):
+    if fenced and not (calls and all(call.name in (tools or {}) for call in calls)):
         named = _TOOL_CALL_NAME.match(body)
         name = (named.group("json") or named.group("glm")) if named else None
         if calls or name not in (tools or {}):
@@ -652,11 +700,11 @@ def _parse_tool_call(
 
 
 def _parse_parameters(
-    frame: re.Match[str], before: str, tools: ToolSchemas
+    frame: re.Match[str], fenced: bool, tools: ToolSchemas
 ) -> list[MarkupCall]:
     """Bare parameters, one of which names an offered tool; ``[]`` when not."""
 
-    if open_code_fence(before):
+    if fenced:
         return []
     pairs = [
         (parameter.group("key").strip(), parameter.group("value"))
@@ -674,11 +722,11 @@ def _parse_parameters(
 
 
 def _parse_element(
-    frame: re.Match[str], before: str, tools: ToolSchemas
+    frame: re.Match[str], fenced: bool, tools: ToolSchemas
 ) -> list[MarkupCall]:
     """An offered tool's element holding argument elements; ``[]`` when not."""
 
-    if open_code_fence(before):
+    if fenced:
         return []
     name = frame.group("name")
     body = frame.group("body")
@@ -753,18 +801,19 @@ def _parse_deepseek(body: str) -> list[MarkupCall] | None:
 def _recover_frames(
     text: str,
     frames: re.Pattern[str],
-    parse: Callable[[re.Match[str], str], list[MarkupCall] | None],
+    parse: Callable[[re.Match[str], bool], list[MarkupCall] | None],
     budget: int,
 ) -> tuple[list[MarkupCall], str, int]:
-    """Read each frame, given the text before it without earlier calls."""
+    """Read each frame, given whether it is inside code once calls are taken out."""
 
     calls: list[MarkupCall] = []
     pieces: list[str] = []
     unparsed = 0
     cursor = 0
     for frame in frames.finditer(text):
+        before = "".join([*pieces, text[cursor : frame.start()]])
         parsed = (
-            parse(frame, "".join([*pieces, text[cursor : frame.start()]]))
+            parse(frame, _in_code_fence(before + text[frame.start() :], len(before)))
             if len(frame.group(0)) <= dsml.MAX_FRAME_CHARACTERS
             else None
         )
@@ -796,13 +845,13 @@ def _recover(
         tuple[
             str,
             re.Pattern[str],
-            Callable[[re.Match[str], str], list[MarkupCall] | None],
+            Callable[[re.Match[str], bool], list[MarkupCall] | None],
         ]
     ] = [
         (
             "tool\u2581calls\u2581begin",
             _DS_FRAME,
-            lambda frame, _before: _parse_deepseek(frame.group("body")),
+            lambda frame, _fenced: _parse_deepseek(frame.group("body")),
         )
     ]
     if tagged:
@@ -811,7 +860,7 @@ def _recover(
             (
                 _GLM_OPEN,
                 _GLM_FRAME,
-                lambda frame, before: _parse_tool_call(frame, before, tools),
+                lambda frame, fenced: _parse_tool_call(frame, fenced, tools),
             ),
         )
         if tools:
@@ -819,14 +868,14 @@ def _recover(
                 (
                     "<parameter",
                     _PARAMETER_RUN,
-                    lambda frame, before: _parse_parameters(frame, before, tools),
+                    lambda frame, fenced: _parse_parameters(frame, fenced, tools),
                 )
             )
             grammars.append(
                 (
                     "<",
                     _element_frames(tools),
-                    lambda frame, before: _parse_element(frame, before, tools),
+                    lambda frame, fenced: _parse_element(frame, fenced, tools),
                 )
             )
     for marker, frames, parse in grammars:

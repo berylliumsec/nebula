@@ -679,6 +679,8 @@ class Watchdog:
                 if proc is None:
                     job.tracked.pop(process.pid, None)
                 job.leaders.append(process.pid)
+                # It may fork and exit before the first pass sees its group.
+                job.confirmed.add(process.pid)
                 job.processes[process.pid] = process
                 self._save(job)
         finally:

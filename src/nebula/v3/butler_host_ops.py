@@ -295,6 +295,10 @@ def _kill_group(process: asyncio.subprocess.Process) -> None:
     except ProcessLookupError:
         # diagnostic-expected: the process group exited before the kill.
         pass
+    except PermissionError:
+        # diagnostic-expected: Core may not signal a command run through sudo;
+        # the caller reports it as left running.
+        pass
 
 
 async def _finished(process: asyncio.subprocess.Process, *outputs: _Output) -> None:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -205,6 +206,35 @@ def test_a_group_is_followed_only_while_the_job_is_in_it(mac):
     table.add(103, 100, pgid=100)
     runner.remove({"job_id": "job"})
     assert killed == []
+
+
+def test_a_child_that_outlives_its_command_before_the_first_pass_is_limited(
+    mac, monkeypatch
+):
+    runner, table, killed = mac
+    runner.create({"job_id": "job", "max_bytes": 64 * MIB, "swap_bytes": 0})
+
+    class Command:
+        """`sh -c 'big_job &'`: gone before any pass, its environment unreadable."""
+
+        pid = 100
+
+        def __init__(self, *_args, **_options):
+            table.add(100, 50)
+
+        def wait(self):
+            del table.procs[100]
+            table.add(101, 1, pgid=100, size=500 * MIB)
+            return 0
+
+    monkeypatch.setattr(watchdog.subprocess, "Popen", Command)
+    client, server = socket.socketpair()
+    with client, server:
+        fds = [os.open(os.devnull, os.O_RDWR) for _ in range(3)]
+        client.shutdown(socket.SHUT_WR)  # no signals to forward
+        runner.spawn({"job_id": "job", "argv": ["sh"], "cwd": "/"}, fds, server)
+        runner.sample()
+        assert killed == [101] and runner.jobs["job"].kills == 1
 
 
 # -- Core's SSH path with a watchdog host ------------------------------------------
