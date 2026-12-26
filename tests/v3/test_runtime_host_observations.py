@@ -279,6 +279,24 @@ async def test_diagnostic_settings_files_errors_and_direct_bounded_telemetry(set
         assert (
             await settings.client.get("/api/v1/diagnostics/settings")
         ).json() == saved.json()
+        # A second browser still shows what the first one changed.
+        stale = await settings.mutate(
+            "diagnostics/settings",
+            method="PUT",
+            key="diagnostics-stale",
+            body={**previous, "global_level": "info", "expected": previous},
+        )
+        assert stale.status_code == 409 and "another window" in stale.text
+        assert (
+            await settings.client.get("/api/v1/diagnostics/settings")
+        ).json() == saved.json()
+        current = await settings.mutate(
+            "diagnostics/settings",
+            method="PUT",
+            key="diagnostics-current",
+            body={**saved.json(), "global_level": "info", "expected": saved.json()},
+        )
+        assert current.status_code == 200 and current.json()["global_level"] == "info"
         assert (
             await settings.client.post(path, content=b"x" * (128 * 1024 + 1))
         ).status_code == 413
@@ -290,6 +308,10 @@ async def test_diagnostic_settings_files_errors_and_direct_bounded_telemetry(set
 
 
 async def test_shared_automation_image_prepare_replay_and_changed_runner(settings):
+    # Setup looks for runners as the host starts; late, it would find this
+    # profile's missing program and mark it unhealthy.
+    if refresh := settings.host.operator.setup._refresh_task:
+        await asyncio.wait({refresh}, timeout=30)
     runtime = settings.host.observations.automation
     assert not (await settings.client.get("/api/v1/automation/runtime")).json()["ready"]
     profile = await settings.store.create(

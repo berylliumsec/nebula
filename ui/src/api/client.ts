@@ -6258,11 +6258,12 @@ export class ApiClient {
 
   updateDiagnosticsSettings(
     settings: DiagnosticSettings,
+    expected?: DiagnosticSettings,
     signal?: AbortSignal,
   ): Promise<DiagnosticSettings> {
     return this.request<DiagnosticSettings>("diagnostics/settings", {
       method: "PUT",
-      body: JSON.stringify(settings),
+      body: JSON.stringify({ ...settings, expected }),
       signal,
     });
   }
@@ -7276,10 +7277,10 @@ export class ApiClient {
     return this.request<Record<string, unknown>>("integrations/web-search/test", { method: "POST" }).then(mapWebSearchRuntime);
   }
 
-  setWebSearchEngines(engines: import("./types").WebSearchEngine[]): Promise<import("./types").WebSearchRuntime> {
+  setWebSearchEngines(engines: import("./types").WebSearchEngine[], expected?: import("./types").WebSearchEngine[]): Promise<import("./types").WebSearchRuntime> {
     return this.request<Record<string, unknown>>("integrations/web-search/engines", {
       method: "PUT",
-      body: JSON.stringify({ engines }),
+      body: JSON.stringify({ engines, expected_engines: expected }),
     }).then(mapWebSearchRuntime);
   }
 

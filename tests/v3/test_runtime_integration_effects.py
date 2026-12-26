@@ -448,3 +448,24 @@ async def test_dynamic_search_adapter_capabilities_are_checked_per_action(settin
         body={"engines": ["wikipedia"]},
     )
     assert refused.status_code == 501 and runtime.calls == before
+
+
+async def test_an_engine_change_made_to_an_older_list_is_refused(settings):
+    settings.host.observations.search = InertSearch(settings.store)
+
+    async def change(key, engines, expected):
+        return await settings.mutate(
+            "integrations/web-search/engines",
+            method="PUT",
+            key=key,
+            body={"engines": engines, "expected_engines": expected},
+        )
+
+    first = await change("first", ["wikipedia"], [])
+    assert first.status_code == 200, first.text
+    second = await change("second", ["brave"], [])
+    assert second.status_code == 409 and "another window" in second.text
+    status = await settings.client.get("/api/v1/integrations/web-search")
+    assert status.json()["engines"] == ["wikipedia"]
+    third = await change("third", ["wikipedia", "brave"], ["wikipedia"])
+    assert third.status_code == 200, third.text

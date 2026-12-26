@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { ApiError } from "../api/client";
 import type { WebSearchEngine, WebSearchRuntime } from "../api/types";
 import {RUNTIME_SETTINGS_CHANGED_EVENT} from "../api/runtimeSettingsEvents";
 import { useWorkspace } from "../state/WorkspaceContext";
@@ -87,6 +88,8 @@ export function WebSearchRuntimeSettings() {
       return next;
     } catch (actionError) {
       void logCaughtDiagnostic(`interface.web_search.${kind}_failed`, "The web search runtime operation failed.", actionError, "integrations");
+      // Another window changed the engines: show them with the message.
+      if (actionError instanceof ApiError && actionError.status === 409) await load();
       setError(actionError);
       return undefined;
     } finally {
@@ -100,7 +103,7 @@ export function WebSearchRuntimeSettings() {
       ? [...status.engines, engine]
       : status.engines.filter((item) => item !== engine);
     if (next.length === 0) return;
-    void run("engines", () => api.setWebSearchEngines(next), "Search engines saved");
+    void run("engines", () => api.setWebSearchEngines(next, status.engines), "Search engines saved");
   };
 
   const remove = async () => {

@@ -1105,7 +1105,7 @@ async def test_a_file_that_ends_core_while_it_is_read_is_given_up(
         reads.append(1)
         raise CoreEnded
 
-    monkeypatch.setattr(interrupted_indexes, "_saved_document", killed)
+    monkeypatch.setattr(knowledge_module, "_saved_document", killed)
     for _ in range(5):
         async with _resuming(boundary) as indexes:
             async with asyncio.timeout(5):
@@ -1145,7 +1145,7 @@ async def test_a_document_that_breaks_its_parser_ends_and_the_next_one_is_indexe
     boundary, monkeypatch
 ):
     # Left as indexing it would hold its project's worker for ever.
-    saved = interrupted_indexes._saved_document
+    saved = knowledge_module._saved_document
     async with _uploading(boundary, monkeypatch, 3) as uploads:
         for task in uploads.tasks:
             task.cancel()
@@ -1161,7 +1161,7 @@ async def test_a_document_that_breaks_its_parser_ends_and_the_next_one_is_indexe
             raise RecursionError("synthetic parser defect")
         return saved(artifacts, artifact, record)
 
-    monkeypatch.setattr(interrupted_indexes, "_saved_document", parse)
+    monkeypatch.setattr(knowledge_module, "_saved_document", parse)
     async with _resuming(boundary):
         await _until(boundary, "ready", 2)
         await _until(boundary, "error", 1)

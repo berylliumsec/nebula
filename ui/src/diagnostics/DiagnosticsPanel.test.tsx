@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../api/client";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 
 const mocks = vi.hoisted(() => ({
@@ -46,6 +47,7 @@ vi.mock("../state/WorkspaceContext", () => ({
 vi.mock("./PerformancePanel", () => ({ PerformancePanel: () => null }));
 
 vi.mock("./logger", () => ({
+  rememberDiagnosticErrorPresentation: () => undefined,
   diagnosticErrorPresentation: () => undefined,
   diagnosticsFallbackErrors: () => [],
   isDiagnosticsAvailable: () => true,
@@ -209,7 +211,7 @@ describe("DiagnosticsPanel", () => {
       ...settings,
       global_level: "info",
       feature_levels: { chat: "debug" },
-    }));
+    }, settings));
 
     await user.selectOptions(screen.getByLabelText("Filter diagnostic errors by feature"), "chat");
     await waitFor(() => expect(mocks.api.diagnosticErrors).toHaveBeenCalledWith("chat"));
@@ -219,6 +221,23 @@ describe("DiagnosticsPanel", () => {
       confirmLabel: "Export diagnostics",
     }));
     await waitFor(() => expect(mocks.api.exportDiagnostics).toHaveBeenCalledOnce());
+  });
+
+  it("keeps another window's settings and this one's changes when both save", async () => {
+    const user = userEvent.setup();
+    render(<DiagnosticsPanel />);
+    await screen.findByText("A chat stream could not complete.");
+    await user.click(screen.getByText("Advanced diagnostics and logging"));
+    await user.selectOptions(screen.getByLabelText("Global level"), "debug");
+    const saved = { ...settings, feature_levels: { storage: "info" } };
+    mocks.api.diagnosticsSettings.mockResolvedValue(saved);
+    mocks.api.updateDiagnosticsSettings.mockRejectedValueOnce(new ApiError("The diagnostics settings changed in another window.", 409));
+    await user.click(screen.getByRole("button", { name: "Save logging levels" }));
+    expect(await screen.findByText(/changed in another window/)).toBeVisible();
+    await waitFor(() => expect(screen.getByLabelText("storage")).toHaveValue("info"));
+    expect(screen.getByLabelText("Global level")).toHaveValue("debug");
+    await user.click(screen.getByRole("button", { name: "Save logging levels" }));
+    await waitFor(() => expect(mocks.api.updateDiagnosticsSettings).toHaveBeenLastCalledWith({ ...saved, global_level: "debug" }, saved));
   });
 
   it("keeps an unsaved log level when the failure filter changes", async () => {

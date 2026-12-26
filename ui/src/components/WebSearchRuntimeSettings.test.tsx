@@ -2,6 +2,7 @@ import {act, render, screen, waitFor} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {MemoryRouter} from "react-router-dom";
 import {beforeEach, describe, expect, it, vi} from "vitest";
+import {ApiError} from "../api/client";
 import type {WebSearchRuntime} from "../api/types";
 import {DialogProvider} from "./DialogSystem";
 import {WebSearchRuntimeSettings, runtimeHealth, shortDigest} from "./WebSearchRuntimeSettings";
@@ -17,7 +18,7 @@ const api = {
   removeWebSearchRuntime: vi.fn(),
 };
 vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api, coreState: "online", previewMode: false})}));
-vi.mock("../diagnostics", () => ({logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({error}: {error: unknown}) => <div role="alert">{String(error)}</div>}));
+vi.mock("../diagnostics", () => ({rememberDiagnosticErrorPresentation: vi.fn(), logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({error}: {error: unknown}) => <div role="alert">{String(error)}</div>}));
 vi.mock("./SettingsSaveFeedback", () => ({announceSettingsSaved: vi.fn()}));
 
 const digest = `sha256:${"9f2c1a".padEnd(64, "0")}`;
@@ -121,7 +122,19 @@ describe("web search runtime settings", () => {
     mount();
     await screen.findByText(/searxng\/searxng/);
     await user.click(screen.getByRole("checkbox", {name: /Wikipedia/}));
-    await waitFor(() => expect(api.setWebSearchEngines).toHaveBeenCalledWith(["duckduckgo", "brave", "wikipedia"]));
+    await waitFor(() => expect(api.setWebSearchEngines).toHaveBeenCalledWith(["duckduckgo", "brave", "wikipedia"], ["duckduckgo", "brave"]));
+  });
+
+  it("shows the engines another window saved instead of replacing them", async () => {
+    api.setWebSearchEngines.mockRejectedValue(new ApiError("The search engines changed in another window.", 409));
+    const user = userEvent.setup();
+    mount();
+    await screen.findByText(/searxng\/searxng/);
+    api.getWebSearchRuntime.mockResolvedValue(runtime({engines: ["github"]}));
+    await user.click(screen.getByRole("checkbox", {name: /Wikipedia/}));
+    await waitFor(() => expect(screen.getByRole("checkbox", {name: /GitHub/})).toBeChecked());
+    expect(screen.getByRole("checkbox", {name: /Wikipedia/})).not.toBeChecked();
+    expect(screen.getByRole("alert")).toHaveTextContent("changed in another window");
   });
 
   it("disables the only remaining engine so a project cannot end up with none", async () => {

@@ -636,10 +636,14 @@ class RuntimePlatform:
                     registry.register(plugin)
             except Exception as exc:
                 raise RuntimePlatformError(str(exc)) from exc
-        for plugin in build_ssh_tool_plugins(
-            ssh_environments, memory_compute=self.memory_compute
-        ):
-            registry.register(plugin)
+        if ssh_environments:
+            # Each host is described with the help of ``ssh -G``.
+            for plugin in await asyncio.to_thread(
+                build_ssh_tool_plugins,
+                ssh_environments,
+                memory_compute=self.memory_compute,
+            ):
+                registry.register(plugin)
         register_artifact_retrieval_tools(
             registry,
             output_service=ToolOutputService(self.store, self.artifact_store),

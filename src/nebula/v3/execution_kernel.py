@@ -28,6 +28,7 @@ from .project_reads import active_control_assistant_session, defer_message_reaso
 from .chat_work_stage import WorkStageNote, project_work_stage_notes
 from .report_cpu_executor import ReportCpuExecutor
 from .diagnostic_requests import DiagnosticsSettingsRequest, BrowserDiagnosticBatch
+from .diagnostic_requests import save_diagnostics_settings
 from .diagnostic_requests import BrowserDiagnosticEvent as BrowserDiagnosticEvent
 from .diagnostic_requests import (
     BrowserDiagnosticStackFrame as BrowserDiagnosticStackFrame,
@@ -352,6 +353,7 @@ from .credentials import (
 from .runtime_usage import HarnessQuotaRead, RuntimeUsageResponse, RuntimeUsageService
 from .interrupted_indexes import InterruptedIndexes
 from .integration_settings import (
+    require_expected_engines,
     SearchRuntimeObservation,
     TypeSafeKeyRequest,
     TypeSafeIntegrationStatus,
@@ -513,6 +515,7 @@ from .knowledge import (
     ingest_library_item,
     knowledge_summary,
     library_item_summary,
+    index_imported_knowledge,
     migrate_inline_knowledge_indexes,
     reindex_document,
     reindex_library_item,
@@ -2687,6 +2690,7 @@ def create_execution_kernel(
                         retryable=True,
                         exception=exc,
                     )
+            await index_imported_knowledge(store, artifact_store, knowledge_index)
             await start_component(
                 "knowledge",
                 "interrupted-indexes",
@@ -4336,10 +4340,7 @@ def create_execution_kernel(
         request: DiagnosticsSettingsRequest,
     ) -> dict[str, Any]:
         manager = require_diagnostic_manager()
-        settings = manager.update_settings(
-            request.model_dump(mode="json", by_alias=True)
-        )
-        return settings.as_dict()
+        return save_diagnostics_settings(manager, request).as_dict()
 
     @app.get(
         f"{API_PREFIX}/diagnostics/files",
@@ -9279,6 +9280,7 @@ def create_execution_kernel(
         runtime = require_search_runtime()
         if len(set(request.engines)) != len(request.engines):
             raise HTTPException(status_code=422, detail="search engines must be unique")
+        await require_expected_engines(store, request)
         await runtime.record(engines=request.engines)
         # The engine list lives in the mounted settings file, so a running
         # runtime keeps the old list until it is recreated.

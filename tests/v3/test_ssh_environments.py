@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -941,3 +942,33 @@ Host lab build#2
     )
     hosts = discover_hosts(config).hosts
     assert [host.aliases for host in hosts] == [("box",), ("lab", "build#2")]
+
+
+async def test_describing_ssh_hosts_leaves_core_free(tmp_path, monkeypatch):
+    """``ssh -G`` may take seconds, for example with a slow ``Match exec``."""
+
+    def resolve(alias, path=None):
+        time.sleep(0.6)
+        raise ValueError(alias)
+
+    monkeypatch.setattr(ssh_environments, "resolve_host", resolve)
+    monkeypatch.setattr(ssh_environments, "_core_host_cache", {})
+    longest = 0.0
+
+    async def beat():
+        nonlocal longest
+        while True:
+            started = time.monotonic()
+            await asyncio.sleep(0.01)
+            longest = max(longest, time.monotonic() - started)
+
+    store = NebulaStore(tmp_path / "v3.db")
+    task = asyncio.create_task(beat())
+    try:
+        await _platform_components(
+            tmp_path, store, SshEnvironment(alias="gpulab", enabled=True)
+        )
+    finally:
+        task.cancel()
+    assert ssh_environments._core_host_cache
+    assert longest < 0.5

@@ -2,6 +2,7 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import asyncio
 import base64
 import hashlib
 import io
@@ -1073,3 +1074,121 @@ def test_a_page_with_one_damaged_byte_is_still_captured():
     assert "Привет" in text and text.count("\ufffd") == 1
     with pytest.raises(InvalidDocumentError):
         knowledge_module._as_utf8(b"\x98" * 40 + page[:200], kind, markup=True)
+
+
+async def _longest_block(work):
+    """How long ``work`` kept the event loop from anything else."""
+
+    longest = 0.0
+
+    async def beat():
+        nonlocal longest
+        while True:
+            started = time.monotonic()
+            await asyncio.sleep(0.01)
+            longest = max(longest, time.monotonic() - started)
+
+    task = asyncio.create_task(beat())
+    await asyncio.sleep(0.05)
+    try:
+        result = await work
+        await asyncio.sleep(0.02)
+    finally:
+        task.cancel()
+    return result, longest
+
+
+async def test_reading_a_long_document_leaves_core_free(tmp_path, monkeypatch):
+    store = NebulaStore(tmp_path / "nebula.db")
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    engagement = await store.create(Engagement(name="Long documents"))
+    extract, build = knowledge_module.extract_document, knowledge_module.build_chunks
+
+    def slow(function):
+        def run(*args, **kwargs):
+            time.sleep(0.6)
+            return function(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(knowledge_module, "extract_document", slow(extract))
+    monkeypatch.setattr(knowledge_module, "build_chunks", slow(build))
+    saved = {"store": store, "artifact_store": artifacts}
+    source, blocked = await _longest_block(
+        ingest_document(
+            **saved, engagement_id=engagement.id, filename="a.txt", data=b"text"
+        )
+    )
+    assert blocked < 0.5
+    _, blocked = await _longest_block(
+        knowledge_module.reindex_document(**saved, source_id=source.id)
+    )
+    assert blocked < 0.5
+    item, blocked = await _longest_block(
+        knowledge_module.ingest_library_item(**saved, filename="b.txt", data=b"text")
+    )
+    assert blocked < 0.5
+    _, blocked = await _longest_block(
+        knowledge_module.reindex_library_item(**saved, item_id=item.id)
+    )
+    assert blocked < 0.5
+
+
+def test_html_table_cells_and_definitions_stay_apart():
+    html = (
+        b"<h1>Hosts</h1>open<table><tr><th>Host</th><th>Port</th></tr>"
+        b"<tr><td>10.0.0.5</td><td>8080</td></tr></table>"
+        b"<dl><dt>User</dt><dd>root</dd><dt>Shell</dt><dd>sh</dd></dl>"
+    )
+    document = extract_document(html, filename="hosts.html")
+    [chunk] = build_chunks(document, source_id="s", artifact_id="a")
+    lines = [line.strip() for line in chunk["text"].splitlines() if line.strip()]
+    assert lines == [
+        "Hosts",
+        "open",
+        "Host Port",
+        "10.0.0.5 8080",
+        "User root",
+        "Shell sh",
+    ]
+
+
+def test_docx_tabs_and_line_breaks_stay_apart():
+    document_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+      <w:r><w:t>10.0.0.5</w:t><w:tab/><w:t>8080</w:t><w:br/><w:t>next</w:t></w:r></w:p></w:body>
+    </w:document>"""
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("word/document.xml", document_xml)
+    document = extract_document(archive_buffer.getvalue(), filename="ports.docx")
+    assert document.sections[0].text == "10.0.0.5\t8080\nnext"
+
+
+def test_xlsx_with_a_chart_sheet_keeps_its_cells():
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package = "http://schemas.openxmlformats.org/package/2006/relationships"
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w") as archive:
+        archive.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{main}" xmlns:r="{office}"><sheets>'
+            '<sheet name="Chart" sheetId="2" r:id="r2"/>'
+            '<sheet name="Data" sheetId="1" r:id="r1"/></sheets></workbook>',
+        )
+        archive.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{package}">'
+            '<Relationship Id="r1" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="r2" Target="chartsheets/sheet1.xml"/></Relationships>',
+        )
+        archive.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{main}"><sheetData><row r="1"><c r="A1"><v>22</v></c>'
+            "</row></sheetData></worksheet>",
+        )
+        archive.writestr("xl/chartsheets/sheet1.xml", f'<chartsheet xmlns="{main}"/>')
+    document = extract_document(archive_buffer.getvalue(), filename="ports.xlsx")
+    assert [section.text for section in document.sections] == ["A1: 22"]

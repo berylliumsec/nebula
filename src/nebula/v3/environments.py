@@ -317,7 +317,7 @@ async def resolve_ssh_environments(
     # ~/.ssh/config reach the model without silently rewriting Core settings.
     comments = {
         host.alias: host.comment.strip()
-        for host in ssh.discover_hosts(config_path).hosts
+        for host in (await asyncio.to_thread(ssh.discover_hosts, config_path)).hosts
         if host.comment.strip()
     }
     enriched: list[SshEnvironment] = []
