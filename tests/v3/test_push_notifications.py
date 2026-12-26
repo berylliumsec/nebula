@@ -51,7 +51,7 @@ OTHER_TOKEN = "cd" * 32
 class RecordingSender:
     def __init__(self) -> None:
         self.sent: list[tuple[str, Alert]] = []
-        self.fail_with: ApnsError | None = None
+        self.fail_with: Exception | None = None
 
     async def send(self, device: PushDevice, alert: Alert) -> None:
         if self.fail_with is not None:
@@ -269,14 +269,14 @@ async def test_new_phone_gets_one_welcome_with_the_open_count(tmp_path):
     assert (await store.get(PushDevice, phone.id)).welcomed_at is not None
 
 
-async def test_failed_alert_is_retried_then_given_up(tmp_path):
+async def test_refused_alert_is_retried_then_given_up(tmp_path):
     store = NebulaStore(tmp_path / "core.db")
     project = await store.create(Engagement(name="Research"))
     await _phone(store, await _paired(store))
     sender = RecordingSender()
     dispatcher = await _ready(store, sender)
     incident = await _incident(store, project, "flaky")
-    sender.fail_with = ApnsError(500, "InternalServerError")
+    sender.fail_with = ApnsError(400, "BadTopic")
     for _ in range(5):
         await dispatcher.run_pass()
     assert (
@@ -528,5 +528,28 @@ async def test_night_mode_holds_alerts_until_wake_time(tmp_path):
 
     # Still open at wake time: it alerts then.
     await set_asleep(store, "awake")
+    await dispatcher.run_pass()
+    assert len(sender.sent) == 1
+
+
+@pytest.mark.parametrize("incidents", [1, GROUP_THRESHOLD + 2])
+@pytest.mark.parametrize(
+    "outage",
+    [httpx.ConnectError("no network"), ApnsError(503, "ServiceUnavailable")],
+    ids=["no-network", "apple-outage"],
+)
+async def test_alerts_due_during_an_outage_arrive_after_it(tmp_path, incidents, outage):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    await _phone(store, await _paired(store))
+    sender = RecordingSender()
+    dispatcher = await _ready(store, sender)
+    for index in range(incidents):
+        await _incident(store, project, f"waiting-{index}")
+    sender.fail_with = outage
+    for _ in range(5):
+        await dispatcher.run_pass()
+    sender.fail_with = None
+    await dispatcher.run_pass()
     await dispatcher.run_pass()
     assert len(sender.sent) == 1

@@ -12,12 +12,14 @@ from sqlalchemy import (
     ColumnElement,
     Row,
     and_,
+    case,
     delete,
     exists,
     func,
     literal,
     or_,
     select,
+    true,
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -420,6 +422,12 @@ class SearchCursorError(ValueError):
     """The paging cursor a client sent is not one this search issued."""
 
 
+def _escape_like(value: str) -> str:
+    """``value`` for a LIKE pattern that uses a backslash as its escape."""
+
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _decode_search_cursor(cursor: str | None) -> int:
     """Return the page offset a cursor encodes, rejecting anything else.
 
@@ -684,11 +692,14 @@ class FederatedSearch:
                 forms = {word.lower(), word.casefold()}
                 if not word.isascii():
                     forms.add(word)
-                patterns = [func.lower(f"%{form}%") for form in sorted(forms)]
+                # The word is matched literally: "\\", "%" and "_" are LIKE syntax.
+                patterns = [
+                    func.lower(f"%{_escape_like(form)}%") for form in sorted(forms)
+                ]
                 statement = statement.where(
                     or_(
                         *(
-                            func.lower(column).like(pattern)
+                            func.lower(column).like(pattern, escape="\\")
                             for column in (
                                 SearchDocumentRow.label,
                                 SearchDocumentRow.description,
@@ -698,7 +709,35 @@ class FederatedSearch:
                         )
                     )
                 )
-            candidates = list((await session.execute(statement.limit(2000))))
+            # The bound must keep the best matches. Without an order the database
+            # returns any 2,000, which can leave out the item with that exact name.
+            label = func.lower(SearchDocumentRow.label)
+            statement = statement.order_by(
+                case(
+                    (label == func.lower(query), 0),
+                    (
+                        label.like(func.lower(f"{_escape_like(query)}%"), escape="\\"),
+                        1,
+                    ),
+                    (
+                        and_(
+                            true(),
+                            *(
+                                label.like(
+                                    func.lower(f"%{_escape_like(word)}%"), escape="\\"
+                                )
+                                for word in words
+                            ),
+                        ),
+                        2,
+                    ),
+                    else_=3,
+                ),
+                case((SearchDocumentRow.project_id == active_project, 0), else_=1),
+                SearchDocumentRow.updated_at.desc(),
+                SearchDocumentRow.id,
+            ).limit(2000)
+            candidates = list((await session.execute(statement)))
             project_names = {
                 row.id: _text(row.payload.get("name"), 500)
                 for row in (

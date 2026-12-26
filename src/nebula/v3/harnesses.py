@@ -18095,6 +18095,47 @@ class HarnessRuntimeService:
             if item["id"] not in kept
         ]
 
+    async def _retry_skills(
+        self, original: ChatTurn
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        """The skills whose instructions a retry still reads, and what it drops."""
+
+        from .skill_catalog import (
+            SkillSelection,
+            discover_skills,
+            native_skill_roots,
+            snapshot_skill,
+        )
+
+        saved = original.request_snapshot.get("skill_snapshots", [])
+        if not saved:
+            return [], []
+        workspace = await resolve_workspace(
+            self.workspace_resolver, original.engagement_id
+        )
+        catalog = discover_skills(
+            native_skill_roots(
+                workspace,
+                self.provider_subagents.chat.managed_skill_root
+                if self.provider_subagents is not None
+                else None,
+            )
+        )
+        kept: list[dict[str, str]] = []
+        left_out: list[str] = []
+        for item in saved:
+            selection = {"name": item["name"], "path": item["path"]}
+            try:
+                snapshot_skill(SkillSelection.model_validate(selection), catalog)
+            except ValueError:  # diagnostic-expected: the skill was removed or broken since; the retry names it as left out
+                left_out.append(
+                    f"The skill {item['name']!r} is no longer available, so it "
+                    "was not used."
+                )
+            else:
+                kept.append(selection)
+        return kept, left_out
+
     async def _goal_for_retry(self, original: ChatTurn) -> tuple[str | None, str]:
         """The goal a retried turn belongs to, running again if its failure paused it.
 
@@ -18234,7 +18275,8 @@ class HarnessRuntimeService:
                 [],
             )
             hook_ids, missing_hooks = await self._retry_hooks(original_chat_turn)
-            left_out += missing_hooks
+            skills, missing_skills = await self._retry_skills(original_chat_turn)
+            left_out += missing_hooks + missing_skills
             goal_id, lifted_pause = await self._goal_for_retry(original_chat_turn)
             try:
                 _, _, replacement = await self.prepare_chat(
@@ -18288,12 +18330,7 @@ class HarnessRuntimeService:
                     ),
                     goal_id=goal_id,
                     hook_ids=hook_ids,
-                    skill_selections=[
-                        {"name": item["name"], "path": item["path"]}
-                        for item in original_chat_turn.request_snapshot.get(
-                            "skill_snapshots", []
-                        )
-                    ],
+                    skill_selections=skills,
                     allowed_tool_names=original_chat_turn.request_snapshot.get(
                         "allowed_tool_names"
                     ),

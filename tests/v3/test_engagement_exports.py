@@ -1,4 +1,5 @@
 from tests.v3.async_test_support import (
+    AsyncTestClient,
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
@@ -8,6 +9,7 @@ import zipfile
 
 import pytest
 
+from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.domain import (
     ChatSnapshotPart,
@@ -214,3 +216,42 @@ async def test_an_export_whose_folder_cannot_be_created_fails(tmp_path):
         assert ready.status == EngagementExportStatus.READY, ready.error_detail
     finally:
         await service.shutdown()
+
+
+async def test_deleting_a_project_stops_its_export_and_keeps_its_bundle(tmp_path):
+    store, artifacts, engagement, _artifact = await _project(tmp_path)
+    other = await store.create(Engagement(name="Other"))
+    # A helper that never finishes, so one export is still running.
+    exports = EngagementExportService(
+        store=store,
+        artifact_store=artifacts,
+        exports_root=tmp_path / "exports",
+        command=["sleep", "600"],
+    )
+    client = AsyncTestClient(
+        create_app(
+            store,
+            artifact_store=artifacts,
+            auth_token="test-token",
+            engagement_export_service=exports,
+        )
+    )
+    headers = {"Authorization": "Bearer test-token"}
+    for project_id in (engagement.id, other.id):
+        directory = tmp_path / "exports" / project_id
+        directory.mkdir(parents=True)
+        (directory / "saved-1.nebula.zip").write_bytes(b"bundle")
+    await exports.request(engagement.id, include_artifact_files=False)
+    task = next(iter(exports._tasks.values()))
+    archived = await store.update(Engagement, engagement.id, {"status": "archived"})
+
+    deleted = await client.delete(
+        f"/api/v1/engagements/{engagement.id}",
+        headers={**headers, "If-Match": str(archived.revision)},
+    )
+
+    assert deleted.status_code == 204, deleted.text
+    assert task.done() and not exports._tasks
+    for project_id in (engagement.id, other.id):
+        directory = tmp_path / "exports" / project_id
+        assert [path.name for path in directory.iterdir()] == ["saved-1.nebula.zip"]

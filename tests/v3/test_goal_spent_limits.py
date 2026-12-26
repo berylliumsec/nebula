@@ -474,7 +474,8 @@ async def test_retrying_a_goal_turn_respects_what_happened_to_the_goal(tmp_path,
     await runtime.shutdown()
 
 
-async def test_retry_leaves_out_a_removed_lifecycle_hook(tmp_path):
+@pytest.mark.parametrize("removed", ["hook", "skill"])
+async def test_retry_leaves_out_a_removed_hook_or_skill(tmp_path, removed):
     _FailsOnce.failures = 1
     store, runtime, _goals, session, _adapter = await _harness_goal(
         tmp_path, _FailsOnce
@@ -498,7 +499,9 @@ async def test_retry_leaves_out_a_removed_lifecycle_hook(tmp_path):
         {
             "request_snapshot": {
                 **chat_turn.request_snapshot,
-                "hook_snapshots": [{"id": "gone", "name": "Lint"}],
+                f"{removed}_snapshots": [
+                    {"id": "gone", "name": "Lint", "path": "/gone/SKILL.md"}
+                ],
             }
         },
         expected_revision=chat_turn.revision,
