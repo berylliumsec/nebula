@@ -57,6 +57,9 @@ keyring = { version = "3.6.3", default-features = false, features = ["windows-na
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.177"
 
+[dev-dependencies]
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws-lc-rs", "tls12"] }
+
 [profile.release]
 codegen-units = 1
 lto = true

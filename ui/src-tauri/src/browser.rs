@@ -1010,6 +1010,55 @@ fn macos_supports_project_store() -> bool {
     true
 }
 
+/// The website data stores of a Project: the default identity, and every other
+/// identity by the name of its directory under `identity_profiles`.
+#[cfg(any(target_os = "macos", test))]
+fn project_store_identifiers(project_id: &str, identity_profiles: &Path) -> Vec<[u8; 16]> {
+    let mut identifiers = vec![project_key(project_id)];
+    // diagnostic-expected: a Project without further identities has no such directory
+    if let Ok(entries) = fs::read_dir(identity_profiles) {
+        identifiers.extend(entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str().filter(|name| name.len() == 32)?;
+            u128::from_str_radix(name, 16).ok().map(u128::to_be_bytes)
+        }));
+    }
+    identifiers
+}
+
+/// Remove website data stores whose tabs are closed. A store is in use until
+/// WebKit has let go of its last page, so it gets a moment for that.
+#[cfg(target_os = "macos")]
+async fn remove_macos_data_stores(
+    app: &AppHandle,
+    identifiers: Vec<[u8; 16]>,
+) -> Result<(), String> {
+    if !macos_supports_project_store() {
+        // Without Project stores every tab was private and left nothing behind.
+        return Ok(());
+    }
+    let existing = app
+        .fetch_data_store_identifiers()
+        .await
+        .map_err(|error| format!("cannot read the browser storage list: {error}"))?;
+    for identifier in identifiers {
+        if !existing.contains(&identifier) {
+            continue;
+        }
+        let mut attempts = 0;
+        while let Err(error) = app.remove_data_store(identifier).await {
+            attempts += 1;
+            if attempts == 15 {
+                return Err(format!(
+                    "The browser data was not removed because macOS still uses it. Restart Nebula and clear it again. ({error})"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    Ok(())
+}
+
 fn random_id(prefix: &str) -> Result<String, String> {
     let mut bytes = [0_u8; 16];
     random_fill(&mut bytes)
@@ -1265,6 +1314,18 @@ fn close_tab_internal(app: &AppHandle, state: &BrowserState, tab_id: &str) -> Re
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProxyRuleInput {
+    id: String,
+    #[serde(rename = "match")]
+    match_criteria: serde_json::Map<String, serde_json::Value>,
+    action: serde_json::Map<String, serde_json::Value>,
+    priority: i32,
+    expires_at: Option<String>,
+    enabled: bool,
+}
+
 #[tauri::command]
 // Tauri derives this flat named-argument IPC contract; grouping the fields
 // would break the invoke payload shared with the browser interface.
@@ -1285,6 +1346,7 @@ pub(crate) fn browser_create_tab(
     capture_bodies: bool,
     interception_enabled: bool,
     scope: Option<crate::browser_proxy::NativeProxyScopeInput>,
+    rules: Option<Vec<ProxyRuleInput>>,
 ) -> Result<(), String> {
     if !valid_identifier(&tab_id)
         || !valid_identifier(&project_id)
@@ -1359,7 +1421,13 @@ pub(crate) fn browser_create_tab(
             .session_proxies
             .lock()
             .map_err(|_| "Browser state is unavailable.".to_string())?;
-        if let Some(existing) = proxies.get(&session_id) {
+        if let Some(existing) = proxies
+            .get(&session_id)
+            .filter(|existing| existing.is_running())
+        {
+            // The upstream may have changed while no tab was open. The page must
+            // not start on the previous route.
+            existing.configure_route(upstream)?;
             Some(existing.clone())
         } else {
             let created = crate::browser_proxy::start(
@@ -1379,7 +1447,26 @@ pub(crate) fn browser_create_tab(
         None
     };
 
-    // Scope must be compiled before the webview can issue its first request.
+    // Rules and scope must be in force before the first request of the page.
+    if let Some(proxy) = &proxy {
+        for rule in rules.unwrap_or_default() {
+            let id = rule.id.clone();
+            proxy
+                .configure_rule(
+                    rule.id,
+                    rule.match_criteria,
+                    rule.action,
+                    rule.priority,
+                    rule.expires_at,
+                    rule.enabled,
+                )
+                .map_err(|error| {
+                    format!(
+                        "The page was not opened because proxy rule {id} cannot be applied: {error}"
+                    )
+                })?;
+        }
+    }
     // Missing policy remains fail-closed, including for an existing proxy.
     if let Some(proxy) = &proxy {
         match scope {
@@ -1795,6 +1882,32 @@ pub(crate) fn browser_stop_session_proxy(
         proxy.shutdown_now();
     }
     Ok(())
+}
+
+/// Names the running capture proxy of a session, or `None` without one. Rules
+/// and scope applied to one instance are not in force in another.
+#[tauri::command]
+pub(crate) fn browser_session_proxy_instance(
+    state: State<'_, BrowserState>,
+    project_id: String,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    if !valid_identifier(&project_id) || !valid_identifier(&session_id) {
+        return Err("The Project or session identifier is invalid.".to_string());
+    }
+    let owns_project = state
+        .session_projects
+        .lock()
+        .map_err(|_| "Browser state is unavailable.".to_string())?
+        .get(&session_id)
+        .is_some_and(|value| value == &project_id);
+    Ok(state
+        .session_proxies
+        .lock()
+        .map_err(|_| "Browser state is unavailable.".to_string())?
+        .get(&session_id)
+        .filter(|proxy| owns_project && proxy.is_running())
+        .map(|proxy| proxy.instance.to_string()))
 }
 
 #[tauri::command]
@@ -2410,10 +2523,57 @@ pub(crate) fn browser_open_devtools(
     Ok(())
 }
 
+/// Run window work where the event loop runs, so that a closed tab is gone
+/// before the next step touches its storage.
+async fn on_main_thread(
+    app: &AppHandle,
+    work: impl FnOnce(&AppHandle) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = sender.send(work(&handle)); // diagnostic-expected: the interface may be gone by now
+    })
+    .map_err(|error| format!("cannot reach the desktop window: {error}"))?;
+    receiver
+        .await
+        .map_err(|_| "The desktop window did not finish the request.".to_string())?
+}
+
+/// Clear and close every tab of a Project, or only those of one identity.
+fn clear_and_close_tabs(
+    app: &AppHandle,
+    project_id: &str,
+    identity_partition: Option<&str>,
+) -> Result<(), String> {
+    let state = app.state::<BrowserState>();
+    let tabs: Vec<(String, String)> = state
+        .tabs
+        .lock()
+        .map_err(|_| "Browser state is unavailable.".to_string())?
+        .iter()
+        .filter(|(_, tab)| {
+            tab.project_id == project_id
+                && identity_partition.is_none_or(|value| tab.identity_partition == value)
+        })
+        .map(|(id, tab)| (id.clone(), tab.label.clone()))
+        .collect();
+    for (_, label) in &tabs {
+        if let Some(webview) = app.get_webview(label) {
+            webview
+                .clear_all_browsing_data()
+                .map_err(|error| format!("cannot clear browser storage: {error}"))?;
+        }
+    }
+    for (id, _) in tabs {
+        close_tab_internal(app, &state, &id)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub(crate) fn browser_clear_identity_data(
+pub(crate) async fn browser_clear_identity_data(
     app: AppHandle,
-    state: State<'_, BrowserState>,
     project_id: String,
     identity_partition: String,
 ) -> Result<(), String> {
@@ -2423,25 +2583,13 @@ pub(crate) fn browser_clear_identity_data(
     {
         return Err("The Project or identity identifier is invalid.".to_string());
     }
-    let tabs: Vec<String> = state
-        .tabs
-        .lock()
-        .map_err(|_| "Browser state is unavailable.".to_string())?
-        .iter()
-        .filter(|(_, tab)| {
-            tab.project_id == project_id && tab.identity_partition == identity_partition
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in tabs {
-        let label = find_tab(&state, &id, &project_id)?;
-        if let Some(webview) = app.get_webview(&label) {
-            webview
-                .clear_all_browsing_data()
-                .map_err(|error| format!("cannot clear browser identity storage: {error}"))?;
-        }
-        close_tab_internal(&app, &state, &id)?;
-    }
+    let (project, identity) = (project_id.clone(), identity_partition.clone());
+    on_main_thread(&app, move |app| {
+        clear_and_close_tabs(app, &project, Some(&identity))
+    })
+    .await?;
+    #[cfg(target_os = "macos")]
+    remove_macos_data_stores(&app, vec![identity_key(&project_id, &identity_partition)]).await?;
     #[cfg(not(target_os = "macos"))]
     {
         let profile_root = app
@@ -2466,56 +2614,43 @@ pub(crate) fn browser_clear_identity_data(
 }
 
 #[tauri::command]
-pub(crate) fn browser_clear_project_data(
+pub(crate) async fn browser_clear_project_data(
     app: AppHandle,
-    state: State<'_, BrowserState>,
     project_id: String,
 ) -> Result<(), String> {
     if !valid_identifier(&project_id) {
         return Err("The Project identifier is invalid.".to_string());
     }
-    // Clearing a Project profile invalidates every session-owned proxy as well;
-    // otherwise a later tab could inherit a runtime whose identity data was
-    // just removed.
-    stop_project_proxies(&state, &project_id)?;
-    let tabs: Vec<(String, String)> = state
-        .tabs
-        .lock()
-        .map_err(|_| "Browser state is unavailable.".to_string())?
-        .iter()
-        .filter(|(_, tab)| tab.project_id == project_id)
-        .map(|(id, tab)| (id.clone(), tab.label.clone()))
-        .collect();
-    for (_, label) in &tabs {
-        if let Some(webview) = app.get_webview(label) {
-            webview
-                .clear_all_browsing_data()
-                .map_err(|error| format!("cannot clear browser storage: {error}"))?;
-        }
-    }
-    for (id, _) in tabs {
-        close_tab_internal(&app, &state, &id)?;
-    }
-    let profile = app
+    let project = project_id.clone();
+    on_main_thread(&app, move |app| {
+        // Clearing a Project profile invalidates every session-owned proxy as
+        // well; otherwise a later tab could inherit a runtime whose identity
+        // data was just removed.
+        stop_project_proxies(&app.state::<BrowserState>(), &project)?;
+        clear_and_close_tabs(app, &project, None)
+    })
+    .await?;
+    let profile_root = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("cannot locate browser storage: {error}"))?
-        .join("browser-profiles")
-        .join(project_key_hex(&project_id));
-    if profile.exists() {
-        fs::remove_dir_all(profile)
-            .map_err(|error| format!("cannot clear browser storage: {error}"))?;
-    }
-    let identity_profiles = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("cannot locate browser storage: {error}"))?
-        .join("browser-profiles")
+        .join("browser-profiles");
+    let profile = profile_root.join(project_key_hex(&project_id));
+    let identity_profiles = profile_root
         .join("identities")
         .join(project_key_hex(&project_id));
-    if identity_profiles.exists() {
-        fs::remove_dir_all(identity_profiles)
-            .map_err(|error| format!("cannot clear browser identity storage: {error}"))?;
+    // The directories name the stores, so they go only after the stores did.
+    #[cfg(target_os = "macos")]
+    remove_macos_data_stores(
+        &app,
+        project_store_identifiers(&project_id, &identity_profiles),
+    )
+    .await?;
+    for directory in [profile, identity_profiles] {
+        if directory.exists() {
+            fs::remove_dir_all(directory)
+                .map_err(|error| format!("cannot clear browser storage: {error}"))?;
+        }
     }
     Ok(())
 }
@@ -2751,6 +2886,23 @@ pub(crate) fn shutdown(app: &AppHandle) {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn clearing_a_project_finds_the_store_of_every_identity_it_used() {
+        let directory = std::env::temp_dir().join(random_id("identities").expect("name"));
+        let used = "browser-11111111-1111-1111-1111-111111111111";
+        assert_eq!(
+            project_store_identifiers("project", &directory),
+            [project_key("project")]
+        );
+        fs::create_dir_all(directory.join(identity_key_hex("project", used))).expect("profile");
+        fs::create_dir_all(directory.join("not-an-identity")).expect("other directory");
+        assert_eq!(
+            project_store_identifiers("project", &directory),
+            [project_key("project"), identity_key("project", used)]
+        );
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
 
     fn downloading(id: &str, tab_id: &str, url: &str) -> PendingDownload {
         PendingDownload {

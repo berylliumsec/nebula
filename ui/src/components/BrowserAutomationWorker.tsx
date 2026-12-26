@@ -108,6 +108,7 @@ export function BrowserAutomationWorker() {
   const appliedRules = useRef(new Map<string, string>());
   const appliedScopes = useRef(new Map<string, string>());
   const appliedProxyConfigs = useRef(new Map<string, string>());
+  const proxyInstances = useRef(new Map<string, string>());
   const observedLeaseStates = useRef(new Map<string, string>());
   const researchPending = useRef(new Map<string, ResearchEntry>());
   const researchReceipts = useRef(new Map<string, ResearchReceipt>());
@@ -433,6 +434,16 @@ export function BrowserAutomationWorker() {
       );
     });
 
+    /** A native proxy that is gone took its rules, scope and settings with it. */
+    const forgetNativeProxy = (sessionId: string) => {
+      proxyInstances.current.delete(sessionId);
+      appliedScopes.current.delete(sessionId);
+      appliedProxyConfigs.current.delete(sessionId);
+      for (const [ruleId, ruleSignature] of appliedRules.current) {
+        if (ruleSignature.startsWith(`${sessionId}:`)) appliedRules.current.delete(ruleId);
+      }
+    };
+
     const syncNativeSession = async (
       projectId: string,
       session: SecurityBrowserSession,
@@ -440,25 +451,21 @@ export function BrowserAutomationWorker() {
       status: SecurityBrowserAutomationStatus,
     ) => {
       if (!session.proxyEnabled) {
-        appliedScopes.current.delete(session.id);
-        appliedProxyConfigs.current.delete(session.id);
+        forgetNativeProxy(session.id);
         await workbenchBrowser.stopProxy(projectId, session.id).catch(() => {
           // diagnostic-expected: stopping an already-absent native proxy is idempotent cleanup.
           return undefined;
         });
-        for (const [ruleId, ruleSignature] of appliedRules.current) {
-          if (!ruleSignature.startsWith(`${session.id}:`)) continue;
-          const rule = status.rules.find((item) => item.id === ruleId);
-          if (rule) {
-            await workbenchBrowser.applyProxyRule(projectId, session.id, { ...rule, enabled: false }).catch(() => {
-              // diagnostic-expected: a missing native proxy handle is reconciled on the next durable-state poll.
-              return undefined;
-            });
-          }
-          appliedRules.current.delete(ruleId);
-        }
         return;
       }
+      const instance = await workbenchBrowser.proxyInstance(projectId, session.id).catch(() => {
+        // diagnostic-expected: without an answer the settings applied before stay as they are.
+        return proxyInstances.current.get(session.id) ?? "unknown";
+      });
+      if (proxyInstances.current.get(session.id) !== instance) forgetNativeProxy(session.id);
+      // The proxy starts with the first captured tab; the next poll sees it.
+      if (!instance) return;
+      proxyInstances.current.set(session.id, instance);
       const proxySignature = signature({
         enabled: session.upstreamProxyEnabled,
         url: session.upstreamProxyUrl,
@@ -709,7 +716,7 @@ export function BrowserAutomationWorker() {
             // diagnostic-expected: lease revocation cleanup is idempotent when no native proxy handle remains.
             return undefined;
           });
-          appliedScopes.current.delete(lease.sessionId);
+          forgetNativeProxy(lease.sessionId);
         }
       }
       for (const command of status.commands.filter((item) => item.status === "queued")) {

@@ -88,6 +88,7 @@ const SAFE_METADATA_KEYS: &[&str] = &[
     "count",
     "current_revision",
     "decision",
+    "device_id",
     "digest",
     "direction",
     "disk_bytes",
@@ -95,11 +96,14 @@ const SAFE_METADATA_KEYS: &[&str] = &[
     "entity_count",
     "entity_id",
     "entity_type",
+    "exit_code",
     "expected_revision",
     "feature",
+    "finish_reasons",
     "fingerprint",
     "format",
     "health",
+    "hook_id",
     "http_status",
     "image_digest",
     "installed",
@@ -131,6 +135,8 @@ const SAFE_METADATA_KEYS: &[&str] = &[
     "state",
     "status",
     "step",
+    "stream_choices",
+    "stream_frames",
     "target_fingerprint",
     "task_count",
     "timeout_seconds",
@@ -2294,6 +2300,20 @@ mod tests {
         assert!(!safe.contains_key("token"));
         assert!(!safe.contains_key("body"));
         assert!(!safe.contains_key("unknown"));
+    }
+
+    #[test]
+    fn metadata_allowlist_matches_the_one_of_core() {
+        let core = include_str!("../../../src/nebula/v3/diagnostics.py");
+        let (_, list) = core
+            .split_once("_ALLOWED_METADATA_KEYS = frozenset(")
+            .expect("Core allowlist");
+        let (list, _) = list.split_once(')').expect("end of the Core allowlist");
+        let mut expected: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+        let mut actual = SAFE_METADATA_KEYS.to_vec();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     #[test]
