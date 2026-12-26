@@ -1757,6 +1757,46 @@ async def test_codex_turn_controls_use_structured_skill_and_planning_mode(mode: 
     (await scenario())
 
 
+async def test_codex_and_grok_are_told_to_leave_a_mode_they_keep():
+    """Both keep the last mode for the whole thread, so silence means Plan."""
+
+    async def permission(request):
+        future: asyncio.Future[HarnessPermissionDecision] = (
+            asyncio.get_running_loop().create_future()
+        )
+        future.set_result(HarnessPermissionDecision(allowed=True))
+        return PermissionTicket("approval-mode", request.vendor_request_id, future)
+
+    codex_rpc, grok_rpc = FixtureCodexRpc(), FixtureGrokRpc()
+    for connection, model in (
+        (
+            CodexAppServerConnection(
+                codex_rpc,
+                external_session_id="thread-fixture",
+                permission_handler=permission,
+            ),
+            "gpt-test",
+        ),
+        (
+            GrokAcpConnection(
+                grok_rpc,
+                external_session_id="grok-session",
+                permission_handler=permission,
+            ),
+            "grok-build",
+        ),
+    ):
+        connection.leave_mode = True
+        async for _ in connection.run_turn("inspect", model=model):
+            pass
+
+    turn = next(params for method, params in codex_rpc.calls if method == "turn/start")
+    assert turn["collaborationMode"]["mode"] == "default"
+    _validate("v2/TurnStartParams.json", turn)
+    modes = [params for method, params in grok_rpc.calls if method == "session/set_mode"]
+    assert [params["modeId"] for params in modes] == ["default"]
+
+
 async def test_codex_connection_discards_session_resume_replay_before_new_turn():
     async def scenario() -> None:
         rpc = FixtureCodexRpc()

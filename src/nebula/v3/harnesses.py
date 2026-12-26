@@ -3300,6 +3300,8 @@ class CodexAppServerConnection(HarnessConnection):
         cyber_access_program: str | None = None,
     ) -> None:
         self.rpc = rpc
+        # Set by the runtime once this thread was in a mode of its own.
+        self.leave_mode = False
         self.external_session_id = external_session_id
         self.permission_handler = permission_handler
         self.interaction_handler = interaction_handler
@@ -3667,7 +3669,11 @@ class CodexAppServerConnection(HarnessConnection):
             turn_params["effort"] = self.reasoning_effort
         if self.cyber_access_program is not None:
             turn_params["cyberAccessProgram"] = self.cyber_access_program
-        if mode and mode != "default":
+        leaving = self.leave_mode and mode in {None, "", "default"}
+        if leaving:
+            # Codex keeps the last collaboration mode for the whole thread.
+            mode = "default"
+        if mode and (leaving or mode != "default"):
             # App Server calls this a collaboration mode.  It is only sent when
             # the negotiated capability admitted the operator's selection.
             # The advertised default mode uses Codex's own thread default.
@@ -8413,6 +8419,8 @@ class GrokAcpConnection(HarnessConnection):
         load_session: bool = False,
     ) -> None:
         self.rpc = rpc
+        # Set by the runtime once this thread was in a mode of its own.
+        self.leave_mode = False
         self.external_session_id = external_session_id
         self.permission_handler = permission_handler
         self.developer_instructions = developer_instructions
@@ -8551,6 +8559,9 @@ class GrokAcpConnection(HarnessConnection):
             raise HarnessStateError("Grok ACP session already has an active turn")
         await self._finish_stopped_prompt()
         await self._drain_between_turns()
+        if self.leave_mode and not mode:
+            # The ACP session keeps the last mode it was given.
+            mode = "default"
         if mode:
             await self.rpc.request(
                 "session/set_mode",
@@ -14858,6 +14869,24 @@ class HarnessRuntimeService:
                 )
             )
 
+    async def _track_vendor_mode(
+        self, session: HarnessSession, mode: str | None
+    ) -> HarnessSession:
+        """Remember that this vendor thread was put in a mode of its own.
+
+        Codex and Grok keep a mode until told otherwise, also after a restart,
+        so a later turn without one must ask for the default explicitly.
+        """
+
+        if mode in {None, "", "default"} or session.metadata.get("vendor_mode") == mode:
+            return session
+        return await revise_latest(
+            self.store,
+            HarnessSession,
+            session.id,
+            lambda latest: {"metadata": {**latest.metadata, "vendor_mode": mode}},
+        )
+
     async def _mark_instruction_channel(
         self, session_id: str, connection: HarnessConnection
     ) -> None:
@@ -16560,6 +16589,13 @@ class HarnessRuntimeService:
                     turn_options["images"] = [
                         part for part in resolved_content if part["type"] == "image"
                     ]
+                if isinstance(
+                    connection, (CodexAppServerConnection, GrokAcpConnection)
+                ):
+                    session = await self._track_vendor_mode(
+                        session, turn_options.get("mode")
+                    )
+                    connection.leave_mode = bool(session.metadata.get("vendor_mode"))
                 command = (
                     _chat_harness_command(turn)
                     if isinstance(
@@ -18015,6 +18051,23 @@ class HarnessRuntimeService:
                 if saved["backend"] == ChatBackend.HARNESS.value:
                     retry_profile_id = saved["profile_id"]
                     retry_model = saved["model"]
+            if original.metadata.get("harness_skill"):
+                await self.refresh_available_skills(
+                    engagement_id=original.engagement_id,
+                    profile_id=retry_profile_id,
+                    force_reload=False,
+                )
+            attachments: list[dict[str, Any]] = next(
+                (
+                    message.metadata.get("context_attachments") or []
+                    for message in await self._chat_messages(
+                        original.engagement_id, chat.id, include_replaced=True
+                    )
+                    if message.role == ChatRole.USER
+                    and message.metadata.get("harness_turn_id") == original.id
+                ),
+                [],
+            )
             _, _, replacement = await self.prepare_chat(
                 engagement_id=original.engagement_id,
                 profile_id=retry_profile_id,
@@ -18082,6 +18135,23 @@ class HarnessRuntimeService:
                 ssh_environment_ids=ssh_selection,
                 control_assistant=chat.metadata.get("control_assistant") is True,
                 planning_enabled=True if blocked_plan is not None else None,
+                harness_mode=original.metadata.get("harness_mode"),
+                harness_skill=(
+                    HarnessSkillInvocation.model_validate(
+                        original.metadata["harness_skill"]
+                    )
+                    if original.metadata.get("harness_skill")
+                    else None
+                ),
+                max_tool_calls=original_chat_turn.max_tool_calls,
+                max_artifact_queries=original_chat_turn.max_artifact_queries,
+                context_attachments=attachments,
+                runtime_context=(
+                    "\n\nNebula-selected context:\n"
+                    + json.dumps(attachments, ensure_ascii=False)
+                    if attachments
+                    else None
+                ),
             )
             replacement = await self.store.update(
                 HarnessTurn,

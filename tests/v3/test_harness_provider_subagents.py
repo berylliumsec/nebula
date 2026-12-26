@@ -26,6 +26,7 @@ from nebula.v3.domain import (
     ChatSubagentMessageStatus,
     ChatSubagentStatus,
     ChatTurn,
+    ChatTurnStatus,
     Engagement,
     HarnessKind,
     HarnessCapabilities,
@@ -289,8 +290,9 @@ async def _setup(
 SETTING = {"provider_profile_id": "provider", "model": "model-a"}
 
 
+@pytest.mark.parametrize("butler", [False, True])
 async def test_harness_delegates_to_harness_and_reuses_child_for_another_round(
-    tmp_path,
+    tmp_path, butler: bool
 ):
     async def scenario() -> None:
         store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
@@ -323,8 +325,16 @@ async def test_harness_delegates_to_harness_and_reuses_child_for_another_round(
             return "The child completed both rounds."
 
         adapter.script = script
-        parent, _, turn = await _prepare(
-            runtime, project, harness, "Delegate the work.", setting=setting
+        parent, _, turn = await runtime.prepare_chat(
+            engagement_id=project.id,
+            profile_id=harness.id,
+            model="gpt-test",
+            prompt="Delegate the work.",
+            chat_session_id=None,
+            harness_session_id=None,
+            mcp_server_ids=[],
+            provider_subagent=setting,
+            control_assistant=butler,
         )
         await (await runtime.start_chat_turn(turn.id))
         assert (
@@ -653,6 +663,106 @@ async def test_harness_mission_supervisor_uses_chat_gateway_and_records_child(tm
         await chat.shutdown()
 
     (await scenario())
+
+
+@pytest.mark.parametrize("operator_message", ["still being answered", "other model"])
+async def test_mission_finishes_after_the_operator_writes_in_its_supervisor_chat(
+    tmp_path, operator_message: str
+):
+    store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+    child_provider = chat.provider_factory(await store.get(ProviderProfile, "provider"))
+    child_provider.answers = ["Route count complete."]
+    child_provider.gate = asyncio.Event()
+    answer = asyncio.Event()
+    prompts: list[str] = []
+
+    async def script(connection: ScriptedConnection, prompt: str) -> str:
+        prompts.append(prompt)
+        if "All delegated work has settled" in prompt:
+            return "Final Mission result."
+        if "How is it going?" in prompt:
+            await answer.wait()
+            return "The count is still running."
+        _payload(
+            await connection.call(
+                "subagent.start",
+                task="Count routes",
+                name="Counter",
+                capabilities={"tool_names": []},
+            )
+        )
+        return "Started a subagent."
+
+    adapter.script = script
+    service = DelegatedMissionService(store, chat, runtime)
+    run = await service.start(
+        engagement_id=project.id,
+        name="Harness route review",
+        objective="Review routes",
+        backend=RunBackend.HARNESS,
+        provider_id=None,
+        harness_profile_id=harness.id,
+        harness_session_id=None,
+        model=harness.default_model,
+        subagent_provider_id="provider",
+        subagent_model="model-a",
+        mcp_server_ids=[],
+        stages=[],
+        budget=RunBudget(max_concurrency=2),
+        tools_enabled=False,
+        allow_cloud_tool_results=False,
+    )
+    await _until_saved(
+        store,
+        ChatTurn,
+        run.metadata["supervisor_chat_turn_id"],
+        lambda saved: saved.status == ChatTurnStatus.COMPLETE,
+    )
+    changed = operator_message == "other model"
+    _, _, asked = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model="gpt-other" if changed else "gpt-test",
+        prompt="How is it going?",
+        chat_session_id=run.metadata["supervisor_chat_session_id"],
+        harness_session_id=None,
+        mcp_server_ids=[],
+        provider_subagent=SETTING,
+    )
+    await runtime.start_chat_turn(asked.id)
+    if changed:
+        answer.set()
+        await _until_saved(
+            store,
+            ChatTurn,
+            asked.chat_turn_id,
+            lambda saved: saved.status == ChatTurnStatus.COMPLETE,
+        )
+    child_provider.gate.set()
+    if not changed:
+        await _until_saved(
+            store,
+            ChatSubagent,
+            (await store.list_entities(ChatSubagent))[0].id,
+            lambda saved: saved.status == ChatSubagentStatus.COMPLETED,
+        )
+        # Longer than the Mission's own polling interval.
+        await asyncio.sleep(0.6)
+        assert (await store.get(type(run), run.id)).status == RunStatus.RUNNING
+        answer.set()
+    await _until_saved(
+        store,
+        type(run),
+        run.id,
+        lambda saved: saved.status not in {RunStatus.RUNNING, RunStatus.QUEUED},
+        timeout=10,
+    )
+    final = await store.get(type(run), run.id)
+    assert final.status == RunStatus.COMPLETE, final.metadata.get("final_summary")
+    assert final.metadata["final_summary"] == "Final Mission result."
+    await service.shutdown()
+    await runtime.shutdown()
+    await chat.shutdown()
 
 
 async def test_harness_supervisor_can_narrow_one_child_capability_set(tmp_path):

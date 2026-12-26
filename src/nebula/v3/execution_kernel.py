@@ -11942,7 +11942,9 @@ def create_execution_kernel(
             ) or service.ended_turn_stream_readable(
                 (await store.get(ChatTurn, turn_id))
             )
-            prepared = None if running else (await service.prepare_resume(turn_id))
+            prepared = (
+                None if running else (await service.prepare_operator_resume(turn_id))
+            )
             if command_id is not None:
                 turn = await store.get(ChatTurn, turn_id)
                 async with store.database.session() as binding_session:

@@ -4815,6 +4815,93 @@ async def test_linked_retry_refreshes_current_browser_binding(
     (await scenario())
 
 
+async def test_linked_retry_keeps_mode_skill_context_and_limits(tmp_path, monkeypatch):
+    store, engagement, profile, _, _, runtime = await _runtime(tmp_path)
+    await store.update(
+        HarnessProfile,
+        profile.id,
+        {
+            "capabilities": profile.capabilities.model_copy(
+                update={
+                    "modes": ["default", "plan"],
+                    "planning_mode": True,
+                    "skill_invocation": True,
+                }
+            ),
+            "native_capabilities": HarnessNativeCapabilities(skills=True),
+        },
+        expected_revision=profile.revision,
+    )
+
+    async def skills(**_):
+        return [SimpleNamespace(name="review", path="/s/review")]
+
+    async def drive(_):
+        pass
+
+    monkeypatch.setattr(runtime, "available_skills", skills)
+    monkeypatch.setattr(runtime, "_drive_chat_turn", drive)
+    attachments = [{"source_kind": "selection", "text": "SELECTED-EVIDENCE"}]
+    _, owner, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Explain this",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        harness_mode="plan",
+        harness_skill=HarnessSkillInvocation(name="review", path="/s/review"),
+        context_attachments=attachments,
+        runtime_context="\n\nNebula-selected context:\n" + json.dumps(attachments),
+        max_tool_calls=3,
+        max_artifact_queries=2,
+    )
+    for kind, item, status in (
+        (HarnessTurn, turn, HarnessTurnStatus.CANCELLED),
+        (ChatTurn, owner, ChatTurnStatus.CANCELLED),
+    ):
+        await store.update(
+            kind, item.id, {"status": status}, expected_revision=item.revision
+        )
+
+    replacement = await runtime.retry_turn(turn.id)
+    await runtime._chat_turn_tasks[replacement.id]
+
+    retried = await store.get(HarnessTurn, replacement.id)
+    assert retried.metadata["harness_mode"] == "plan"
+    assert retried.metadata["harness_skill"]["name"] == "review"
+    assert "SELECTED-EVIDENCE" in retried.prompt
+    retried_owner = await store.get(ChatTurn, retried.chat_turn_id)
+    assert retried_owner.max_tool_calls == 3
+    assert retried_owner.max_artifact_queries == 2
+    await runtime.shutdown()
+
+
+async def test_a_vendor_thread_that_was_in_plan_mode_is_told_to_leave_it(tmp_path):
+    store, engagement, profile, _, _, runtime = await _runtime(tmp_path)
+    _, _, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Plan it",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+    )
+    session = await store.get(HarnessSession, turn.harness_session_id)
+    for mode in (None, "", "default"):
+        session = await runtime._track_vendor_mode(session, mode)
+        assert not session.metadata.get("vendor_mode")
+    await runtime._track_vendor_mode(session, "plan")
+    # Read back: a new connection after a restart has only the saved session.
+    saved = await store.get(HarnessSession, session.id)
+    assert saved.metadata["vendor_mode"] == "plan"
+    saved = await runtime._track_vendor_mode(saved, None)
+    assert saved.metadata["vendor_mode"] == "plan"
+    await runtime.shutdown()
+
+
 async def test_browser_gateway_rechecks_conversation_binding_before_execution(
     tmp_path, monkeypatch
 ):
