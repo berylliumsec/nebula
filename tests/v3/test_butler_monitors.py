@@ -26,6 +26,7 @@ from nebula.v3.domain import (
     ChatSession,
     Engagement,
 )
+from nebula.v3.deployment_protocol import BUTLER_HOME_PROJECT
 from nebula.v3.storage import NebulaStore
 
 
@@ -1488,3 +1489,71 @@ async def test_active_monitor_stays_listed_behind_many_ended_ones(tmp_path):
     assert [row.id for row in await monitors.thread_monitors("butler")] == [active.id]
     every = await monitors.thread_monitors("butler", include_ended=True)
     assert len(every) == 101 and every[-1].id == active.id
+
+
+async def test_a_deleted_project_ends_its_monitor_and_frees_the_threads_others(
+    tmp_path,
+):
+    store, _monitors, _queue, goal = await setup_monitors(tmp_path)
+    profile_id = (await store.get(ChatSession, "butler")).provider_profile_id
+    await store.create(Engagement(id="gone", name="Gone"))
+    home = await store.create(
+        ChatSession(
+            id="home-thread",
+            engagement_id="gone",
+            provider_profile_id=profile_id,
+            model="model-a",
+            title="Home",
+            metadata={"control_assistant": True},
+        )
+    )
+    # Butler's home threads outlive the project they are about.
+    home = home.model_copy(
+        update={
+            "engagement_id": BUTLER_HOME_PROJECT,
+            "metadata": {**home.metadata, "butler_focus_project": "gone"},
+        }
+    )
+    monitors = ButlerMonitorService(store, None)
+    watching = [
+        await store.create(
+            ButlerMonitor(
+                engagement_id="p",
+                session_id="butler",
+                target_kind=kind,
+                target_project_id=project,
+                target_goal_id=target,
+                target_label="target",
+                project_label="project",
+                instruction="Watch",
+                seen_through=utc_now(),
+                goal_marks={goal.id: await monitors._mark(goal)} if target else {},
+                wake_on=["step"],
+            )
+        )
+        for kind, project, target in (("project", "gone", None), ("goal", "p", goal.id))
+    ]
+    archived = await store.update(Engagement, "gone", {"status": "archived"})
+    await store.delete_archived_engagement("gone", expected_revision=archived.revision)
+    await bump(store, goal.id, active_plan_index=1)
+
+    async def thread(model, entity_id):
+        return (
+            home
+            if entity_id == "butler" and model is ChatSession
+            else await get(model, entity_id)
+        )
+
+    get, woken = store.get, []
+    store.get = thread
+    monitors.queue = object()
+
+    async def enqueue(_session, _key, changed):
+        woken.extend(monitor.id for monitor, _activity in changed)
+
+    monitors._enqueue = enqueue
+    assert await monitors.tick() == 1
+    assert woken == [watching[1].id]
+    ended = await get(ButlerMonitor, watching[0].id)
+    assert ended.status == "target_ended"
+    assert ended.last_note == "The watched project was deleted."

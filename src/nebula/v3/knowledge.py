@@ -301,6 +301,8 @@ _EXTENSION_FORMATS: dict[str, tuple[str, str]] = {
 # Container formats have their own parsers; every other format is decoded text.
 _BINARY_SOURCE_TYPES = frozenset({"pdf", "docx", "xlsx"})
 
+_CHARSET = re.compile(rb"charset\s*=\s*[\"']?\s*([a-zA-Z0-9_.:-]+)", re.IGNORECASE)
+
 _MEDIA_FORMATS: dict[str, tuple[str, str]] = {
     "text/plain": ("text", "text/plain"),
     "text/markdown": ("markdown", "text/markdown"),
@@ -553,12 +555,13 @@ def fetch_url_document(url: str) -> FetchedUrlDocument:
 
     deadline = time.monotonic() + MAX_SOURCE_FETCH_SECONDS
     resource = _fetch_url_resource(url, max_bytes=MAX_DOCUMENT_BYTES, deadline=deadline)
-    filename = _url_filename(
-        _validate_source_url(resource.source_url), resource.media_type
+    filename = _served_filename(
+        _url_filename(_validate_source_url(resource.source_url), resource.media_type),
+        resource.media_type,
     )
     if _is_html_media_type(resource.media_type, filename):
         rendered = _render_html_snapshot(
-            resource.data,
+            _as_utf8(resource.data, resource.media_type, markup=True),
             base_url=resource.source_url,
             deadline=deadline,
         )
@@ -570,11 +573,72 @@ def fetch_url_document(url: str) -> FetchedUrlDocument:
             capture_method="playwright",
         )
     return FetchedUrlDocument(
-        data=resource.data,
+        data=_as_utf8(resource.data, resource.media_type),
         filename=filename,
         media_type=resource.media_type,
         source_url=resource.source_url,
     )
+
+
+def _served_filename(filename: str, media_type: str | None) -> str:
+    """Name a fetched document for the format the server says it is.
+
+    A page can live at any address: a code host shows ``README.md`` as an HTML
+    page, and ``index.php`` serves one. ``text/plain`` only says "text", so the
+    address still names the format there.
+    """
+
+    served = (media_type or "").partition(";")[0].strip().lower()
+    named = _EXTENSION_FORMATS.get(Path(filename).suffix.lower())
+    actual = _MEDIA_FORMATS.get(served)
+    if (
+        named is None
+        or actual is None
+        or named[0] == actual[0]
+        or (served == "text/plain" and named[0] not in _BINARY_SOURCE_TYPES)
+    ):
+        return filename
+    extension = next(
+        suffix for suffix, known in _EXTENSION_FORMATS.items() if known[0] == actual[0]
+    )
+    return f"{filename[: 255 - len(extension)]}{extension}"
+
+
+def _as_utf8(data: bytes, media_type: str | None, *, markup: bool = False) -> bytes:
+    """Re-encode text a server sent in the older character set it names.
+
+    The set comes from the Content-Type header or, for a page, its own
+    ``<meta>``. Anything that is already UTF-8, carries a byte-order mark, or
+    names no usable set is returned as it came.
+    """
+
+    base = (media_type or "").partition(";")[0].strip().lower()
+    known = _MEDIA_FORMATS.get(base)
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace").encode() if markup else data
+    if known is not None and known[0] in _BINARY_SOURCE_TYPES:
+        return data
+    try:
+        data.decode("utf-8")
+        return data
+    except UnicodeDecodeError:
+        # diagnostic-expected: the declared character set decides just below.
+        pass
+    declared = _CHARSET.search((media_type or "").encode("latin-1", "replace"))
+    if declared is None and markup:
+        declared = _CHARSET.search(data[:4096])
+    if declared is None:
+        return data
+    charset = declared.group(1).decode("ascii").lower()
+    # Browsers read these labels as the Windows superset, and so do servers.
+    charset = {"iso-8859-1": "cp1252", "latin1": "cp1252", "us-ascii": "cp1252"}.get(
+        charset, charset
+    )
+    try:
+        return data.decode(charset, errors="replace").encode("utf-8")
+    except (LookupError, ValueError):
+        # diagnostic-expected: an unknown set leaves the bytes to the UTF-8 rules.
+        return data
 
 
 def _check_fetch_deadline(deadline: float) -> None:
@@ -751,8 +815,12 @@ def _render_html_snapshot(
                 body=resource.data,
                 content_type=resource.media_type or "application/octet-stream",
             )
-        except KnowledgeIngestionError as exc:  # diagnostic-expected: deferred re-raise
+        except DocumentTooLargeError as exc:  # diagnostic-expected: deferred re-raise
             blocked_error.append(exc)
+            route.abort("blockedbyclient")
+        except KnowledgeIngestionError:
+            # diagnostic-expected: a page goes on without a script or style it
+            # cannot load, as in any browser; the resource stays blocked.
             route.abort("blockedbyclient")
 
     try:
@@ -803,6 +871,8 @@ def _render_html_snapshot(
                     page.wait_for_timeout(RENDER_SETTLE_MILLISECONDS)
                     if blocked_error:
                         raise blocked_error[0]
+                    if deadline is not None:
+                        _check_fetch_deadline(deadline)
                     title = page.title().strip()
                     visible_text = page.locator("body").inner_text().strip()
                 finally:
