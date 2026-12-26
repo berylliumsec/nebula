@@ -230,4 +230,30 @@ describe("KnowledgePage background indexing", () => {
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(workspace.retryResource.mock.calls).toEqual([["sources"], ["sources"]]);
   });
+
+  it("takes another file while Core still indexes the first, and shows the saved source", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    workspace.api.getKnowledgeIndexStatus.mockResolvedValue({ state: "ready", downloadedBytes: 0, totalBytes: 0 });
+    workspace.knowledgeSources = [];
+    workspace.retryResource.mockReset().mockImplementation(async () => {
+      workspace.knowledgeSources = [{ ...handbook, status: "indexing" }];
+    });
+    const answers: ((source: KnowledgeSource) => void)[] = [];
+    workspace.ingestKnowledgeSource.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+    renderPage();
+    const input = screen.getByLabelText("Choose knowledge source");
+    await user.upload(input, new File(["one"], "one.txt", { type: "text/plain" }));
+    expect(screen.getByText("Indexing one.txt…")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(screen.getByText("indexing")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Upload file" })).toBeEnabled();
+    await user.upload(input, new File(["two"], "two.txt", { type: "text/plain" }));
+    expect(screen.getByText("Indexing one.txt and 1 more…")).toBeVisible();
+    await waitFor(() => expect(answers).toHaveLength(2));
+    await act(async () => answers[0]({ ...handbook, name: "one.txt", status: "ready" }));
+    expect(await screen.findByText("Indexing two.txt…")).toBeVisible();
+    await act(async () => answers[1]({ ...handbook, name: "two.txt", status: "ready" }));
+    expect(await screen.findByText("two.txt is ready for cited retrieval.")).toBeVisible();
+  });
 });

@@ -13,3 +13,9 @@ function applePlatform(): boolean {
 export function sendNowShortcutLabel(): string {
   return applePlatform() ? "⌘↵" : "Ctrl+↵";
 }
+
+/** The hint in a composer whose message waits for the running response. A touch screen has no keys to name. */
+export function queuedDraftPlaceholder(what: "follow-up" | "reply" | "message"): string {
+  if (typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(pointer: coarse)").matches) return `Queue a ${what}…`;
+  return `Queue a ${what}, or ${sendNowShortcutLabel()} to send it now…`;
+}

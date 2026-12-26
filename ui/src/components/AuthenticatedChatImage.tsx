@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import type { ApiClient } from "../api/client";
+import { readWhenProjectReady } from "../api/projectRuntime";
 import type { ChatContentBlock } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
 
@@ -14,7 +15,7 @@ export function AuthenticatedChatImage({ api, block, className = "chat-content-i
     if (!previewArtifactId) return;
     const controller = new AbortController();
     let objectUrl: string | undefined;
-    void api.fetchChatImagePreview(previewArtifactId, controller.signal).then((blob) => {
+    void readWhenProjectReady(api.projectRuntime, () => api.fetchChatImagePreview(previewArtifactId, controller.signal), controller.signal).then((blob) => {
       objectUrl = URL.createObjectURL(blob);
       setUrl(objectUrl);
     }).catch((error) => {
