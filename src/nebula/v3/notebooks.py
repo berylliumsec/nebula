@@ -1302,6 +1302,15 @@ class NotebookService:
             return [str(python), str(worker_script)]
         prior = self._sessions.get(engagement_id)
         if prior is not None and prior[1] != policy.revision:
+            # The project's kernels share this container.
+            if any(
+                key[0] == engagement_id and worker.active_run
+                for key, worker in self.workers.items()
+            ):
+                raise NotebookConflict(
+                    "Project settings changed while a cell runs in another "
+                    "notebook; wait for it or interrupt it, then run this cell"
+                )
             await self.automation_runtime.close_session(prior[0])
             self._sessions.pop(engagement_id, None)
         info = await self.automation_runtime.runtime_info(engagement_id=engagement_id)
