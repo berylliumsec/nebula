@@ -12,9 +12,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
 from nebula.v3.chat import ChatConfigurationError, ChatPrivacyError, ChatService
 from nebula.v3.credentials import CredentialStore
+from nebula.v3.database import OperationEventRow
 from nebula.v3.mission_delegation import DelegatedMissionService
 from nebula.v3.domain import (
     ChatBackend,
@@ -1976,6 +1978,66 @@ async def _mission_end(store, run_id: str) -> tuple[AgentRun, dict[str, TaskStat
         await store.get(AgentRun, run_id),
         {task.specialist_role: task.status for task in tasks},
     )
+
+
+@pytest.mark.parametrize("tool", ["subagent.start", "subagent.message"])
+async def test_the_final_turn_of_a_mission_starts_no_subagent_work(tmp_path, tool):
+    (
+        store,
+        chat,
+        adapter,
+        runtime,
+        service,
+        child,
+        run,
+    ) = await _mission_waiting_for_its_subagent(tmp_path)
+    (record,) = await store.list_entities(ChatSubagent)
+    refusals: list[dict] = []
+
+    async def script(connection: ScriptedConnection, prompt: str) -> str:
+        assert "All delegated work has settled" in prompt
+        child.answers = ["Never reported."]
+        arguments = (
+            {"task": "Verify", "name": "Verifier", "capabilities": {"tool_names": []}}
+            if tool == "subagent.start"
+            else {"subagent_id": record.id, "message": "Verify it"}
+        )
+        result = await connection.call(tool, **arguments)
+        assert result["isError"] is True
+        refusals.append(result["structuredContent"])
+        return "Final Mission result."
+
+    adapter.script = script
+    for connection in adapter.connections:
+        connection.script = script
+    child.gate.set()
+    final, tasks = await _mission_end(store, run.id)
+
+    assert final.status == RunStatus.COMPLETE, final.metadata
+    (refused,) = refusals
+    assert refused["error_code"] == "subagents.final_turn"
+    assert "final turn" in refused["problem"]
+    assert refused["side_effects"] == "none"
+    # Refused by design, so Butler has nothing to recover.
+    async with store.database.session() as session:
+        assert not (
+            await session.scalars(
+                select(OperationEventRow.id).where(
+                    OperationEventRow.event_type == "agent.subagent_start_failed"
+                )
+            )
+        ).all()
+    assert tasks == {
+        "supervisor": TaskStatus.COMPLETE,
+        "subagent": TaskStatus.COMPLETE,
+    }
+    assert len(await store.list_entities(ChatSubagent)) == 1
+    # The chat keeps its setting: the operator may delegate again in it.
+    session_id = run.metadata["supervisor_chat_session_id"]
+    session = await store.get(ChatSession, session_id)
+    assert session.metadata["provider_subagent"]["model"] == "model-a"
+    for part in (service, chat, runtime):
+        await part.shutdown()
 
 
 async def _restart_core(tmp_path, store, adapter, child):

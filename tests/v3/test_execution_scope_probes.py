@@ -5,6 +5,7 @@ import pytest
 from nebula.v3.action_registry import ActionRegistry
 from nebula.v3.database import SearchDocumentRow
 from nebula.v3.domain import (
+    ChatGoal,
     ChatSession,
     CommandExecution,
     Engagement,
@@ -116,3 +117,59 @@ async def test_butler_search_hides_private_and_foreign_chats_in_a_worker(executi
             assert await found(runtime) == ["chat-visible"]
         async with control.database.session() as session:
             await session.delete(await session.get(SearchDocumentRow, "probe"))
+
+
+async def test_a_worker_frees_only_its_own_orphaned_child_goals(execution):
+    control, runtime, _, lease = execution
+    for project in ("mine", "other"):
+        await control.create(
+            ChatSession(
+                id=f"child-chat-{project}",
+                engagement_id=project,
+                title="Child",
+                model="inert",
+                provider_profile_id="provider",
+                parent_session_id="deleted-chat",
+            )
+        )
+        await control.create(
+            ChatGoal(
+                id=f"orphan-{project}",
+                engagement_id=project,
+                session_id=f"child-chat-{project}",
+                objective="Inert fixture",
+                completion_criteria=["Done"],
+                parent_goal_id="deleted-goal",
+            )
+        )
+
+    with execution_context(lease):
+        assert await runtime.free_orphaned_child_goals() == ["orphan-mine"]
+        # Deleting a parent frees its children on the same connection.
+        await runtime.create(
+            ChatSession(
+                id="parent-chat",
+                engagement_id="mine",
+                title="Parent",
+                model="inert",
+                provider_profile_id="provider",
+            )
+        )
+        await runtime.create(
+            ChatGoal(
+                id="parent-goal",
+                engagement_id="mine",
+                session_id="parent-chat",
+                objective="Inert fixture",
+                completion_criteria=["Done"],
+                status="cancelled",
+            )
+        )
+        await runtime.update(ChatGoal, "orphan-mine", {"parent_goal_id": "parent-goal"})
+        await runtime.delete_chat_session("parent-chat")
+
+    freed = await control.get(ChatGoal, "orphan-mine")
+    assert freed.parent_goal_id is None
+    assert (await control.get(ChatSession, freed.session_id)).parent_session_id is None
+    other = await control.get(ChatGoal, "orphan-other")
+    assert other.parent_goal_id == "deleted-goal"

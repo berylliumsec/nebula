@@ -1008,9 +1008,18 @@ async def test_provider_mission_supervisor_creates_child_and_records_result(
         tasks = await store.find_entities(Task, {"run_id": run.id})
         assert {task.title for task in tasks} == {"Mission supervisor", "Routes"}
         assert {task.status for task in tasks} == {TaskStatus.COMPLETE}
-        # The last turn has the first one's tools, and the chat its settings.
-        first, last = provider.parent_requests[0], provider.parent_requests[-1]
-        assert {tool.name for tool in last.tools} == {tool.name for tool in first.tools}
+        # The last turn ends the Mission, so it can start no work: a message to a
+        # finished subagent is another round. Otherwise it has the first one's
+        # tools, the same in each of its requests, and the chat its settings.
+        first = provider.parent_requests[0]
+        *_, routing, last = provider.parent_requests
+        assert {tool.name for tool in first.tools} - {
+            tool.name for tool in last.tools
+        } == {"start_subagent", "message_subagent"}
+        assert {tool.name for tool in routing.tools} == {
+            tool.name for tool in last.tools
+        }
+        assert "start_subagent delegates" not in (routing.instructions or "")
         session = await store.get(
             ChatSession, run.metadata["supervisor_chat_session_id"]
         )

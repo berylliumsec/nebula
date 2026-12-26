@@ -171,6 +171,7 @@ from .chat_subagents import (
     SUBAGENT_EFFORT_DESCRIPTION,
     SUBAGENT_TIER_DESCRIPTION,
     SUBAGENT_TIERS,
+    SUBAGENTS_CLOSED_KEY,
     SubagentService,
     harness_subagent_instructions,
     subagent_capabilities_schema,
@@ -13651,6 +13652,7 @@ class HarnessRuntimeService:
         butler_initiated: bool = False,
         butler_recovery_case_id: str | None = None,
         client_surface: str = "browser",
+        subagents_closed: bool = False,
     ) -> tuple[ChatSession, ChatTurn, HarnessTurn]:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -14682,6 +14684,7 @@ class HarnessRuntimeService:
                 "knowledge_enabled": knowledge_access,
                 "cloud_knowledge_confirmed": allow_cloud_knowledge,
                 "provider_subagent": subagent_setting,
+                **({SUBAGENTS_CLOSED_KEY: True} if subagents_closed else {}),
                 "allow_agent_messaging": allow_agent_messaging,
                 "planning_enabled": planning_enabled,
                 "plan_behavior": "advisory",

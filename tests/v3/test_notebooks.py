@@ -764,6 +764,56 @@ async def test_queued_interrupt_during_kernel_start_remains_interrupted(tmp_path
     (await scenario())
 
 
+async def test_a_failed_read_ends_the_cell_and_the_queue_goes_on(tmp_path, monkeypatch):
+    store, project, notebooks = await _project(tmp_path)
+    policy = AutomationProjectPolicy(
+        engagement_id=project.id,
+        execution_mode="host",
+        host_access_acknowledged=True,
+    )
+    notebooks.automation_runtime = type(
+        "Runtime", (), {"project_policy": _policy_returning(policy)}
+    )()
+
+    class Worker:
+        async def execute(self, _run_id, _source):
+            return "succeeded"
+
+    async def worker(*_args):
+        return Worker()
+
+    notebooks._worker = worker
+    created = await notebooks.create(project.id, "read.ipynb")
+    saved = await notebooks.upsert_cell(
+        project.id,
+        "read.ipynb",
+        cell_id=None,
+        source="print(1)",
+        expected_revision=created["revision"],
+        expected_source_hash=None,
+    )
+    get, failed = store.get, []
+
+    async def flaky(model, *args, **kwargs):
+        if model is NotebookRun and not failed:
+            failed.append(True)
+            raise OSError("synthetic outage")
+        return await get(model, *args, **kwargs)
+
+    monkeypatch.setattr(store, "get", flaky)
+    runs = [
+        await notebooks.start_run(project.id, "read.ipynb", saved["cell_id"])
+        for _ in range(2)
+    ]
+    for run in runs:
+        await asyncio.wait_for(notebooks._run_done[run.id].wait(), timeout=5)
+    assert [(await get(NotebookRun, run.id)).status for run in runs] == [
+        "failed",
+        "succeeded",
+    ]
+    assert await notebooks.active_runs(project.id) == []
+
+
 async def test_bundled_runtime_restages_when_only_the_worker_changes(tmp_path):
     _, _, notebooks = await _project(tmp_path)
     resource = tmp_path / "bundled-runtime"

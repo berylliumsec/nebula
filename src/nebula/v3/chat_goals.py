@@ -1532,9 +1532,12 @@ class ChatGoalService:
         # side rolls the whole stop back instead of leaving children changed
         # under an unchanged parent.
         for attempt in range(1, REVISE_ATTEMPTS + 1):
-            children = (
-                (await self.list_children(session_id)) if propagate is not None else []
-            )
+            if propagate == ChatGoalStatus.CANCELLED:
+                children = await self._descendants(goal)
+            elif propagate is not None:
+                children = await self.list_children(session_id)
+            else:
+                children = []
             try:
                 async with self.store.transaction() as transaction:
                     updated = await transaction.update(
@@ -2252,6 +2255,20 @@ class ChatGoalService:
             engagement_id=parent.engagement_id,
         )
 
+    async def _descendants(self, goal: ChatGoal) -> list[ChatGoal]:
+        """Every goal started under ``goal``, level by level."""
+
+        found: dict[str, ChatGoal] = {}
+        level = [goal.id]
+        while level:
+            children = await self.store.find_entities(
+                ChatGoal, {"parent_goal_id": level}, engagement_id=goal.engagement_id
+            )
+            fresh = [item for item in children if item.id not in {goal.id, *found}]
+            found.update((item.id, item) for item in fresh)
+            level = [item.id for item in fresh]
+        return list(found.values())
+
     async def _propagate_parent_stop(
         self,
         transaction: StoreTransaction,
@@ -2308,6 +2325,18 @@ class ChatGoalService:
                             "Parent goal paused; child work is paused."
                             if status == ChatGoalStatus.PAUSED
                             else child.blocked_reason
+                        ),
+                        # As for a goal cancelled itself: a response still
+                        # running for the child stops at its next step. A
+                        # paused child's response keeps its claim and ends.
+                        **(
+                            {
+                                "execution_owner_id": None,
+                                "execution_claim_id": None,
+                                "execution_claimed_at": None,
+                            }
+                            if status == ChatGoalStatus.CANCELLED
+                            else {}
                         ),
                         **(
                             {

@@ -4,6 +4,8 @@ from tests.v3.async_test_support import (
 )
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -17,6 +19,7 @@ import nebula.v3.chat_goals as chat_goals_module
 from nebula.v3.chat import (
     ChatCompletionRequest,
     ChatConfigurationError,
+    ChatHistoryConflict,
     ChatRuntimeSwitchRequest,
     ChatService,
     _goal_time_instruction,
@@ -513,6 +516,177 @@ async def test_parent_cancel_stops_child_and_reserves_budget(tmp_path):
     )
     assert cancelled.status == ChatGoalStatus.CANCELLED
     assert (await service.get(child.session_id)).status == ChatGoalStatus.CANCELLED
+
+
+async def _started_family(service, generations: int) -> list[ChatGoal]:
+    """A running goal, its running child, that one's child and so on."""
+
+    goal = await service.create(
+        "session",
+        GoalCreate(objective="Goal 0", completion_criteria=["x"], child_budget=1),
+    )
+    family = [
+        await service.write(
+            "session", GoalWrite(expected_revision=goal.revision, action="start")
+        )
+    ]
+    for level in range(1, generations):
+        parent = family[-1]
+        # A child starts without children of its own; an edit may allow them.
+        await service.store.update(ChatGoal, parent.id, {"child_budget": 1})
+        child = await service.start_child(
+            parent.session_id,
+            GoalCreate(objective=f"Goal {level}", completion_criteria=["x"]),
+        )
+        family.append(
+            await service.write(
+                child.session_id,
+                GoalWrite(expected_revision=child.revision, action="start"),
+            )
+        )
+    return family
+
+
+@pytest.mark.parametrize("cancelled", [0, 1, 2])
+async def test_cancel_stops_the_running_response_of_every_generation(
+    tmp_path, cancelled
+):
+    store, service = await setup_goal(tmp_path)
+    family = await _started_family(service, 3)
+    last = family[-1]
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    class Slow(FakeProvider):
+        async def complete(self, request):
+            asked.set()
+            await answer.wait()
+            return await super().complete(request)
+
+    provider = Slow("provider", local=False)
+    chat = ChatService(store, provider_factory=lambda _: provider)
+    prepared = await chat.prepare(
+        ChatCompletionRequest(
+            engagement_id="project",
+            session_id=last.session_id,
+            goal_id=last.id,
+            provider_id="provider",
+            model="model-a",
+            messages=[{"role": "user", "content": "go"}],
+            include_knowledge=False,
+            stream=True,
+        )
+    )
+
+    async def drain():
+        async for _ in _admitted_stream(chat, prepared):
+            pass
+
+    task = asyncio.create_task(drain())
+    await asyncio.wait_for(asked.wait(), 10)
+    session_id = family[cancelled].session_id
+    current = await service.get(session_id)
+    await service.write(
+        session_id, GoalWrite(expected_revision=current.revision, action="cancel")
+    )
+    stopped = await service.get(last.session_id)
+    assert stopped.status == ChatGoalStatus.CANCELLED
+    assert (
+        stopped.execution_owner_id,
+        stopped.execution_claim_id,
+        stopped.execution_claimed_at,
+    ) == (None, None, None)
+    answer.set()
+    with pytest.raises(ChatHistoryConflict, match="goal ownership changed"):
+        await task
+    turn = await store.get(ChatTurn, prepared.turn.id)
+    assert turn.status != ChatTurnStatus.COMPLETE
+    await chat.shutdown()
+
+
+async def test_parent_pause_keeps_the_childs_execution_claim(tmp_path):
+    store, service = await setup_goal(tmp_path)
+    parent, child = await _started_family(service, 2)
+    await store.update(
+        ChatGoal,
+        child.id,
+        {
+            "execution_owner_id": "w",
+            "execution_claim_id": "t",
+            "execution_claimed_at": utc_now(),
+        },
+    )
+    parent = await service.get("session")
+    await service.write(
+        "session", GoalWrite(expected_revision=parent.revision, action="pause")
+    )
+    paused = await service.get(child.session_id)
+    assert paused.status == ChatGoalStatus.PAUSED
+    assert paused.execution_claim_id == "t"
+
+
+@pytest.mark.parametrize("orphaned_before", [False, True])
+async def test_child_goal_of_a_deleted_parent_becomes_a_main_goal(
+    tmp_path, orphaned_before
+):
+    from nebula.v3.butler_board import butler_board_router
+    from nebula.v3.butler_review import build_review_packet
+    from nebula.v3.idle_goal_reconcile import run_idle_goal_reconcile
+
+    store, service = await setup_goal(tmp_path)
+    parent, child, grandchild = await _started_family(service, 3)
+    before = await store.get(ChatSession, child.session_id)
+    await store.delete_chat_session("session")
+    if orphaned_before:
+        # What a delete by an earlier version left.
+        await store.update(ChatGoal, child.id, {"parent_goal_id": parent.id})
+        await store.update(
+            ChatSession,
+            child.session_id,
+            {"parent_session_id": "session", "metadata": before.metadata},
+        )
+        started = asyncio.Event()
+        started.set()
+        core = SimpleNamespace(
+            store=store,
+            shutting_down=False,
+            reconcile_idle_running_goals=AsyncMock(return_value=[]),
+        )
+        loop = asyncio.create_task(
+            run_idle_goal_reconcile(core, core, started=started, period=0.01)
+        )
+        async with asyncio.timeout(10):
+            while (await store.get(ChatGoal, child.id)).parent_goal_id:
+                await asyncio.sleep(0.01)
+            while not core.reconcile_idle_running_goals.await_count:
+                await asyncio.sleep(0.01)
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+        assert await store.free_orphaned_child_goals() == []
+
+    freed = await store.get(ChatGoal, child.id)
+    assert freed.parent_goal_id is None
+    assert freed.status == ChatGoalStatus.RUNNING
+    chat = await store.get(ChatSession, child.session_id)
+    assert chat.parent_session_id is None
+    assert not {"delegated_from_goal_id", "delegated_from_session_id"} & set(
+        chat.metadata
+    )
+    # What it did as a child can still be reviewed.
+    events = [
+        event
+        for event in await store.list_operation_events("project")
+        if event.payload.get("goal_id") == child.id
+    ]
+    assert events
+    packet = await build_review_packet(store, "project", events[0])
+    assert packet.actor_role == "subagent"
+    # Its own child still has its parent.
+    assert (await store.get(ChatGoal, grandchild.id)).parent_goal_id == child.id
+    app = FastAPI()
+    app.include_router(butler_board_router(store))
+    async with TestClient(app) as client:
+        board = (await client.get("/butler/board")).json()
+    assert [item["session_id"] for item in board["items"]] == [child.session_id]
 
 
 async def test_goal_requires_explicit_start_and_revision_safe_lifecycle(tmp_path):
@@ -1104,12 +1278,16 @@ async def test_goal_budget_pause_survives_a_concurrent_subagent_charge(tmp_path)
 
     results = await asyncio.gather(
         *(
-            chat._charge_goal(running.id, ChatTokenUsage(input_tokens=1, total_tokens=1))
+            chat._charge_goal(
+                running.id, ChatTokenUsage(input_tokens=1, total_tokens=1)
+            )
             for _ in range(4)
         ),
         chat._fit_goal_request_budget(running.id, request),
         *(
-            chat._charge_goal(running.id, ChatTokenUsage(input_tokens=1, total_tokens=1))
+            chat._charge_goal(
+                running.id, ChatTokenUsage(input_tokens=1, total_tokens=1)
+            )
             for _ in range(4)
         ),
         return_exceptions=True,

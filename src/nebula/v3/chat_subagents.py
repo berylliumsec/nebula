@@ -120,6 +120,7 @@ from .tool_results import MAX_EXCERPT_BYTES, model_result_bytes
 from .tools import (
     BudgetExhausted,
     CapacityReached,
+    GuidedToolError,
     InvalidToolArguments,
     ToolBrokerError,
     ToolExecutionResult,
@@ -191,6 +192,9 @@ SUBAGENT_TOOL_NAMES = frozenset(
     }
 )
 SUBAGENT_CHILD_TOOL_NAMES = frozenset({"message_parent", "read_parent_messages"})
+# On a turn's request snapshot: it may read its subagents' reports but start no
+# work, because nothing waits for a report that comes after it.
+SUBAGENTS_CLOSED_KEY = "subagents_closed"
 
 
 def subagent_capabilities_schema() -> dict[str, Any]:
@@ -2459,6 +2463,7 @@ class SubagentService:
             raise ToolNotPermitted(
                 "this child was not assigned subagents", rule="subagents.turned_off"
             )
+        _refuse_when_closed(parent_turn)
         limit = self._limit(parent_turn)
         mcp_server_ids = [
             item for item in snapshot.get("mcp_server_ids", []) if isinstance(item, str)
@@ -3377,6 +3382,8 @@ class SubagentService:
                 if parent_turn_id
                 else None
             )
+            if driving_turn is not None:
+                _refuse_when_closed(driving_turn)
             (
                 await self._refuse_at_limits(
                     driving_turn,
@@ -6462,6 +6469,20 @@ def _page_capabilities(
     return result
 
 
+def _refuse_when_closed(turn: ChatTurn) -> None:
+    if turn.request_snapshot.get(SUBAGENTS_CLOSED_KEY) is True:
+        raise GuidedToolError(
+            "a Mission's final turn starts no subagent work",
+            code="subagents.final_turn",
+            category="unavailable_tool",
+            problem="This is the Mission's final turn: a subagent started now "
+            "could not report before the Mission ends.",
+            next_action="Give the final Mission result with the reports you have "
+            "and name what is still open. Do not start more work.",
+            before_execution=True,
+        )
+
+
 class SubagentBroker:
     def __init__(self, service: SubagentService):
         self.service = service
@@ -6752,12 +6773,18 @@ def subagent_components(
     engagement_id: str,
     workspace: Path,
     scope: ScopePolicy | None = None,
+    closed: bool = False,
 ) -> RuntimeToolComponents:
+    specs = subagent_specs()
+    if closed:
+        # A message to a finished subagent starts it again.
+        for name in ("start_subagent", "message_subagent"):
+            del specs[name]
     return RuntimeToolComponents(
         broker=SubagentBroker(service),
         scope=require_project_scope(scope, "Subagent"),
         workspace=workspace,
-        specs=subagent_specs(),
+        specs=specs,
         # The versioned contract, not a hash of the specs: Nebula's own tools
         # change with Core, and a parked parent must resume across that.
         runtime_digest=SUBAGENT_TOOLS_CONTRACT,
@@ -6817,6 +6844,7 @@ __all__ = [
     "SUBAGENT_TIERS",
     "SUBAGENT_TIER_DESCRIPTION",
     "SUBAGENT_TOOL_NAMES",
+    "SUBAGENTS_CLOSED_KEY",
     "ParentUpdate",
     "SubagentBroker",
     "SubagentNotStarted",

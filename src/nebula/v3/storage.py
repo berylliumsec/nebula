@@ -3809,15 +3809,94 @@ class NebulaStore:
         )
         return sorted(str(item) for item in candidates)
 
+    @staticmethod
+    async def _free_child_goal(
+        transaction: StoreTransaction, goal_id: str, session_id: str | None
+    ) -> None:
+        """Make a goal whose parent is gone a main goal in a main conversation.
+
+        Rosters list main goals and chats only and reach a child through its
+        parent, so a child still naming a deleted one is seen nowhere.
+        """
+
+        try:
+            goal = await transaction.get_locked(ChatGoal, goal_id)
+        except CorruptRecordError:  # diagnostic-expected: an unreadable goal is listed nowhere; it must not keep others here
+            return
+        await transaction.update(
+            ChatGoal,
+            goal_id,
+            {"parent_goal_id": None},
+            expected_revision=goal.revision,
+        )
+        if session_id is None:
+            return
+        try:
+            chat = await transaction.get_locked(ChatSession, session_id)
+        except (
+            CorruptRecordError,
+            NotFoundError,
+        ):  # diagnostic-expected: the goal's own chat is gone or unreadable
+            return
+        await transaction.update(
+            ChatSession,
+            session_id,
+            {
+                "parent_session_id": None,
+                "metadata": {
+                    key: value
+                    for key, value in chat.metadata.items()
+                    if key
+                    not in {"delegated_from_goal_id", "delegated_from_session_id"}
+                },
+            },
+            expected_revision=chat.revision,
+        )
+
+    async def free_orphaned_child_goals(self) -> list[str]:
+        """Free child goals whose parent an earlier version deleted.
+
+        Writes only the goals that need it and returns their ids.
+        """
+
+        child, parent = aliased(EntityRow), aliased(EntityRow)
+        parent_id = child.payload["parent_goal_id"].as_string()
+        with self.database.read_only():
+            async with self.database.session() as session:
+                orphans = (
+                    await session.execute(
+                        select(child.id, child.chat_session_id).where(
+                            child.kind == ChatGoal.entity_kind,
+                            parent_id.is_not(None),
+                            ~exists().where(
+                                parent.id == parent_id,
+                                parent.kind == ChatGoal.entity_kind,
+                            ),
+                        )
+                    )
+                ).all()
+        freed: list[str] = []
+        for goal_id, session_id in orphans:
+            try:
+                async with self.transaction() as transaction:
+                    await self._free_child_goal(transaction, goal_id, session_id)
+            except NotFoundError:  # diagnostic-expected: deleted since it was read
+                continue
+            freed.append(goal_id)
+        return freed
+
     async def delete_chat_session(
         self, session_id: str, *, expected_revision: int | None = None
     ) -> None:
         """Atomically remove one conversation and its private derived records.
 
-        Its turns' event history follows in the background.
+        Its turns' event history follows in the background. A goal started
+        under one of its goals, in a conversation of its own, stays and becomes
+        a main goal.
         """
 
-        async with self.database.session() as session:
+        async with self.transaction() as transaction:
+            session = transaction.session
             row, session_ids = await self._chat_session_delete_scope(
                 session, session_id, expected_revision=expected_revision
             )
@@ -3832,6 +3911,16 @@ class NebulaStore:
                     )
                 )
             )
+            if goal_ids:
+                surviving = await session.execute(
+                    select(EntityRow.id, EntityRow.chat_session_id).where(
+                        EntityRow.kind == ChatGoal.entity_kind,
+                        EntityRow.payload["parent_goal_id"].as_string().in_(goal_ids),
+                        EntityRow.chat_session_id.not_in(session_ids),
+                    )
+                )
+                for goal_id, child_session_id in surviving.all():
+                    await self._free_child_goal(transaction, goal_id, child_session_id)
             owned_predicates = [
                 and_(
                     EntityRow.kind.in_(

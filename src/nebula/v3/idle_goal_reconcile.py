@@ -197,6 +197,22 @@ async def run_idle_goal_reconcile(
 
     await started.wait()
     claims = LeakedGoalClaims(provider_chat.store)
+    orphans_freed = False
     while True:
         await asyncio.sleep(period)
+        if not orphans_freed and not provider_chat.shutting_down:
+            # Deleting a parent frees its children now; this is for the ones
+            # an earlier version left. Once per start is enough.
+            try:
+                await provider_chat.store.free_orphaned_child_goals()
+                orphans_freed = True
+            except Exception as exc:
+                record_caught_exception(
+                    "chat",
+                    "chat.goal_orphans_failed",
+                    "Goals whose parent was deleted could not be listed; the next pass retries.",
+                    exc,
+                    stage="goal-recovery",
+                    operation_failed=True,
+                )
         await reconcile_idle_goals(provider_chat, harness_runtime, claims)

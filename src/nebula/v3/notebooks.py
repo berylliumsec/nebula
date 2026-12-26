@@ -1226,12 +1226,14 @@ class NotebookService:
         queue = self._queues[key]
         while not queue.empty():
             run_id, source = await queue.get()
-            run = await self.store.get(NotebookRun, run_id)
-            if run.status == "interrupted":
-                self._run_done[run_id].set()
-                queue.task_done()
-                continue
             try:
+                # Read inside: a failed read must end this run, not the queue's
+                # task with the run still queued.
+                run = await self.store.get(NotebookRun, run_id)
+                if run.status == "interrupted":
+                    self._run_done[run_id].set()
+                    queue.task_done()
+                    continue
                 worker = await self._worker(key[0], key[1])
                 run = await self.store.get(NotebookRun, run_id)
                 if run.status == "interrupted":
