@@ -350,9 +350,9 @@ from .storage import (
     StoreTransaction,
     revise_latest,
 )
+from .tool_markup import CodeFences
 from .tool_markup import frame_start as tool_frame_start
 from .tool_markup import is_frame as tool_frame_is_frame
-from .tool_markup import open_code_fence
 from .tool_markup import partial_tag_start as tool_frame_partial_start
 from .tools import (
     RETRIEVAL_TOOL_NAMES,
@@ -2575,6 +2575,9 @@ class _StreamedAnswer:
         self._held = ""
         self._stopped = False
         self.shown = ""
+        # Where the line being shown starts, and the code open before it.
+        self._line_start = 0
+        self._fences = CodeFences()
 
     @property
     def text(self) -> str:
@@ -2588,11 +2591,8 @@ class _StreamedAnswer:
         # Some frames start only at the start of a line and outside a code
         # fence, so the line already shown and a fence open before it are read
         # with the pending text.
-        line_start = self.shown.rfind("\n") + 1
-        context = self.shown[line_start:]
-        if fence := open_code_fence(self.shown[:line_start]):
-            context = f"{fence}\n{context}"
-        start = tool_frame_start(context + pending, streaming=True)
+        context = self.shown[self._line_start :]
+        start = tool_frame_start(context + pending, streaming=True, fences=self._fences)
         if start is not None:
             self._stopped = True
             visible = pending[: max(0, start - len(context))]
@@ -2601,6 +2601,10 @@ class _StreamedAnswer:
             visible = pending[: max(0, partial)]
         self._held = pending[len(visible) :]
         self.shown += visible
+        if "\n" in visible:
+            line_start = self.shown.rfind("\n") + 1
+            self._fences.read(self.shown[self._line_start : line_start])
+            self._line_start = line_start
         return visible
 
     def held_tail(self, answer: str) -> str:

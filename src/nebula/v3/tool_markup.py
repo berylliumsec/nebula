@@ -81,8 +81,9 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from . import dsml
 
@@ -153,6 +154,7 @@ _ELEMENT_CHILD = re.compile(
 # What may stand before a fence on its line: indentation, quote and list marks.
 _FENCE_LEAD = re.compile(r"[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*")
 _FENCE_RUN = re.compile(r"`{3,}")
+_AFTER_TAG = re.compile(r"[\w\"/]>")
 # A language and nothing else, as in ``Example: ```xml``.
 _FENCE_LANGUAGE = re.compile(r"[\w+-]+[ \t\r]*(?:\n|\Z)")
 _INTEGER = re.compile(r"^-?\d+$")
@@ -217,129 +219,187 @@ class MarkupRecovery:
         return bool(self.calls)
 
 
-def _unfenced_start(pattern: re.Pattern[str], text: str, streaming: bool) -> int | None:
+def _unfenced_start(
+    pattern: re.Pattern[str], text: str, streaming: bool, code: CodeSpans
+) -> int | None:
     """Where ``pattern`` first matches outside a fenced code block."""
 
     if _GLM_OPEN not in text:
         return None
     for match in pattern.finditer(text):
-        if not _fenced_example(text, match.start(), streaming):
+        if not code.example(match.start(), streaming):
             return match.start()
     return None
 
 
-def _glm_start(text: str, streaming: bool) -> int | None:
+def _glm_start(text: str, streaming: bool, code: CodeSpans) -> int | None:
     if _GLM_OPEN not in text:
         return None
-    first = _unfenced_start(_GLM_START, text, streaming)
+    first = _unfenced_start(_GLM_START, text, streaming, code)
     # A tag whose arguments follow before it closes is a frame too, even
     # when what sits between them is not a name Core could read.
     start = text.find(_GLM_OPEN)
     while start >= 0 and (first is None or start < first):
         close = text.find(_GLM_CLOSE, start)
         frame = text[start : close if close >= 0 else len(text)]
-        if any(tag in frame for tag in _GLM_ARGUMENT_TAGS) and not _fenced_example(
-            text, start, streaming
+        if any(tag in frame for tag in _GLM_ARGUMENT_TAGS) and not code.example(
+            start, streaming
         ):
             return start
         start = text.find(_GLM_OPEN, start + 1)
     return first
 
 
-def _code_spans(text: str) -> Iterator[tuple[re.Match[str], int | None]]:
-    """Each code block or one-line code span: its fence and its end, if any.
+class CodeSpans:
+    """Where code is in one text: fenced blocks and one-line code spans."""
+
+    def __init__(self, spans: list[tuple[int, int]], open_from: int | None) -> None:
+        self._starts = [start for start, _ in spans]
+        self._ends = [end for _, end in spans]
+        self._open_from = open_from
+
+    def inside(self, index: int) -> bool:
+        return self.closed_around(index) or (
+            self._open_from is not None and self._open_from <= index
+        )
+
+    def closed_around(self, index: int) -> bool:
+        """Whether ``index`` is inside code that also ends."""
+
+        before = bisect_right(self._starts, index) - 1
+        return before >= 0 and index < self._ends[before]
+
+    def example(self, index: int, streaming: bool) -> bool:
+        """Whether a tag at ``index`` is shown in code rather than meant.
+
+        A block that never closes is a call the model was cut off in, which
+        only a finished reply can tell.
+        """
+
+        return self.inside(index) if streaming else self.closed_around(index)
+
+
+class CodeFences:
+    """The code blocks still open after the lines read so far.
 
     Three backticks that neither start a line nor pair up on theirs are prose
-    or part of an argument.
+    or part of an argument. With only a language after them they may open a
+    block (``Example: ```xml``), which is code only if it closes.
     """
 
-    position = 0
-    while (fence := _FENCE_RUN.search(text, position)) is not None:
-        ticks = f"`{{{len(fence.group())},}}"
-        line_end = text.find("\n", fence.end())
-        same_line = re.compile(ticks).search(
-            text, fence.end(), line_end if line_end >= 0 else len(text)
-        )
-        if same_line is not None:
-            yield fence, same_line.end()
-            position = same_line.end()
-            continue
-        position = fence.end()
-        line_start = text.rfind("\n", 0, fence.start()) + 1
-        if not (
-            _FENCE_LEAD.fullmatch(text, line_start, fence.start())
-            or _FENCE_LANGUAGE.match(text, position)
-        ):
-            continue
-        # The close ends its line, or directly follows a tag.
-        close = re.compile(
-            rf"{ticks}(?=[ \t\r]*(?:\n|\Z))|(?<=[\w\"/]>){ticks}"
-        ).search(text, position)
-        yield fence, close.end() if close is not None else None
-        if close is None:
-            return
-        position = close.end()
+    def __init__(self) -> None:
+        # The length of each open fence, outermost first: a Markdown example
+        # can hold blocks whose fences are as long as its own.
+        self._open: list[int] = []
+        self._tentative = False
 
+    def copy(self) -> CodeFences:
+        copied = CodeFences()
+        copied._open = list(self._open)
+        copied._tentative = self._tentative
+        return copied
 
-def open_code_fence(text: str) -> str:
-    """The fence of the code block ``text`` ends inside, or an empty string."""
+    def read(self, text: str, *, streaming: bool = False) -> CodeSpans:
+        """Read ``text``, which starts a line, and say where its code is.
 
-    for fence, end in _code_spans(text):
-        if end is None:
-            return fence.group()
-    return ""
+        A tentative block is code while its end may still arrive.
+        """
 
-
-def _code_span_at(text: str, index: int) -> tuple[bool, bool]:
-    """Whether ``index`` is inside code, and whether that code is closed."""
-
-    for fence, end in _code_spans(text):
-        if fence.start() > index:
-            break
-        if end is None or end > index:
-            return True, end is not None
-    return False, False
-
-
-def _in_code_fence(text: str, index: int) -> bool:
-    return _code_span_at(text, index)[0]
-
-
-def _fenced_example(text: str, index: int, streaming: bool) -> bool:
-    """Whether a tag at ``index`` is shown in a code block rather than meant.
-
-    A block that never closes is a call the model was cut off in, which only
-    a finished reply can tell.
-    """
-
-    fenced, closed = _code_span_at(text, index)
-    return fenced and (streaming or closed)
+        spans: list[tuple[int, int]] = []
+        # One-line code spans that count only if the tentative block does not.
+        held: list[tuple[int, int]] = []
+        opened = 0
+        position = 0
+        while (found := _FENCE_RUN.search(text, position)) is not None:
+            line_start = text.rfind("\n", 0, found.start()) + 1
+            line_end = text.find("\n", found.end())
+            if line_end < 0:
+                line_end = len(text)
+            position = line_end
+            runs = [
+                run.span() for run in _FENCE_RUN.finditer(text, line_start, line_end)
+            ]
+            index = 0
+            while index < len(runs):
+                start, end = runs[index]
+                length = end - start
+                pair = next(
+                    (
+                        later
+                        for later in range(index + 1, len(runs))
+                        if runs[later][1] - runs[later][0] >= length
+                    ),
+                    None,
+                )
+                if pair is not None:
+                    if not self._open:
+                        spans.append((start, runs[pair][1]))
+                    elif self._tentative:
+                        held.append((start, runs[pair][1]))
+                    index = pair + 1
+                    continue
+                leads = (
+                    index == 0
+                    and _FENCE_LEAD.fullmatch(text, line_start, start) is not None
+                )
+                language = _FENCE_LANGUAGE.match(text, end) is not None
+                index += 1
+                if not self._open:
+                    if leads or language:
+                        self._open = [length]
+                        self._tentative = not leads
+                        opened = start
+                elif length < self._open[-1]:
+                    continue
+                elif leads and language:
+                    if self._tentative:
+                        # The earlier backticks were prose.
+                        spans.extend(held)
+                        held = []
+                        self._open = []
+                        self._tentative = False
+                        opened = start
+                    self._open.append(length)
+                elif (
+                    leads
+                    or not text[end:line_end].strip()
+                    or _AFTER_TAG.fullmatch(text, max(0, start - 2), start)
+                ):
+                    self._open.pop()
+                    if not self._open:
+                        spans.append((opened, end))
+                        held = []
+                        self._tentative = False
+        if self._tentative:
+            spans.extend(held)
+        unclosed = opened if self._open else None
+        return CodeSpans(spans, None if self._tentative and not streaming else unclosed)
 
 
 def _line_start(text: str, index: int) -> bool:
     return not text[text.rfind("\n", 0, index) + 1 : index].strip()
 
 
-def _named_start(text: str, streaming: bool) -> int | None:
-    return _unfenced_start(_NAMED_START, text, streaming)
+def _named_start(text: str, streaming: bool, code: CodeSpans) -> int | None:
+    return _unfenced_start(_NAMED_START, text, streaming, code)
 
 
-def _parameter_start(text: str) -> int | None:
+def _parameter_start(text: str, code: CodeSpans) -> int | None:
     """Where bare parameters start: one naming the tool, or one opening a line."""
 
     if "<parameter" not in text:
         return None
     for match in _PARAMETER_TAG.finditer(text):
         start = match.start()
-        if _in_code_fence(text, start):
+        if code.inside(start):
             continue
         if match.group("key") == _PARAMETER_TOOL_NAME or _line_start(text, start):
             return start
     return None
 
 
-def _hermes_start(text: str, streaming: bool) -> int | None:
-    return _unfenced_start(_HERMES_START, text, streaming)
+def _hermes_start(text: str, streaming: bool, code: CodeSpans) -> int | None:
+    return _unfenced_start(_HERMES_START, text, streaming, code)
 
 
 def _deepseek_start(text: str) -> int | None:
@@ -349,23 +409,31 @@ def _deepseek_start(text: str) -> int | None:
     return match.start() if match is not None else None
 
 
-def frame_start(text: str, *, streaming: bool = False) -> int | None:
+def frame_start(
+    text: str, *, streaming: bool = False, fences: CodeFences | None = None
+) -> int | None:
     """Where the first native tool frame in ``text`` begins, or ``None``.
 
     A caller asks after :func:`recover` has taken every frame it could read,
     so a frame still in the text is one Core could not read, and nothing
-    from there on is an answer. ``streaming`` says that more text may follow.
+    from there on is an answer. ``streaming`` says that more text may follow,
+    and ``fences`` holds the code blocks open in the lines before ``text``.
     """
 
+    code = CodeSpans([], None)
+    if _GLM_OPEN in text or "<parameter" in text:
+        code = (fences.copy() if fences is not None else CodeFences()).read(
+            text, streaming=streaming
+        )
     starts = [
         start
         for start in (
             dsml.frame_start(text),
-            _glm_start(text, streaming),
-            _named_start(text, streaming),
-            _hermes_start(text, streaming),
+            _glm_start(text, streaming, code),
+            _named_start(text, streaming, code),
+            _hermes_start(text, streaming, code),
             _deepseek_start(text),
-            _parameter_start(text),
+            _parameter_start(text, code),
         )
         if start is not None
     ]
@@ -810,10 +878,11 @@ def _recover_frames(
     pieces: list[str] = []
     unparsed = 0
     cursor = 0
+    removed = 0
+    code = CodeFences().read(text)
     for frame in frames.finditer(text):
-        before = "".join([*pieces, text[cursor : frame.start()]])
         parsed = (
-            parse(frame, _in_code_fence(before + text[frame.start() :], len(before)))
+            parse(frame, code.inside(frame.start() - removed))
             if len(frame.group(0)) <= dsml.MAX_FRAME_CHARACTERS
             else None
         )
@@ -827,6 +896,9 @@ def _recover_frames(
         calls.extend(parsed)
         pieces.append(text[cursor : frame.start()])
         cursor = frame.end()
+        # Backticks in a call's arguments are not the reply's own.
+        removed += len(frame.group(0))
+        code = CodeFences().read("".join([*pieces, text[cursor:]]))
     pieces.append(text[cursor:])
     return calls, "".join(pieces), unparsed
 
