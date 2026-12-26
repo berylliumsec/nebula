@@ -351,6 +351,7 @@ from .storage import (
 )
 from .tool_markup import frame_start as tool_frame_start
 from .tool_markup import is_frame as tool_frame_is_frame
+from .tool_markup import open_code_fence
 from .tool_markup import partial_tag_start as tool_frame_partial_start
 from .tools import (
     RETRIEVAL_TOOL_NAMES,
@@ -2587,9 +2588,9 @@ class _StreamedAnswer:
         # fence, so the line already shown and whether a fence is open are
         # read with the pending text.
         context = self.shown[self.shown.rfind("\n") + 1 :]
-        if self.shown.count("```") % 2:
+        if open_code_fence(self.shown):
             context = "```\n" + context
-        start = tool_frame_start(context + pending)
+        start = tool_frame_start(context + pending, streaming=True)
         if start is not None:
             self._stopped = True
             visible = pending[: max(0, start - len(context))]
@@ -13704,11 +13705,7 @@ class ChatService:
 
         goal = await revise_latest(self.store, ChatGoal, goal_id, plan)
         if paused:
-            (
-                await self.subagents.stop_goal_subagents_soon(
-                    goal, GOAL_BUDGET_STOP_NOTE
-                )
-            )
+            (await self.subagents.stop_goal_subagents_soon(goal, GOAL_BUDGET_STOP_NOTE))
             raise GoalBudgetConfigurationError(
                 "goal token budget cannot fit the next provider request"
             )
