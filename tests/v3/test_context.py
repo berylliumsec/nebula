@@ -503,6 +503,49 @@ def test_openrouter_context_limits_use_minimum_compatible_route_capacity():
     assert limits.estimated is False
 
 
+def test_openrouter_routes_saved_while_unhealthy_still_size_the_model():
+    def route(name, window, parameters):
+        return {
+            "provider_name": name,
+            "context_window": window,
+            "max_input_tokens": window,
+            "max_output_tokens": 8_000,
+            "supported_parameters": parameters,
+            "status": -2,
+        }
+
+    profile = _profile()
+    profile.provider_type = "openrouter"
+    profile.metadata["model_descriptors"] = [
+        {
+            "id": "author/model-a",
+            "context_window": 200_000,
+            "max_output_tokens": 32_000,
+            "route_limits_verified": True,
+            "route_limits": [
+                route("wide", 200_000, ["tools"]),
+                route("bounded", 64_000, ["tools"]),
+                route("text-only", 16_000, []),
+            ],
+        }
+    ]
+
+    limits = resolve_context_limits(
+        profile, model="author/model-a", required_parameters={"tools"}
+    )
+
+    # Any tool route may serve the request once it recovers, so the smallest
+    # of them bounds it; the text-only route never can.
+    assert limits.context_window == 64_000
+    assert limits.eligible_route_count == 2
+    with pytest.raises(ContextCompactionError, match="no verified OpenRouter endpoint"):
+        resolve_context_limits(
+            profile,
+            model="author/model-a",
+            required_parameters={"structured_outputs"},
+        )
+
+
 def test_openrouter_context_limits_filter_routes_by_required_parameters():
     profile = _profile()
     profile.provider_type = "openrouter"

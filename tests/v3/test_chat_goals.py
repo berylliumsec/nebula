@@ -1081,6 +1081,49 @@ async def test_goal_budget_caps_output_and_nonstream_turn_remains_durable(tmp_pa
     assert (await store.get(ChatGoal, resumed.id)).usage.total_tokens == 7
 
 
+async def test_goal_budget_pause_survives_a_concurrent_subagent_charge(tmp_path):
+    store, goals = await setup_goal(tmp_path)
+    draft = await goals.create(
+        "session",
+        GoalCreate(
+            objective="Fit the next provider request",
+            completion_criteria=["Request stays within budget"],
+            token_budget=10_000,
+        ),
+    )
+    running = await goals.write(
+        "session", GoalWrite(expected_revision=draft.revision, action="start")
+    )
+    chat = ChatService(
+        store, provider_factory=lambda _: FakeProvider("provider", local=False)
+    )
+    request = ModelRequest(
+        model="model-a",
+        messages=[ModelMessage(role="user", content="word " * 10_000)],
+    )
+
+    results = await asyncio.gather(
+        *(
+            chat._charge_goal(running.id, ChatTokenUsage(input_tokens=1, total_tokens=1))
+            for _ in range(4)
+        ),
+        chat._fit_goal_request_budget(running.id, request),
+        *(
+            chat._charge_goal(running.id, ChatTokenUsage(input_tokens=1, total_tokens=1))
+            for _ in range(4)
+        ),
+        return_exceptions=True,
+    )
+
+    assert isinstance(results[4], chat_module.GoalBudgetConfigurationError)
+    goal = await store.get(ChatGoal, running.id)
+    assert goal.status == ChatGoalStatus.PAUSED
+    assert goal.blocked_reason == (
+        "Goal token budget cannot fit the next provider request."
+    )
+    assert goal.usage.total_tokens == 8
+
+
 async def test_active_time_budget_pauses_before_dispatch_and_excludes_paused_time(
     tmp_path,
 ):

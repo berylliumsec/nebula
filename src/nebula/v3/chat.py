@@ -13593,7 +13593,15 @@ class ChatService:
                 # take them, as _ensure_request_capacity holds it to below.
                 required_parameters={"tools"} if retry.tools else set(),
             )
-            available = max(1, limits.context_window - estimate_model_request(retry))
+            # Counted as _ensure_request_capacity counts it below: the raw
+            # estimate would promise output the calibrated input has taken.
+            available = max(
+                1,
+                limits.context_window
+                - calibrated_request_estimate(
+                    retry, prepared.estimate_calibration, hard=True
+                ),
+            )
             max_output_tokens = min(desired, limits.max_output_tokens, available)
         retry = retry.model_copy(update={"max_output_tokens": max_output_tokens})
         retry = await self._fit_turn_goal_request(prepared, retry)
@@ -13605,41 +13613,56 @@ class ChatService:
     async def _fit_goal_request_budget(
         self, goal_id: str, request: ModelRequest
     ) -> ModelRequest:
-        """Reserve estimated input and bounded output inside remaining goal tokens."""
+        """Reserve estimated input and bounded output inside remaining goal tokens.
 
-        goal = await self.store.get(ChatGoal, goal_id)
+        The goal's subagents debit it while this turn runs, so the pause is
+        planned on the newest saved goal, as a charge is (``_charge_goal``).
+        """
+
+        estimated_input: int | None = None
+        available_output = 0
+        paused = False
+
+        def plan(goal: ChatGoal) -> dict[str, Any] | None:
+            nonlocal estimated_input, available_output, paused
+            paused = False
+            if goal.status != ChatGoalStatus.RUNNING or goal.token_budget is None:
+                return None
+            if estimated_input is None:
+                estimated_input = estimate_model_request(request)
+            available_output = (
+                goal.token_budget - goal.usage.total_tokens - estimated_input
+            )
+            if available_output >= 1:
+                return None
+            paused = True
+            paused_at = utc_now()
+            return {
+                "status": ChatGoalStatus.PAUSED,
+                "paused_at": paused_at,
+                "active_since": None,
+                "elapsed_seconds": goal.active_elapsed_seconds(paused_at),
+                "blocked_reason": (
+                    "Goal token budget cannot fit the next provider request."
+                ),
+            }
+
+        goal = await revise_latest(self.store, ChatGoal, goal_id, plan)
+        if paused:
+            (
+                await self.subagents.stop_goal_subagents_soon(
+                    goal, GOAL_BUDGET_STOP_NOTE
+                )
+            )
+            raise GoalBudgetConfigurationError(
+                "goal token budget cannot fit the next provider request"
+            )
         if goal.status != ChatGoalStatus.RUNNING:
             raise ChatConfigurationError(
                 "goal must be running before provider dispatch"
             )
         if goal.token_budget is None:
             return request
-        remaining = goal.token_budget - goal.usage.total_tokens
-        available_output = remaining - estimate_model_request(request)
-        if available_output < 1:
-            paused_at = utc_now()
-            paused = await self.store.update(
-                ChatGoal,
-                goal.id,
-                {
-                    "status": ChatGoalStatus.PAUSED,
-                    "paused_at": paused_at,
-                    "active_since": None,
-                    "elapsed_seconds": goal.active_elapsed_seconds(paused_at),
-                    "blocked_reason": (
-                        "Goal token budget cannot fit the next provider request."
-                    ),
-                },
-                expected_revision=goal.revision,
-            )
-            (
-                await self.subagents.stop_goal_subagents_soon(
-                    paused, GOAL_BUDGET_STOP_NOTE
-                )
-            )
-            raise GoalBudgetConfigurationError(
-                "goal token budget cannot fit the next provider request"
-            )
         requested_output = request.max_output_tokens or available_output
         return request.model_copy(
             update={"max_output_tokens": min(requested_output, available_output)}

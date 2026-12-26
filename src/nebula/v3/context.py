@@ -649,9 +649,9 @@ def resolve_context_limits(
         raw_routes = (
             descriptor.get("route_limits", []) if isinstance(descriptor, dict) else []
         )
-        eligible_routes = []
+        compatible_routes = []
         for route in raw_routes:
-            if not isinstance(route, dict) or route.get("status", 0) != 0:
+            if not isinstance(route, dict):
                 continue
             parameters = route.get("supported_parameters", [])
             supported = (
@@ -660,7 +660,13 @@ def resolve_context_limits(
                 else set()
             )
             if required <= supported:
-                eligible_routes.append(route)
+                compatible_routes.append(route)
+        # A route's status is its health when the limits were saved, and turns
+        # do not measure it again: it narrows the set, but a moment when no
+        # route was healthy must not leave the model unusable afterwards.
+        eligible_routes = [
+            route for route in compatible_routes if route.get("status", 0) == 0
+        ] or compatible_routes
         eligible_route_count = len(eligible_routes)
         if not eligible_routes:
             requirement = ", ".join(sorted(required)) or "text generation"
