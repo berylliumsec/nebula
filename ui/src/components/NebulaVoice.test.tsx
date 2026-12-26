@@ -59,7 +59,7 @@ describe("Butler Voice", () => {
       getVoiceWorkRoster: vi.fn().mockResolvedValue(roster),
       getVoiceWorkDetail: vi.fn().mockResolvedValue({ id: "chat", title: "Surface review", url: "/chat", recent_messages: [{ role: "assistant", content: "Reviewing" }] }),
     } as unknown as ApiClient;
-    render(<NebulaVoice api={api} project={{ id: "project", name: "Project" }} initialMicrophone={Promise.resolve(microphone)} onDelegate={onDelegate} onExit={onExit} />);
+    render(<NebulaVoice api={api} project={{ id: "project", name: "Project" }} initialMicrophone={Promise.resolve(microphone)} onDelegate={onDelegate as unknown as (request: string) => Promise<string | undefined>} onExit={onExit} />);
     await waitFor(() => expect(api.startVoiceSession).toHaveBeenCalledWith("project", "v=0\r\nclient-offer"));
     await act(async () => FakePeer.latest.channel.emit({ type: "session.started" }));
     expect(screen.getByRole("status", { name: "" })).toHaveTextContent("Listening");
@@ -287,7 +287,7 @@ describe("Butler Voice", () => {
       startVoiceSession: vi.fn().mockResolvedValue({ session_id: "live_1", sdp: "answer" }),
       getVoiceWorkRoster: vi.fn().mockResolvedValue(roster),
     } as unknown as ApiClient;
-    const view = render(<NebulaVoice api={api} project={{ id: "project", name: "Project" }} initialMicrophone={Promise.resolve(microphone)} onDelegate={onDelegate} onExit={onExit} />);
+    const view = render(<NebulaVoice api={api} project={{ id: "project", name: "Project" }} initialMicrophone={Promise.resolve(microphone)} onDelegate={onDelegate as unknown as (request: string) => Promise<string | undefined>} onExit={onExit} />);
     await waitFor(() => expect(api.startVoiceSession).toHaveBeenCalledOnce());
     return { ...view, api };
   };
