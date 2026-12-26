@@ -111,7 +111,16 @@ def test_serve_preserves_local_mission_checkpoint_location(
     monkeypatch.setattr(runtime_service, "serve_runtime", serve_runtime)
     result = CliRunner().invoke(
         app,
-        ["serve", "--data-dir", str(tmp_path), "--port", "0", "--token", "synthetic"],
+        # The administration token has at least 32 characters.
+        [
+            "serve",
+            "--data-dir",
+            str(tmp_path),
+            "--port",
+            "0",
+            "--token",
+            "synthetic-administration-token-000",
+        ],
     )
     assert result.exit_code == 0, result.output
     data_root = launched["data_root"]

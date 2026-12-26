@@ -988,6 +988,7 @@ async def test_completion_guard_failure_debits_known_usage_and_pauses_goal(
 ):
     async def scenario():
         from nebula.v3.chat_goals import ChatGoalService, GoalCreate, GoalWrite
+        from nebula.v3.context import estimate_tokens
         from nebula.v3.domain import ChatTokenUsage
         from nebula.v3.harnesses import HarnessEvent
 
@@ -1054,13 +1055,17 @@ async def test_completion_guard_failure_debits_known_usage_and_pauses_goal(
         await (await runtime.start_chat_turn(turn.id))
         saved = await goals.get(parent.id)
         assert saved.status.value == "paused"
-        assert saved.usage.total_tokens == (30 if usage_reported else 0)
-        assert bool(saved.metadata.get("usage_unknown")) is not usage_reported
+        settled = await store.get(HarnessTurn, turn.id)
+        # Without a vendor report the goal is charged an estimate of the prompt,
+        # which keeps its token limit usable; the turn keeps what was reported.
+        assert saved.usage.total_tokens == (
+            30 if usage_reported else estimate_tokens(settled.prompt)
+        )
+        assert bool(saved.metadata.get("usage_estimated")) is not usage_reported
+        assert "usage_unknown" not in saved.metadata
         assert saved.execution_claim_id is None
         assert (await store.get(ChatTurn, owner.id)).final_message_id is None
-        assert (
-            await store.get(HarnessTurn, turn.id)
-        ).usage.total_tokens == saved.usage.total_tokens
+        assert settled.usage.total_tokens == (30 if usage_reported else 0)
         # Repeated cleanup never charges the same rejected response twice.
         (
             await runtime._account_terminal_chat_usage(
