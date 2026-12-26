@@ -151,6 +151,19 @@ describe("the floating Project Snapshot", () => {
     expect(await screen.findByText("Proof joins are updated in Core.")).toBeVisible();
   });
 
+  it("finds the current item behind a full page of newer ones", async () => {
+    const newer = Array.from({ length: 500 }, (_, index) => ({ ...workItem, id: `newer-${index}`, status: "done" }));
+    workApi.request.mockImplementation(async (path: string) => {
+      if (path.endsWith("/updates")) return [workUpdate];
+      if (!path.startsWith("engagements/project-1/work")) return [];
+      const query = new URLSearchParams(path.split("?")[1]);
+      const offset = Number(query.get("offset") ?? 0);
+      return [...newer, workItem].slice(offset, offset + Number(query.get("limit") ?? 500));
+    });
+    panel();
+    expect(await screen.findByText(workUpdate.summary)).toBeVisible();
+  });
+
   it("shows a conversation-linked child project's latest Work check-in", async () => {
     const childItem = { ...workItem, id: "child-work", engagement_id: "child-project", source_kind: "import", source_id: null, assignee_session_id: null };
     const linked = { ...workUpdate, id: "linked", engagement_id: "child-project", item_id: childItem.id };
@@ -164,7 +177,7 @@ describe("the floating Project Snapshot", () => {
     await waitFor(() => expect(progress).toHaveTextContent(newest.summary));
     expect(screen.getByRole("link", { name: "Open work item" })).toHaveAttribute("href", "/projects/child-project/work/child-work");
     expect(screen.getByRole("link", { name: "Open conversation" })).toHaveAttribute("href", "/projects/project-1/workbench?view=chat&session=session-1");
-    expect(workApi.request).not.toHaveBeenCalledWith("engagements/project-1/work", expect.anything());
+    expect(workApi.request).not.toHaveBeenCalledWith(expect.stringMatching(/^engagements\/project-1\/work(\?|$)/), expect.anything());
   });
 
   it("passes over a sibling linked project's check-in for this project's own", async () => {

@@ -16,7 +16,8 @@ from .recovery_markers import (
 from .async_utils import MaybeAsync, call_async
 
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Literal, TYPE_CHECKING
+from difflib import SequenceMatcher
+from typing import Any, Awaitable, Callable, Literal, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .harnesses import HarnessRuntimeService
@@ -175,10 +176,39 @@ class GoalRuntimeRoute(BaseModel):
     dry_run: bool = False
 
 
+def moved_active_step(
+    before: Sequence[str], after: Sequence[str], index: int | None
+) -> int | None:
+    """Where the step being worked on is after a plan edit.
+
+    The marker follows the step's text. A step reworded in its place keeps it;
+    one that was removed, split or merged leaves no step marked, because
+    naming its neighbor would claim work the agent has not begun.
+    """
+
+    if index is None or index >= len(before):
+        return None
+    old = [step.strip() for step in before]
+    new = [step.strip() for step in after]
+    reworded = None
+    for tag, start, end, new_start, new_end in SequenceMatcher(
+        None, old, new, autojunk=False
+    ).get_opcodes():
+        if start <= index < end:
+            if tag == "equal":
+                return new_start + index - start
+            if tag == "replace" and end - start == new_end - new_start:
+                reworded = new_start + index - start
+    moved = [place for place, step in enumerate(new) if step == old[index]]
+    if moved:
+        return min(moved, key=lambda place: abs(place - index))
+    return reworded
+
+
 class GoalUpdate(GoalCreate):
     expected_revision: int = Field(ge=1)
     # The plan entry now being worked on (0-based). Sent as null it clears the
-    # marker; left out it is kept while it still names an entry of the plan.
+    # marker; left out it stays on the same step (see moved_active_step).
     active_plan_index: int | None = Field(default=None, ge=0, le=199)
 
     @model_validator(mode="after")
@@ -1727,10 +1757,9 @@ class ChatGoalService:
                     "active_plan_index": (
                         body.active_plan_index
                         if "active_plan_index" in body.model_fields_set
-                        else goal.active_plan_index
-                        if goal.active_plan_index is not None
-                        and goal.active_plan_index < len(body.plan)
-                        else None
+                        else moved_active_step(
+                            goal.plan, body.plan, goal.active_plan_index
+                        )
                     ),
                     **(
                         {"resume_instruction": body.resume_instruction}

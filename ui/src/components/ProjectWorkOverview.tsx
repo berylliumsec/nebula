@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, CircleAlert, RefreshCw } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { ApiClient } from "../api/client";
-import { activeProjectWorkItems, type ProjectWorkItem, type ProjectWorkUpdate } from "../projectWorkProgress";
+import { activeProjectWorkItems, readProjectWorkItems, type ProjectWorkItem, type ProjectWorkUpdate } from "../projectWorkProgress";
 import { projectSurface, resourcePath } from "../resourceRoutes";
 import { useWorkspace } from "../state/WorkspaceContext";
 import "./ProjectWorkOverview.css";
@@ -25,7 +25,7 @@ function statusLabel(value: string): string {
 }
 
 async function readProgress(api: ApiClient, projectId: string, signal?: AbortSignal): Promise<Omit<ProgressState, "loading" | "error">> {
-  const items = await api.request<ProjectWorkItem[]>(`engagements/${encodeURIComponent(projectId)}/work`, { signal });
+  const items = await readProjectWorkItems<ProjectWorkItem>(api, projectId, signal);
   const candidates = activeProjectWorkItems(items).filter((item) => item.last_update_at);
   for (const current of candidates) {
     const updates = await api.request<ProjectWorkUpdate[]>(`engagements/${encodeURIComponent(projectId)}/work/${encodeURIComponent(current.id)}/updates`, { signal });

@@ -182,6 +182,20 @@ describe("mission activity", () => {
     }
   });
 
+  it("says that a failed run ended its repeating mission", () => {
+    const previous = workspace.run;
+    workspace.run = { ...previous, status: "failed", recurrenceError: "this run failed: Model unavailable" } as unknown as typeof previous;
+    try {
+      render(<DialogProvider><AgentsPage embedded /></DialogProvider>);
+      const notice = screen.getByText("The next run is not scheduled").closest("[role=alert]");
+      expect(notice).toHaveTextContent("The series ended with this run.");
+      expect(notice).toHaveTextContent("this run failed: Model unavailable");
+      expect(notice).not.toHaveTextContent("when Core restarts");
+    } finally {
+      workspace.run = previous;
+    }
+  });
+
   it("copies a mission result and continues it in durable assistant chat", async () => {
     const user = userEvent.setup();
     const previousStatus = workspace.run.status;

@@ -5,6 +5,7 @@ import { ApiError } from "../api/client";
 import { readWhenProjectReady } from "../api/projectRuntime";
 import type { ChatSessionActivity, WorkKind, WorkOutcome, WorkStage } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
+import { readAllWorkItems, readProjectWorkItems } from "../projectWorkProgress";
 import { projectRoot, projectSurface, resourcePath } from "../resourceRoutes";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { useOptionalChrome } from "../state/ChromeContext";
@@ -55,7 +56,6 @@ const label = (status: Status) => columns.find((column) => column.id === status)
 const time = (value: string | null | undefined) => value ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "No update yet";
 const errorText = (value: unknown) => value instanceof Error ? value.message : "Core could not load Work. Try again.";
 const emptyCheckIn: CheckInDraft = { summary: "", nextStep: "", blocker: "" };
-const workPageSize = 500;
 const visibleProjectLimit = 80;
 const trackRequestLimit = 50;
 
@@ -236,23 +236,10 @@ export function WorkPage() {
     if (!api || signal?.aborted) return;
     // A project's board reads its worker: while it starts, stay loading and read again when it answers.
     const projectRead = <T,>(read: () => Promise<T>) => readWhenProjectReady(api.projectRuntime, read, signal);
-    // Core's shared listing of every project's items, read in pages.
-    const readAllItems = async () => {
-      const all: WorkItem[] = [];
-      for (let offset = 0; ; offset += workPageSize) {
-        const page = await api.request<WorkItem[]>(`work/items?offset=${offset}&limit=${workPageSize}`, { signal });
-        all.push(...page);
-        if (page.length < workPageSize) break;
-      }
-      return all;
-    };
     try {
-      let loaded: WorkItem[];
-      if (projectId) {
-        loaded = await projectRead(() => api.request<WorkItem[]>(`engagements/${encodeURIComponent(projectId)}/work`, { signal }));
-      } else {
-        loaded = await readAllItems();
-      }
+      const loaded = projectId
+        ? await projectRead(() => readProjectWorkItems<WorkItem>(api, projectId, signal))
+        : await readAllWorkItems<WorkItem>(api, signal);
       if (signal?.aborted) return;
       setItems(loaded);
       if (projectId) {
@@ -265,7 +252,7 @@ export function WorkPage() {
       }
       // A parent's stage roll-up reads every project's items from Core's shared listing, which wakes no project worker.
       if (projectId && hasChildren) {
-        const family = await readAllItems();
+        const family = await readAllWorkItems<WorkItem>(api, signal);
         if (signal?.aborted) return;
         setFamilyItems(family);
       } else {

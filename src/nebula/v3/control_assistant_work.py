@@ -967,7 +967,8 @@ UPDATE_GOAL_SCHEMA: dict[str, Any] = {
             "maximum": 199,
             "description": (
                 "The plan entry now being worked on, counted from 0. Omit to "
-                "keep the current one; null clears it."
+                "keep the current step, also when the plan edit moves it; null "
+                "clears it."
             ),
         },
     },
@@ -1116,6 +1117,8 @@ def _text(value: Any, label: str, limit: int) -> str:
 
 
 _BUTLER_NOTE_VIEW = 20
+# Pending items of each kind that one attention read lists.
+_ATTENTION_LIMIT = 100
 _BUTLER_NOTE_CHARACTERS = 600
 
 
@@ -2136,14 +2139,20 @@ class ControlAssistantWork:
                 else {}
             ),
             **(
-                {"outcomes": [item.model_dump(mode="json") for item in request.outcomes]}
+                {
+                    "outcomes": [
+                        item.model_dump(mode="json") for item in request.outcomes
+                    ]
+                }
                 if request.outcomes is not None
                 else {}
             ),
         }
         return {
             **observed,
-            "saved": all(observed[key] == value for key, value in expected_saved.items())
+            "saved": all(
+                observed[key] == value for key, value in expected_saved.items()
+            )
             and observed["revision"] == saved["revision"],
         }
 
@@ -3656,7 +3665,7 @@ class ControlAssistantWork:
     async def mission_detail(self, project_id: str, run_id: Any) -> dict[str, Any]:
         run = await self._run(project_id, run_id)
         tasks = await self.store.find_entities(
-            Task, {"run_id": run.id}, engagement_id=project_id, limit=30
+            Task, {"run_id": run.id}, engagement_id=project_id, limit=31
         )
         return {
             "id": run.id,
@@ -3675,8 +3684,9 @@ class ControlAssistantWork:
             "completed_at": run.completed_at.isoformat() if run.completed_at else None,
             "tasks": [
                 {"id": task.id, "title": task.title, "status": task.status.value}
-                for task in tasks
+                for task in tasks[:30]
             ],
+            "more_tasks": len(tasks) > 30,
         }
 
     async def browser_sessions(
@@ -3786,13 +3796,22 @@ class ControlAssistantWork:
     async def attention(self, project_id: str) -> dict[str, Any]:
         (await self._project(project_id))
         items: list[dict[str, Any]] = []
-        for approval in await self.store.find_entities(
+        approvals = await self.store.find_entities(
             Approval,
             {"status": ApprovalStatus.PENDING.value},
             engagement_id=project_id,
             newest_first=True,
-            limit=100,
-        ):
+            limit=_ATTENTION_LIMIT + 1,
+        )
+        deliveries = await self._unknown_deliveries(project_id)
+        questions = await self.store.find_entities(
+            HarnessInteraction,
+            {"status": HarnessInteractionStatus.PENDING.value},
+            engagement_id=project_id,
+            newest_first=True,
+            limit=_ATTENTION_LIMIT + 1,
+        )
+        for approval in approvals[:_ATTENTION_LIMIT]:
             try:
                 _, title, url = await self._approval(project_id, approval.id)
             except (NotFoundError, ValueError):
@@ -3815,7 +3834,7 @@ class ControlAssistantWork:
                     "requested_at": approval.requested_at.isoformat(),
                 }
             )
-        for approval in await self._unknown_deliveries(project_id):
+        for approval in deliveries[:_ATTENTION_LIMIT]:
             _, title, flagged_url = await self._reviewable_approval(
                 project_id, approval.id
             )
@@ -3846,13 +3865,7 @@ class ControlAssistantWork:
                     ).isoformat(),
                 }
             )
-        for question in await self.store.find_entities(
-            HarnessInteraction,
-            {"status": HarnessInteractionStatus.PENDING.value},
-            engagement_id=project_id,
-            newest_first=True,
-            limit=100,
-        ):
+        for question in questions[:_ATTENTION_LIMIT]:
             try:
                 _, title, url = await self._question(project_id, question.id)
             except (NotFoundError, ValueError):
@@ -3876,7 +3889,16 @@ class ControlAssistantWork:
         items.sort(
             key=lambda item: (item["requested_at"], item["action_id"]), reverse=True
         )
-        return {"project_id": project_id, "items": items, "count": len(items)}
+        return {
+            "project_id": project_id,
+            "items": items,
+            "count": len(items),
+            # Older items than these are waiting too.
+            "more_items": any(
+                len(rows) > _ATTENTION_LIMIT
+                for rows in (approvals, deliveries, questions)
+            ),
+        }
 
     async def _unknown_deliveries(self, project_id: str) -> list[Approval]:
         """Decisions whose adapter delivery a dead worker left ``unknown``."""
@@ -3891,7 +3913,7 @@ class ControlAssistantWork:
                         == "unknown",
                     )
                     .order_by(EntityRow.updated_at.desc())
-                    .limit(100)
+                    .limit(_ATTENTION_LIMIT + 1)
                 ),
                 Approval,
             )
@@ -4298,18 +4320,14 @@ class ControlAssistantWork:
         if type(allow_cloud) is not bool:
             raise ValueError("allow_cloud_tool_results must be true or false")
         existing = next(
-            (
-                item
-                for item in (
-                    await self.store.find_entities(
-                        AgentRun,
-                        {},
-                        engagement_id=project_id,
-                        newest_first=True,
-                        limit=100,
-                    )
+            iter(
+                await self.store.find_entities(
+                    AgentRun,
+                    {"metadata.retry_of_run_id": run.id},
+                    engagement_id=project_id,
+                    newest_first=True,
+                    limit=1,
                 )
-                if item.metadata.get("retry_of_run_id") == run.id
             ),
             None,
         )

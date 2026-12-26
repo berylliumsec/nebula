@@ -827,6 +827,7 @@ class DelegatedMissionService:
         # The operator may have moved this chat to another model or account, which
         # also gives it another harness session.
         chat = await self.store.get(ChatSession, session_id)
+        cloud_confirmed = run.runtime_snapshot.get("remote_mcp_confirmed", False)
         prompt = "All delegated work has settled. Review the child reports in this conversation and give the final Mission result with evidence and unresolved issues."
         if chat.backend == ChatBackend.PROVIDER:
             prepared = await self.chat.prepare_async(
@@ -838,11 +839,15 @@ class DelegatedMissionService:
                     messages=[ChatRequestMessage(role=ChatRole.USER, content=prompt)],
                     mcp_server_ids=run.runtime_snapshot.get("mcp_server_ids", []),
                     tools_enabled=run.runtime_snapshot.get("tools_enabled", False),
+                    # The first turn's choices: the chat keeps what its last
+                    # turn was sent with, and project knowledge needs the
+                    # operator's consent again.
+                    allow_subagents=True,
+                    max_active_subagents=run.budget.max_concurrency,
                     max_tool_calls=calls_left,
                     max_artifact_queries=queries_left,
-                    allow_cloud_tool_results=run.runtime_snapshot.get(
-                        "remote_mcp_confirmed", False
-                    ),
+                    allow_cloud_knowledge=cloud_confirmed,
+                    allow_cloud_tool_results=cloud_confirmed,
                     stream=True,
                 )
             )
@@ -859,9 +864,8 @@ class DelegatedMissionService:
                 chat_session_id=session_id,
                 harness_session_id=chat.harness_session_id,
                 mcp_server_ids=run.runtime_snapshot.get("mcp_server_ids", []),
-                allow_remote_mcp=run.runtime_snapshot.get(
-                    "remote_mcp_confirmed", False
-                ),
+                allow_remote_mcp=cloud_confirmed,
+                allow_cloud_knowledge=cloud_confirmed,
                 max_tool_calls=calls_left,
                 max_artifact_queries=queries_left,
             )

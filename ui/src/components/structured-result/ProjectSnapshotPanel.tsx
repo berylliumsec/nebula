@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { ExternalLink, GripHorizontal, LayoutDashboard, MessageSquare, Minimize2, MoveDiagonal2, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import { projectRoot, projectSurface, resourcePath } from "../../resourceRoutes";
-import { currentProjectWorkItem, type ProjectWorkItem, type ProjectWorkUpdate } from "../../projectWorkProgress";
+import { currentProjectWorkItem, readProjectWorkItems, type ProjectWorkItem, type ProjectWorkUpdate } from "../../projectWorkProgress";
 import { ProjectSummaryCards } from "../ProjectSummaryCards";
 import { useWorkspace, useWorkspaceMissions } from "../../state/WorkspaceContext";
 import type { ApiClient } from "../../api/client";
@@ -210,7 +210,7 @@ function FloatingProjectSnapshot({
         workProjectId = linked.engagement_id;
         item = await api.request<SnapshotWorkItem>(`engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(linked.item_id)}`, { signal });
       } else {
-        const items = await api.request<SnapshotWorkItem[]>(`engagements/${encodeURIComponent(projectId)}/work`, { signal });
+        const items = await readProjectWorkItems<SnapshotWorkItem>(api, projectId, signal);
         item = currentSnapshotItem(items, sessionId);
       }
       const updates = item ? await api.request<SnapshotWorkUpdate[]>(`engagements/${encodeURIComponent(workProjectId)}/work/${encodeURIComponent(item.id)}/updates`, { signal }) : [];
