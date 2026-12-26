@@ -25,8 +25,14 @@ import nebula.v3.chat as chat_module
 import nebula.v3.chat_goals as chat_goals_module
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
+from nebula.v3.chat import ChatService
 from nebula.v3.chat_goals import ChatGoalService, GoalCreate, GoalWrite
-from nebula.v3.chat_subagents import SubagentNotStarted
+from nebula.v3.chat_subagents import (
+    GOAL_BUDGET_STOP_NOTE,
+    SubagentNotStarted,
+    SubagentService,
+)
+from nebula.v3.credentials import CredentialStore
 from nebula.v3.domain import (
     Approval,
     ApprovalStatus,
@@ -47,6 +53,7 @@ from nebula.v3.domain import (
     RiskClass,
     SshEnvironment,
 )
+from nebula.v3.harnesses import HarnessRuntimeService
 from nebula.v3.providers import ModelRequest, ModelResponse, ModelUsage, ToolCall
 from nebula.v3.storage import NebulaStore
 from nebula.v3.tools import ToolCallOrigin, ToolInvocation
@@ -1221,3 +1228,135 @@ async def test_failed_child_debit_still_reports_and_is_charged_once_after_restar
 
     await _assert_charged_once(store, goal)
     await chat.shutdown()
+
+
+# -- Core stopping while a paused goal's subagents are being stopped --------
+
+
+async def _budget_paused_goal(tmp_path: Path):
+    """A goal its token budget just paused, with one subagent still running."""
+
+    store, _, _, chat = await _setup(tmp_path, RoutedProvider([], []))
+    session = await _session(store)
+    _, goal = await _running_goal(store, session, token_budget=1_000)
+    parent = await _turn(
+        store, session, status=ChatTurnStatus.COMPLETE, goal_id=goal.id
+    )
+    record = await _child(store, session, parent)
+    await chat._charge_goal(
+        goal.id, ChatTokenUsage(input_tokens=999, output_tokens=1, total_tokens=1_000)
+    )
+    assert (await store.get(ChatGoal, goal.id)).status == ChatGoalStatus.PAUSED
+    return store, chat, record
+
+
+async def test_shutdown_finishes_a_paused_goals_subagent_stop(tmp_path: Path) -> None:
+    store, chat, record = await _budget_paused_goal(tmp_path)
+
+    await chat.shutdown()
+
+    assert not [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name().startswith("nebula-goal-subagent-stop")
+    ]
+    stopped = await store.get(ChatSubagent, record.id)
+    assert stopped.status == ChatSubagentStatus.STOPPED
+    assert stopped.error == GOAL_BUDGET_STOP_NOTE
+
+
+@pytest.mark.parametrize(
+    "child_status", [ChatTurnStatus.ROUTING, ChatTurnStatus.WAITING_APPROVAL]
+)
+async def test_startup_completes_a_goal_subagent_stop_that_shutdown_cut_off(
+    tmp_path: Path, monkeypatch, child_status: ChatTurnStatus
+) -> None:
+    monkeypatch.setattr(chat_module, "SHUTDOWN_SETTLE_SECONDS", 0.05, raising=False)
+    stopping = asyncio.Event()
+
+    async def stuck(self, records, *, reason=None):
+        stopping.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(SubagentService, "stop_many", stuck)
+        store, chat, record = await _budget_paused_goal(tmp_path)
+        child = await store.get(ChatTurn, record.child_turn_id)
+        await store.update(
+            ChatTurn,
+            child.id,
+            {"status": child_status},
+            expected_revision=child.revision,
+        )
+        await asyncio.wait_for(stopping.wait(), 5)
+        await chat.shutdown()
+    assert (
+        await store.get(ChatSubagent, record.id)
+    ).status == ChatSubagentStatus.RUNNING
+
+    provider = RoutedProvider([], [_response(text="Spent more.")])
+    restarted = ChatService(
+        store, provider_factory=lambda _: provider, worker_id="restarted"
+    )
+    await restarted.startup()
+    await restarted.resume_turns_stopped_by_core()
+    await restarted.subagents.reconcile_after_restart()
+
+    stopped = await store.get(ChatSubagent, record.id)
+    assert stopped.status == ChatSubagentStatus.STOPPED
+    assert stopped.error == GOAL_BUDGET_STOP_NOTE
+    assert (
+        await store.get(ChatTurn, record.child_turn_id)
+    ).status == ChatTurnStatus.CANCELLED
+    assert provider.child_requests == []
+    await restarted.shutdown()
+
+
+async def test_startup_leaves_the_subagents_of_a_goal_the_operator_paused(
+    tmp_path: Path,
+) -> None:
+    store, _, _, chat = await _setup(tmp_path, RoutedProvider([], []))
+    session = await _session(store)
+    goals, goal = await _running_goal(store, session, token_budget=1_000)
+    parent = await _turn(
+        store, session, status=ChatTurnStatus.COMPLETE, goal_id=goal.id
+    )
+    record = await _child(store, session, parent)
+    await goals.write(
+        session.id, GoalWrite(expected_revision=goal.revision, action="pause")
+    )
+
+    await chat.subagents.finish_goal_budget_stops()
+
+    assert (
+        await store.get(ChatSubagent, record.id)
+    ).status == ChatSubagentStatus.RUNNING
+
+
+async def test_shutdown_finishes_the_check_of_a_saved_butler_reply(
+    tmp_path: Path,
+) -> None:
+    _, _, _, chat = await _setup(tmp_path, RoutedProvider([], []))
+    harness = HarnessRuntimeService(
+        chat.store,
+        credential_store=CredentialStore(),
+        workspace_resolver=lambda _: tmp_path,
+    )
+    checked: list[str] = []
+
+    async def check(session_id: str, message_id: str) -> None:
+        await asyncio.sleep(0.05)
+        checked.append(message_id)
+
+    chat.butler_turn_listener = check
+    chat._after_butler_reply(
+        SimpleNamespace(id="chat", metadata={"control_assistant": True}),
+        "provider-reply",
+        SimpleNamespace(turn=None),
+    )
+    harness._butler_turn_tasks.add(asyncio.create_task(check("chat", "harness-reply")))
+
+    await harness.shutdown()
+    assert "harness-reply" in checked
+    await chat.shutdown()
+    assert "provider-reply" in checked

@@ -928,7 +928,9 @@ pytestmark = pytest.mark.anyio
 
 
 async def test_unavailable_completion_review_opens_one_follow_up(tmp_path):
+    from nebula.v3 import work_priority
     from nebula.v3.butler_global_capabilities import ButlerGlobalActions
+    from nebula.v3.butler_goal_checklist import HOLD_MARKER
     from nebula.v3.chat_goal_tools import (
         GoalCompletionProposal,
         agent_completion_changes,
@@ -1008,3 +1010,40 @@ async def test_unavailable_completion_review_opens_one_follow_up(tmp_path):
             "incident_id": incident["id"],
         }
     ]
+
+    # The rules that keep an open goal off the checklist hold for this one too.
+    async def listed():
+        work_priority.forget()
+        roster = await ButlerGlobalActions(
+            store, None, tmp_path, check.id, runtime_local=True
+        ).roster()
+        return [
+            item["goal_id"]
+            for item in roster["act_projects"][0].get(
+                "recent_unavailable_completion_reviews", []
+            )
+        ]
+
+    check = await store.get(ButlerRecoveryCase, check.id)
+    check = await store.update(
+        ButlerRecoveryCase,
+        check.id,
+        {"unprioritized_goal_count": 1},
+        expected_revision=check.revision,
+    )
+    assert await listed() == []
+    session = await store.get(ChatSession, goal.session_id)
+    await store.update(
+        ChatSession,
+        session.id,
+        {"metadata": {**session.metadata, "priority": "high"}},
+        expected_revision=session.revision,
+    )
+    assert await listed() == [goal.id]
+    await store.update(
+        ChatGoal,
+        goal.id,
+        {"metadata": {**completed.metadata, HOLD_MARKER: "hold"}},
+        expected_revision=completed.revision,
+    )
+    assert await listed() == []

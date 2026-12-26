@@ -13,7 +13,7 @@ from .async_utils import MaybeAsync
 
 from .async_utils import async_done_callback, call_async, finish_cleanup
 
-from .async_utils import resolve_workspace
+from .async_utils import resolve_workspace, settle_tasks
 
 from .host_load import HostLoadGate
 from .host_admission import save_host_wait
@@ -11630,6 +11630,8 @@ class HarnessRuntimeService:
                 )
                 pass
         self._chat_turn_tasks.clear()
+        # A saved reply's promise check writes to the store closed after this.
+        await settle_tasks(self._butler_turn_tasks, self.shutdown_timeout_seconds)
         for turn_id in unstarted_chat_turn_ids:
             try:
                 (

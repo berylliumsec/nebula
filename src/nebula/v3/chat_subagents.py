@@ -44,8 +44,6 @@ from __future__ import annotations
 from .runtime_holds import routable, unavailable_detail
 from .async_utils import MaybeAsync, call_async
 
-from .async_utils import async_done_callback
-
 from .async_utils import resolve_workspace
 
 import asyncio
@@ -63,6 +61,7 @@ from typing import (
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Iterable,
     Sequence,
     cast,
@@ -4626,8 +4625,13 @@ class SubagentService:
             ChatSubagentStatus.STOPPED,
             ChatSubagentStatus.INTERRUPTED,
         }:
-            status = ChatSubagentStatus.INTERRUPTED
-            error = "Core shut down while this subagent was running."
+            if self._stopping.get(record.id):
+                # Its stop began before Core did: it does not resume.
+                status = ChatSubagentStatus.STOPPED
+                error = self._stopping[record.id]
+            else:
+                status = ChatSubagentStatus.INTERRUPTED
+                error = "Core shut down while this subagent was running."
         usage = _add_usage(record.usage, turn.usage)
         unread_note = f"The subagent {status.value} before reading it."
         if (
@@ -5248,15 +5252,69 @@ class SubagentService:
             asyncio.get_running_loop()
         except RuntimeError:  # diagnostic-expected: no event loop means no subagent task runs in this process
             return
-        task = create_diagnostic_task(
+        self.start_background(
             self._stop_goal_subagents(goal.id, goal.session_id, reason),
-            feature="chat",
             event_code="chat.subagent.goal_stop",
             failure_message="A paused goal's subagents could not be stopped.",
             name=f"nebula-goal-subagent-stop-{goal.id}",
         )
+
+    @property
+    def background_tasks(self) -> set[asyncio.Task[Any]]:
+        """Stops running as their own tasks; shutdown waits for them."""
+
+        return set(self._background)
+
+    def start_background(
+        self,
+        work: Coroutine[Any, Any, Any],
+        *,
+        event_code: str,
+        failure_message: str,
+        name: str,
+    ) -> None:
+        """Run a subagent stop as a task that ``ChatService.shutdown`` settles."""
+
+        task = create_diagnostic_task(
+            work,
+            feature="chat",
+            event_code=event_code,
+            failure_message=failure_message,
+            name=name,
+        )
         self._background.add(task)
-        task.add_done_callback(async_done_callback(self._background.discard))
+        task.add_done_callback(self._background.discard)
+
+    async def finish_goal_budget_stops(self, *, harness_children: bool = True) -> None:
+        """Stop what a goal's token budget should have stopped before a restart.
+
+        The pause is saved first and the stop runs after it, so a shutdown or
+        crash in between leaves the goal's subagents running or waiting.
+        """
+
+        owed: list[ChatSubagent] = []
+        async for record in self.store.iter_readable_entities(
+            ChatSubagent, {"status": ChatSubagentStatus.RUNNING.value}
+        ):
+            if not harness_children and record.harness_profile_id is not None:
+                continue
+            try:
+                goal_id = await self._ancestor_goal_id(record)
+                if goal_id is None:
+                    continue
+                goal = await self.store.get(ChatGoal, goal_id)
+            except (ConflictError, NotFoundError):
+                # diagnostic-expected: the goal or its chain is gone; the
+                # ordinary restart pass settles this subagent
+                continue
+            if (
+                goal.status == ChatGoalStatus.PAUSED
+                and goal.token_budget is not None
+                and "token budget" in (goal.blocked_reason or "").lower()
+            ):
+                owed.append(record)
+        # Each failure is recorded and leaves the others to stop.
+        await self.stop_many(owed, reason=GOAL_BUDGET_STOP_NOTE)
 
     async def _stop_goal_subagents(
         self, goal_id: str, session_id: str, reason: str
@@ -5987,6 +6045,9 @@ class SubagentService:
     async def reconcile_after_restart(self, *, preserve_graceful: bool = False) -> None:
         """Reconcile child turns before deciding whether their rounds finished."""
 
+        # First, so no restart recovery resumes a subagent its goal can no
+        # longer pay for. The harness runtime starts after the first pass.
+        await self.finish_goal_budget_stops(harness_children=not preserve_graceful)
         # Settlement, delivery, and goal charging are separate durable writes.
         # Re-run them for terminal children so a crash between those writes is
         # repaired without duplicating a message or usage debit.

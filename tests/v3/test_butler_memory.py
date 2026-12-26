@@ -861,6 +861,17 @@ async def test_api_butler_turn_model_saves_eastern_preference_and_reads_it_next_
             capability_verifications={
                 "model-a": {"model": "model-a", "status": "verified"}
             },
+            metadata={
+                # Butler's instructions and tools need more than the window
+                # Core assumes for a model it does not know.
+                "model_descriptors": [
+                    {
+                        "id": "model-a",
+                        "context_window": 1_000_000,
+                        "max_output_tokens": 32_000,
+                    }
+                ]
+            },
         )
     )
     provider = MemoryActionProvider(provider_profile.id)

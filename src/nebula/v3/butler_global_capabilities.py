@@ -484,6 +484,65 @@ class ButlerGlobalActions:
             expected_revision=case.revision,
         )
 
+    async def _unavailable_reviews(
+        self,
+        case: ButlerRecoveryCase,
+        project_id: str,
+        entries: list[dict[str, Any]],
+    ) -> list[ButlerIncident]:
+        """The newest saved completions whose review Core could not run.
+
+        A completed goal is never on the checklist of open goals, so it is
+        held to the checklist's own rules: main goals, not held and, once the
+        operator prioritizes any goal, prioritized.
+        """
+
+        listed = {goal["goal_id"] for goal in entries}
+        prioritized: bool | None = None
+        found: list[ButlerIncident] = []
+        for item in await self.store.find_entities(
+            ButlerIncident,
+            {"status": "open", "source": COMPLETION_REVIEW_UNAVAILABLE},
+            engagement_id=project_id,
+            newest_first=True,
+        ):
+            if not item.goal_ids or not item.session_ids:
+                continue
+            if item.goal_ids[0] not in listed:
+                try:
+                    goal = await self.store.get(ChatGoal, item.goal_ids[0])
+                except NotFoundError:  # diagnostic-expected: the goal was deleted; no completion is left to review
+                    continue
+                if (
+                    goal.status != ChatGoalStatus.COMPLETED
+                    or goal.parent_goal_id is not None
+                    or goal.metadata.get("butler_check_case_id")
+                    or await goal_is_held(self.store, goal)
+                ):
+                    continue
+                if prioritized is None:
+                    prioritized = await self._checks_prioritized_only(case)
+                if prioritized and not await work_priority.is_high(
+                    self.store, project_id, goal.session_id
+                ):
+                    continue
+            found.append(item)
+            if len(found) == 3:
+                break
+        return found
+
+    async def _checks_prioritized_only(self, case: ButlerRecoveryCase) -> bool:
+        """Whether this check's frozen checklist holds only prioritized goals."""
+
+        if case.unprioritized_goal_count:
+            return True
+        for goal in case.goal_checklist:
+            if await work_priority.is_high(
+                self.store, goal["project_id"], goal["session_id"]
+            ):
+                return True
+        return False
+
     async def roster(
         self, cursor: int = 0, limit: int = ROSTER_PAGE_GOALS
     ) -> dict[str, Any]:
@@ -522,12 +581,8 @@ class ButlerGlobalActions:
                         stages = await work_stages_for_chats(
                             database, [goal["session_id"] for goal in shown], [project["project_id"]]
                         )
-                completion_reviews = await self.store.find_entities(
-                    ButlerIncident,
-                    {"status": "open", "source": COMPLETION_REVIEW_UNAVAILABLE},
-                    engagement_id=project["project_id"],
-                    newest_first=True,
-                    limit=3,
+                completion_reviews = await self._unavailable_reviews(
+                    case, project["project_id"], project_entries
                 )
                 rows.append(
                     {
@@ -562,11 +617,6 @@ class ButlerGlobalActions:
                                         "incident_id": item.id,
                                     }
                                     for item in completion_reviews
-                                    if item.goal_ids
-                                    and item.session_ids
-                                    and item.goal_ids[0] in {
-                                        goal["goal_id"] for goal in project_entries
-                                    }
                                 ]
                             }
                             if completion_reviews
