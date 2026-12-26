@@ -428,6 +428,7 @@ class _CaptureAccumulator:
     def observe_execution(self, command: str) -> None:
         if self.selected_tools is None:
             return
+        failed_before = self.classification_failed
         try:
             executables = command_executables(command)
         except ValueError as caught_error:
@@ -440,11 +441,13 @@ class _CaptureAccumulator:
             )
             self.classification_failed = True
             executables = ()
-        self.matched_tools.update(
-            executable
-            for executable in executables
-            if executable in self.selected_tools
-        )
+        matched = self.selected_tools.intersection(executables)
+        # A loop reports every command it runs; only news is worth a disk sync.
+        if self.classification_failed == failed_before and (
+            matched <= self.matched_tools
+        ):
+            return
+        self.matched_tools.update(matched)
         self.sync_spool_metadata()
 
     def finish(

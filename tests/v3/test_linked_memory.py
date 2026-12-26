@@ -904,6 +904,59 @@ def test_entry_words_split_hyphens_and_fold_plurals():
     assert "the" not in words
 
 
+def test_entry_words_match_plurals_without_joining_unrelated_words():
+    from nebula.v3.linked_memory_rules import entry_words, select_entry_cards
+
+    for group in (
+        "file files",
+        "note notes",
+        "cache caches",
+        "size sizes",
+        "route routes",
+        "update updates updated updating",
+        "database databases",
+        "response responses",
+        "cookie cookies",
+        "policy policies",
+        "deny denies denied denying",
+        "box boxes",
+        "hash hashes",
+        "match matches",
+        "access accesses accessed",
+        "alias aliases",
+        "virus viruses",
+    ):
+        assert len(entry_words(group)) == 1, (group, entry_words(group))
+    for group in (
+        "plan plane",
+        "pip pipe",
+        "strip stripe",
+        "scrap scrape",
+        "cod code",
+        "past paste",
+        "car care",
+        "bas base",
+        "polite policy",
+        "cook cookie",
+        "local locale",
+        "sever severe",
+        "cache cachet",
+    ):
+        assert len(entry_words(group)) == 2, (group, entry_words(group))
+
+    card = {"id": "upload", "words": entry_words("Upload cache keeps private files")}
+    picks, _ = select_entry_cards("why did the caches expose a file", [card])
+    assert [card_id for card_id, _ in picks] == ["upload"]
+
+
+def test_a_card_that_quotes_a_code_fence_is_still_json():
+    card = {"kind": "fact", "summary": "Run ```make dev``` before {setup}"}
+    answer = json.dumps({"cards": [card]})
+    assert parse_proposals(answer) == [card]
+    assert parse_proposals(f"```json\n{answer}\n```") == [card]
+    assert parse_proposals(f"Here you go: {answer}") == [card]
+
+
 def test_near_duplicate_cards_from_one_chunk_are_dropped():
     from nebula.v3.linked_memory_helper import drop_near_duplicates
 

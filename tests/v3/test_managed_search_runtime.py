@@ -500,14 +500,17 @@ async def test_search_moves_when_another_program_took_its_saved_port(
     monkeypatch.setattr(runtime, "_cached_image", image)
     monkeypatch.setattr(runtime, "_pending", nothing)
     monkeypatch.setattr(runtime, "_profile", chosen)
-    with socket.socket() as holder:
-        holder.bind(("127.0.0.1", 0))
-        holder.listen()
-        taken = holder.getsockname()[1]
-        await runtime.record(port=taken)
-        with pytest.raises(Published) as moved:
+    try:
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            holder.listen()
+            taken = holder.getsockname()[1]
+            await runtime.record(port=taken)
+            with pytest.raises(Published) as moved:
+                await runtime.ensure_ready()
+            assert moved.value.args[0] != taken
+        with pytest.raises(Published) as kept:
             await runtime.ensure_ready()
-        assert moved.value.args[0] != taken
-    with pytest.raises(Published) as kept:
-        await runtime.ensure_ready()
-    assert kept.value.args[0] == taken
+        assert kept.value.args[0] == taken
+    finally:
+        await store.database.dispose()

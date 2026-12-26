@@ -113,11 +113,41 @@ _ENTRY_ID = re.compile(r"(?=[0-9a-f]*[0-9])[0-9a-f]{8,}")
 _ENTRY_WORD = re.compile(r"[a-z0-9][a-z0-9_.@/]*[a-z0-9]|[a-z0-9]")
 
 
+# Plurals that add "es" to a word that does not end in "e" ("boxes").
+_ES_PLURALS = ("sses", "shes", "ches", "xes", "zzes", "oes", "iases", "tuses", "ruses")
+# Long words that are a different word without their final "e".
+_KEEP_FINAL_E = frozenset(
+    """finale germane heroine humane locale morale rationale scrape secrete severe
+    stripe urbane""".split()
+)
+
+
+def _entry_singular(word: str) -> str:
+    if len(word) >= 5 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) >= 5 and word.endswith(_ES_PLURALS) and not word.endswith("caches"):
+        word = word[:-2]
+    if len(word) >= 4 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
 def _entry_stem(word: str) -> str:
-    # Plural and verb-form folding keeps "tests" and "testing" with "test".
-    for suffix in ("ing", "es", "s", "ed"):
+    """One form for a word's plural and verb forms: "tests", "testing", "test"."""
+
+    word = _entry_singular(word)
+    if len(word) >= 5 and word.endswith("ied"):
+        return word[:-3] + "y"
+    for suffix in ("ing", "ed"):
         if word.endswith(suffix) and len(word) - len(suffix) >= 3:
             return word[: -len(suffix)]
+    if len(word) >= 5 and word.endswith("ie"):
+        # "cookie" and "cookies" (which folds like "policies").
+        return word[:-2] + "y"
+    # "updates" and "updated" with "update". Short words keep the "e": without
+    # it "plane" would be "plan" and "node" would be "nod".
+    if len(word) >= 6 and word.endswith("e") and word not in _KEEP_FINAL_E:
+        return word[:-1]
     return word
 
 
