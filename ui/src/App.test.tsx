@@ -56,6 +56,18 @@ function unmatchedCoreResponse(input: RequestInfo | URL) {
   if (pathname.includes("/memory-budgets")) {
     return new Response(JSON.stringify({ detail: "Not found" }), { status: 404 });
   }
+  if (pathname.endsWith("/butler/goal-models")) {
+    return new Response(JSON.stringify({
+      default: null, stages: [], revision: 0, saved_at: null, applied_at: null, pending_apply: false, environment_policy: false,
+      next_check_at: null, stage_catalog: [], goals: [], counts: { goals: 0, pinned: 0, off_model: 0 },
+      template: "", template_in_butler_md: null, preview: "", bulk_check_in_tool_calls: 0,
+    }), { status: 200 });
+  }
+  if (pathname.endsWith("/butler/reviewer-models")) {
+    return new Response(JSON.stringify({
+      default: null, stages: [], revision: 0, saved_at: null, source: "none", environment: null, stage_catalog: [], recent: { last: null, stages: [] },
+    }), { status: 200 });
+  }
   if (pathname.endsWith("/host-pressure")) {
     const t = { cpu: 0.8, memory: 0.8, load: 0.8, io: 0.8 };
     return new Response(JSON.stringify({ host_id: "host-1", host_name: "test", revision: 1, saved_thresholds: t, effective_thresholds: t, readings: { cpu: 0.1, memory: 0.1, load: 0.1, io: 0 }, pressure_metric: null, waiting: false, reason: null, concurrency: { provider_limit: 60, background_limit: 58, active: 0, active_background: 0 } }), { status: 200 });
@@ -644,6 +656,8 @@ describe("Nebula workspace", () => {
     expect(screen.getByRole("option", { name: "model-2" })).toBeVisible();
     const hookToggle = await screen.findByRole("checkbox", { name: /Audit lifecycle/ });
     await user.click(hookToggle);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("Assistant settings saved. Applies to your next message.")).toBeVisible();
     expect(fetchMock.mock.calls.some(([input, init]) => new URL(String(input)).pathname.endsWith("/providers/provider-1/health") && init?.method === "POST")).toBe(true);
     const composer = screen.getByRole("textbox", { name: "Message the analyst assistant" });
     await user.type(composer, "Review the scope");
@@ -1525,7 +1539,9 @@ describe("Nebula workspace", () => {
     await user.type(role, "Principal analyst");
     await user.click(within(dialog).getByRole("button", { name: "Save operator" }));
 
-    const updateCall = fetchMock.mock.calls.find(([input, init]) => String(input).endsWith("/api/v1/operator-profiles/operator-alice") && init?.method === "PATCH");
+    const findUpdate = () => fetchMock.mock.calls.find(([input, init]) => String(input).endsWith("/api/v1/operator-profiles/operator-alice") && init?.method === "PATCH");
+    await waitFor(() => expect(findUpdate()).toBeDefined());
+    const updateCall = findUpdate();
     expect(JSON.parse(String(updateCall?.[1]?.body))).toMatchObject({ role: "Principal analyst", expected_revision: 2 });
   });
 
