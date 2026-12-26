@@ -219,13 +219,13 @@ class FairBudget:
         }
 
 
-def attached_chat_owner(store, harness_session_id):
+async def attached_chat_owner(store, harness_session_id):
     """Resolve current durable ownership, including legitimate harness rollovers."""
     from nebula.v3.domain import ChatSession
 
     chats = [
         chat
-        for chat in store.find_entities(
+        for chat in await store.find_entities(
             ChatSession,
             {"backend": "harness", "harness_session_id": harness_session_id},
         )
