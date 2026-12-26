@@ -1144,3 +1144,163 @@ async def test_done_during_a_hold_resumes_the_goal_after_release(tmp_path, over_
     assert swept["counts"] == {"resume:resumed": 1, "resume:goal_cancelled": 1}
     assert (await store.get(ChatGoal, goals[0][0].id)).status == ChatGoalStatus.RUNNING
     assert (await sweep_operator_actions(store, work, notifier=None))["counts"] == {}
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+@pytest.mark.parametrize("over_http", [False, True])
+async def test_temporary_failure_of_a_resume_is_retried_once_it_clears(
+    tmp_path, monkeypatch, over_http, after_write
+):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    from nebula.v3.api import create_app
+    from nebula.v3.control_assistant_work import ControlAssistantWork
+    from nebula.v3.operator_action_requests import finish_operator_check_in
+
+    store = NebulaStore(tmp_path / "core.db")
+    project, profile = await _project(store)
+    goal = await _goal(store, project, profile)
+    work: Any = FakeWork(store)
+    created = await create_request(
+        store,
+        _arguments(project.id, goal_session_id=goal.session_id, block_goal=True),
+        evaluator=FixedEvaluator(False),
+        work=work,
+        notifier=None,
+    )
+    request_id = created["request"]["id"]
+    assert created["goal_block"] == "blocked"
+    if over_http:
+
+        async def nothing(*_args):
+            return None
+
+        async def chat(_project_id, session_id):
+            return await store.get(ChatSession, session_id)
+
+        async def detail(*_args):
+            return {}
+
+        work = ControlAssistantWork.__new__(ControlAssistantWork)
+        work.store, work.goals = store, ChatGoalService(store)
+        work.app, work.token = create_app(store, auth_token="t"), "t"
+        work._chat, work.goal_detail = chat, detail
+        work.chat = SimpleNamespace(pending_turn=nothing)
+    await WorkService(store).check_in(
+        project.id,
+        request_id,
+        WorkCheckIn(summary="Operator marked this request done.", status="done"),
+        actor_kind="operator",
+        actor_id="operator",
+    )
+    write = ChatGoalService.write
+    resumes = []
+
+    async def outage(self, session_id, body, **kwargs):
+        if body.action == "resume":
+            resumes.append(body.expected_revision)
+            if after_write:
+                await write(self, session_id, body, **kwargs)
+            raise OperationalError("UPDATE", {}, Exception("connection closed"))
+        return await write(self, session_id, body, **kwargs)
+
+    monkeypatch.setattr(ChatGoalService, "write", outage)
+    closed = await finish_operator_check_in(
+        store, project.id, request_id, work=work, notifier=None
+    )
+    assert closed is not None and closed["resume"] == "resume_pending"
+    if after_write:
+        # The resume landed and the operator then paused the goal: the retry
+        # must neither resume it again nor undo the pause.
+        running = await store.get(ChatGoal, goal.id)
+        assert running.status == ChatGoalStatus.RUNNING
+        await ChatGoalService(store).write(
+            goal.session_id,
+            GoalWrite(expected_revision=running.revision, action="pause"),
+        )
+    else:
+        monkeypatch.setattr(ChatGoalService, "write", write)
+
+    swept = await sweep_operator_actions(store, work, notifier=None)
+
+    final = await store.get(ChatGoal, goal.id)
+    if after_write:
+        assert swept["counts"] == {"resume:goal_not_waiting_on_request": 1}
+        assert final.status == ChatGoalStatus.PAUSED
+    else:
+        assert swept["counts"] == {"resume:resumed": 1}
+        assert final.status == ChatGoalStatus.RUNNING
+    assert len(resumes) == 1
+    assert (await sweep_operator_actions(store, work, notifier=None))["counts"] == {}
+
+
+async def test_longest_request_text_keeps_its_typed_record(tmp_path):
+    import json
+
+    text = '\u0416"' * 500
+    store = NebulaStore(tmp_path / "core.db")
+    project, _profile = await _project(store)
+    created = await create_request(
+        store,
+        _arguments(
+            project.id,
+            device_or_host=text[:253],
+            reason=text,
+            evidence=[text[:300]] * 10,
+            verification=[text[:300]] * 6,
+        ),
+        evaluator=FixedEvaluator(False),
+        notifier=None,
+    )
+    assert created["request"]["typed"] is True
+    closed = await close_request(
+        store,
+        project.id,
+        created["request"]["id"],
+        outcome="closed",
+        evidence=[text[:300]] * 6,
+        closed_by="butler",
+        notifier=None,
+    )
+    assert closed["typed"] is True and closed["status"] == "closed"
+    item = await store.get(WorkItem, created["request"]["id"])
+    record = parse_record(item.description)
+    assert record is not None and record.verification == [text[:300]] * 6
+    # A block saved with escaped text still reads the same.
+    saved = record.model_dump(mode="json")
+    escaped = f"```nebula-operator-action\n{json.dumps(saved, indent=1)}\n```"
+    assert parse_record(escaped) == record
+
+
+async def test_request_near_the_size_limit_closes_and_a_longer_one_fails(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project, _profile = await _project(store)
+    params = {"seconds": 3600, "notes": ["x" * 1770] * 10}
+    created = await create_request(
+        store,
+        _arguments(project.id, check={"kind": "time_elapsed", "params": params}),
+        evaluator=FixedEvaluator(False),
+        notifier=None,
+    )
+    closed = await close_request(
+        store,
+        project.id,
+        created["request"]["id"],
+        outcome="closed",
+        evidence=["y" * 300] * 6,
+        closed_by="butler",
+        notifier=None,
+    )
+    assert closed["typed"] is True and closed["status"] == "closed"
+
+    params["notes"] = ["x" * 2000] * 10
+    with pytest.raises(ValueError, match="too long to save"):
+        await create_request(
+            store,
+            _arguments(project.id, check={"kind": "time_elapsed", "params": params}),
+            evaluator=FixedEvaluator(False),
+            notifier=None,
+        )
+    assert await store.count(WorkItem) == 1

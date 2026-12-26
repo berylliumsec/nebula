@@ -635,7 +635,6 @@ class StorageIntegrationService:
                     (
                         await resolve_storage_incident(
                             tx,
-                            engagement_id=source.engagement_id,
                             storage_incident_id=incident.id,
                             event_id=event.event_id,
                             now=now,
@@ -934,11 +933,17 @@ class StorageIntegrationService:
     async def _dispatch_now(self, dispatch: StorageDispatch) -> None:
         source = await self.store.get(StorageSource, dispatch.source_id)
         incident = await self.store.get(StorageIncident, dispatch.incident_id)
-        (
+        try:
+            chat = await self.store.get(ChatSession, incident.chat_session_id)
+        except NotFoundError:
+            # diagnostic-expected: the first dispatch creates its linked chat below.
+            chat = None
+        if chat is None:
+            # An open incident stays in its chat, on that chat's runtime, which
+            # the queue checks. The source's runtime starts new incidents.
             await self._validate_runtime(
                 source.engagement_id, source.backend, source.profile_id, source.model
             )
-        )
         prompt = dispatch.prompt
         if source.callback_url:
             try:
@@ -1008,10 +1013,7 @@ class StorageIntegrationService:
                         expected_revision=latest.revision,
                     )
                 )
-        try:
-            chat = await self.store.get(ChatSession, incident.chat_session_id)
-        except NotFoundError:
-            # diagnostic-expected: the first dispatch creates its linked chat.
+        if chat is None:
             harness_session_id = None
             if source.backend == ChatBackend.HARNESS:
                 harness_session = await self.harness_runtime.create_session(
@@ -1043,12 +1045,12 @@ class StorageIntegrationService:
                 )
             )
         request = ChatCompletionRequest(
-            backend=source.backend,
-            provider_id=source.profile_id
-            if source.backend == ChatBackend.PROVIDER
+            backend=chat.backend,
+            provider_id=chat.provider_profile_id
+            if chat.backend == ChatBackend.PROVIDER
             else None,
-            harness_profile_id=source.profile_id
-            if source.backend == ChatBackend.HARNESS
+            harness_profile_id=chat.harness_profile_id
+            if chat.backend == ChatBackend.HARNESS
             else None,
             harness_session_id=chat.harness_session_id,
             model=chat.model,
@@ -1091,6 +1093,12 @@ class StorageIntegrationService:
 
     async def preview_action(self, action_id: str) -> StorageAction:
         action = await self.store.get(StorageAction, action_id)
+        if action.status in {"executing", "uncertain"}:
+            # A new preview would drop the only way to learn what the approved
+            # run did, and could run the action a second time.
+            raise ConflictError(
+                "the approved action's result is not known yet; check its status first"
+            )
         source = await self.store.get(StorageSource, action.source_id)
         incident = await self.store.get(StorageIncident, action.incident_id)
         if not source.enabled or incident.resolved_at:

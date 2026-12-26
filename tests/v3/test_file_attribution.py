@@ -21,6 +21,8 @@ from nebula.v3.domain import (
 )
 from nebula.v3.file_attribution import (
     DiffHunk,
+    _edit_counts,
+    _line_count,
     file_attribution_router,
     parse_unified_diff,
 )
@@ -91,6 +93,17 @@ def test_headerless_patch_is_one_anonymous_file():
     assert only.path is None
     assert (only.added, only.removed) == (2, 1)
     assert only.hunks == [DiffHunk(3, 2, "changed")]
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_only_newlines_end_a_line(end):
+    patch = ["@@ -1 +1,4 @@", " a", "+b\x0cc", "+d\u2028e", "+f\x85", ""]
+    (only,) = parse_unified_diff(end.join(patch))
+    assert (only.added, only.hunks) == (3, [DiffHunk(2, 3, "added")])
+    old, new = end.join(["a", ""]), end.join(["a", "b\x0cc", "d\u2028e", ""])
+    assert _line_count(new) == 3
+    assert _edit_counts(old, new) == (2, 0)
+    assert _line_count("") == 0
 
 
 async def _fixture(tmp_path):

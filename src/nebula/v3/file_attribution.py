@@ -130,6 +130,19 @@ def _diff_path(header: str) -> str | None:
     return value or None
 
 
+def _text_lines(text: str) -> list[str]:
+    """Lines as diffs and editors count them: ended by LF or CRLF only.
+
+    ``str.splitlines`` also breaks at form feeds, U+2028 and similar, which
+    are ordinary characters inside a line.
+    """
+
+    lines = text.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
 def parse_unified_diff(text: str) -> list[FileDiff]:
     """Split a unified diff into files with counts and new-file hunks.
 
@@ -164,7 +177,7 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
         run_start = None
         run_added = run_removed = 0
 
-    for line in text.splitlines():
+    for line in _text_lines(text):
         if old_left > 0 or new_left > 0:
             marker = line[:1]
             if marker == "+":
@@ -246,12 +259,12 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
 
 
 def _line_count(text: str) -> int:
-    return len(text.splitlines())
+    return len(_text_lines(text))
 
 
 def _edit_counts(old: str, new: str) -> tuple[int, int]:
     added = removed = 0
-    for line in difflib.ndiff(old.splitlines(), new.splitlines()):
+    for line in difflib.ndiff(_text_lines(old), _text_lines(new)):
         if line.startswith("+ "):
             added += 1
         elif line.startswith("- "):

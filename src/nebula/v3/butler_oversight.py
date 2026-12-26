@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from pydantic import Field, field_validator, model_validator
+from sqlalchemy import select
 
 from .runtime_holds import routable
 from .stored_entities import decode_stored
@@ -1025,17 +1026,46 @@ async def record_storage_incident(
 async def resolve_storage_incident(
     transaction: StoreTransaction,
     *,
-    engagement_id: str,
     storage_incident_id: str,
     event_id: str,
     now: datetime,
 ) -> None:
-    """Resolve Butler's storage incident when its source reports it healthy."""
+    """Resolve Butler's storage incident when its source reports it healthy.
 
-    record_id = incident_id(engagement_id, _storage_incident_key(storage_incident_id))
-    previous = await _entity_in_transaction(transaction, ButlerIncident, record_id)
-    if previous is None or previous.status == "resolved":
-        return
+    A source moved to another project while its volume was bad leaves the
+    incident open in each project that heard of it, so all of them settle.
+    """
+
+    rows = await transaction.session.scalars(
+        select(EntityRow)
+        .where(
+            EntityRow.kind == ButlerIncident.entity_kind,
+            EntityRow.payload["incident_key"].as_string()
+            == _storage_incident_key(storage_incident_id),
+        )
+        .order_by(EntityRow.engagement_id)
+    )
+    for row in list(rows):
+        previous = decode_stored(ButlerIncident, row.payload)
+        if previous.status != "resolved":
+            await _resolve_storage_incident_in_project(
+                transaction,
+                previous,
+                storage_incident_id=storage_incident_id,
+                event_id=event_id,
+                now=now,
+            )
+
+
+async def _resolve_storage_incident_in_project(
+    transaction: StoreTransaction,
+    previous: ButlerIncident,
+    *,
+    storage_incident_id: str,
+    event_id: str,
+    now: datetime,
+) -> None:
+    engagement_id = previous.engagement_id
     (
         await transaction.update(
             ButlerIncident,
@@ -1435,9 +1465,18 @@ class ButlerOversightService:
                     # for it, and each pass here renews the lease it writes under.
                     self._schedule_review(engagement_id)
                     if self.authority_service is not None:
-                        await self.authority_service.process_project(
-                            engagement_id, self.worker_id
-                        )
+                        try:
+                            await self.authority_service.process_project(
+                                engagement_id, self.worker_id
+                            )
+                        except Exception as exc:
+                            record_caught_exception(
+                                "butler",
+                                "butler.authority_failed",
+                                "Butler authority will retry without stopping project oversight.",
+                                exc,
+                                stage="authority",
+                            )
                     if self.recovery_service is not None:
                         try:
                             await self.recovery_service.process_project(

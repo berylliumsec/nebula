@@ -560,6 +560,12 @@ async def test_uncertain_action_remains_visible_when_status_callback_is_down(tmp
     assert "status lookup failed" in approval.json()["error"]
     assert sum(path.endswith("/execute") for path in calls) == 1
     assert sum(path.endswith("/status") for path in calls) == 1
+    # Another preview would forget the run whose result is still unknown.
+    again = await client.post(
+        f"/api/v1/storage/actions/{action.id}/preview", headers=AUTH
+    )
+    assert again.status_code == 409, again.text
+    assert (await store.get(StorageAction, action.id)).status == "uncertain"
 
     async def recovered(_source, path, _body):
         assert path.endswith("/status")
@@ -1191,3 +1197,142 @@ async def test_storage_incidents_reach_butler_as_immediate_signals(tmp_path):
     ).status_code == 202
     assert (await store.get(ButlerIncident, incident.id)).status == "resolved"
     assert (await butler_events())[-1][0] == "incident.resolved"
+
+
+@pytest.mark.parametrize("backend", ["provider", "harness"])
+async def test_open_incident_keeps_its_chats_runtime_after_the_source_changes(
+    tmp_path, backend
+):
+    client, store = await setup(tmp_path)
+    model = ProviderProfile if backend == "provider" else HarnessProfile
+    for name in ("first", "second"):
+        fields = (
+            {"provider_type": "openai_compatible", "model_allowlist": [name]}
+            if backend == "provider"
+            else {
+                "kind": HarnessKind.CODEX_APP_SERVER,
+                "executable": "/bin/true",
+                "default_model": name,
+                "privacy": {"local_only": True, "permits_sensitive_data": True},
+            }
+        )
+        await store.create(model(id=name, name=name, **fields))
+    created = await client.post(
+        "/api/v1/storage/sources",
+        headers=AUTH,
+        json={
+            "name": "NAS",
+            "engagement_id": "storage-project",
+            "backend": backend,
+            "profile_id": "first",
+            "model": "first",
+        },
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["source"]["id"]
+    sender = {"Authorization": "Bearer " + created.json()["token"]}
+
+    async def patch_source(**changes):
+        source = await store.get_by_kind("storage_sources", source_id)
+        changed = await client.patch(
+            f"/api/v1/storage/sources/{source_id}",
+            headers=AUTH,
+            json={"expected_revision": source.revision, **changes},
+        )
+        assert changed.status_code == 200, changed.text
+
+    async def report(event_id, seconds, **fields):
+        sent = await client.post(
+            "/api/v1/storage/events",
+            headers=sender,
+            json=event(
+                event_id, observed_at=start + timedelta(seconds=seconds), **fields
+            ),
+        )
+        assert sent.status_code == 202, sent.text
+        dispatches = (await client.get("/api/v1/storage", headers=AUTH)).json()[
+            "dispatches"
+        ]
+        return next((item for item in dispatches if item["event_id"] == event_id), None)
+
+    async def set_first_profile(enabled):
+        profile = await store.get(model, "first")
+        await store.update(
+            model, "first", {"enabled": enabled}, expected_revision=profile.revision
+        )
+
+    start = utc_now()
+    await patch_source(enabled=True)
+    assert (await report("opened", 0))["status"] == "queued"
+    await patch_source(profile_id="second", model="second")
+    worse = await report("worse", 1, state="critical", free=9)
+    assert (worse["status"], worse["error"]) == ("queued", None)
+
+    # The same holds for an alert that failed and is retried.
+    await set_first_profile(False)
+    failed = await report("worst", 2, state="unavailable", free=4)
+    assert failed["status"] == "failed"
+    await set_first_profile(True)
+    retried = await client.post(
+        f"/api/v1/storage/dispatches/{failed['id']}/retry", headers=AUTH
+    )
+    assert retried.json()["status"] == "queued", retried.text
+    [chat] = await store.list_entities(ChatSession)
+    queue = await store.get(ChatQueue, "chat-queue-" + chat.id)
+    key = "provider_id" if backend == "provider" else "harness_profile_id"
+    assert [
+        (item["request"][key], item["request"]["model"]) for item in queue.items
+    ] == [("first", "first")] * 3
+
+    # The next incident opens on the source's new runtime.
+    await report("healthy", 3, state="healthy", free=90)
+    assert (await report("reopened", 4))["status"] == "queued"
+    chats = await store.list_entities(ChatSession)
+    assert [item.model for item in chats] == ["first", "second"]
+
+
+async def test_moved_source_resolves_butlers_incident_in_the_old_project(tmp_path):
+    from nebula.v3.domain import ButlerIncident
+
+    client, store = await setup(tmp_path)
+    await store.create(Engagement(id="new-project", name="New project"))
+    created = await enroll(client)
+    source_id = created["source"]["id"]
+    sender = {"Authorization": "Bearer " + created["token"]}
+    start = utc_now()
+
+    async def patch_source(**changes):
+        source = await store.get_by_kind("storage_sources", source_id)
+        changed = await client.patch(
+            f"/api/v1/storage/sources/{source_id}",
+            headers=AUTH,
+            json={"expected_revision": source.revision, **changes},
+        )
+        assert changed.status_code == 200, changed.text
+
+    async def report(event_id, seconds, **fields):
+        sent = await client.post(
+            "/api/v1/storage/events",
+            headers=sender,
+            json=event(
+                event_id, observed_at=start + timedelta(seconds=seconds), **fields
+            ),
+        )
+        assert sent.status_code == 202, sent.text
+
+    async def incidents():
+        return {
+            item.engagement_id: item.status
+            for item in await store.list_entities(ButlerIncident)
+        }
+
+    await patch_source(enabled=True)
+    await report("opened", 0)
+    await patch_source(engagement_id="new-project")
+    await report("worse", 1, state="critical", free=5)
+    assert await incidents() == {"storage-project": "open", "new-project": "open"}
+    await report("healthy", 2, state="healthy", free=90)
+    assert await incidents() == {
+        "storage-project": "resolved",
+        "new-project": "resolved",
+    }
