@@ -46,6 +46,7 @@ import type {
   ObservationCreateRequest,
   ObservationUpdateRequest,
   OperatorProfile,
+  Page,
   OperatorProfileCreateRequest,
   OperatorProfileUpdateRequest,
   ProviderCatalogEntry,
@@ -603,6 +604,42 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         refreshing = false;
       }
     };
+    let readingResults = false;
+    let resultsPending = false;
+    // One read at a time: events that arrive during it, or during a replay, share the next one.
+    const refreshResults = async () => {
+      resultsPending = true;
+      if (readingResults || replaying) return;
+      readingResults = true;
+      const read = async <T,>(resource: "findings" | "evidence", load: Promise<Page<T>>, apply: (page: Page<T>) => void) => {
+        try {
+          const page = await load;
+          if (controller.signal.aborted) return;
+          apply(page);
+          const state = page.items.length ? "ready" : "empty";
+          setResourceStatus((current) => current[resource].state === state ? current : { ...current, [resource]: { state } });
+        } catch (error) {
+          if (controller.signal.aborted) return; // diagnostic-expected: another mission or project supersedes this read.
+          // diagnostic-expected: the client recorded this read; the collection reads again when the project runtime answers.
+          if (isProjectRuntimeUnavailable(error)) { awaitProjectRuntime(resource); return; }
+          void logCaughtDiagnostic(`interface.workspace.${resource}_refresh_failed`, `Mission ${resource} could not be refreshed from Core.`, error, "workspace_context");
+        }
+      };
+      while (!controller.signal.aborted && resultsPending && !replaying) {
+        resultsPending = false;
+        await Promise.all([
+          read("findings", api.listFindings(projectId, controller.signal), (page) => setFindings((current) => sameJson(current, page.items) ? current : page.items)),
+          // Keep the older pages the operator loaded; a new record only adds to the newest page.
+          read("evidence", api.listEvidence(projectId, controller.signal), (page) => setEvidenceState((current) => {
+            const next = current.items.length
+              ? { items: mergeEvidencePages(page.items, current.items), cursor: current.cursor }
+              : { items: page.items, cursor: page.nextCursor };
+            return sameJson(current, next) ? current : next;
+          })),
+        ]);
+      }
+      readingResults = false;
+    };
     const eventStream = new NebulaEventStream({
       apiBaseUrl: api.baseUrl,
       token: api.getToken(),
@@ -611,7 +648,11 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
         if (state === "connecting" || state === "reconnecting") replaying = true;
         setStreamState(state);
       },
-      onReplayComplete: () => { replaying = false; void refreshMissions(); },
+      onReplayComplete: () => {
+        replaying = false;
+        void refreshMissions();
+        if (resultsPending) void refreshResults();
+      },
       onEvent: (event) => {
         setEvents((current) => [event, ...current].slice(0, 100));
         if (!replaying && /^(run|task|stage|approval)\.|^harness\.usage$/.test(event.kind)) void refreshMissions();
@@ -623,26 +664,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
               if (!controller.signal.aborted) void logCaughtDiagnostic("interface.workspace_context.caught_failure_01", "A handled interface operation failed.", caughtError, "workspace_context");
             });
         }
-        if (event.kind === "finding.created" || event.kind === "finding.updated") {
-          void api.listFindings(projectId, controller.signal)
-            .then((page) => { if (!controller.signal.aborted) setFindings(page.items); })
-            .catch((caughtError) => {
-              if (!controller.signal.aborted) void logCaughtDiagnostic("interface.workspace_context.caught_failure_02", "A handled interface operation failed.", caughtError, "workspace_context");
-            });
-        }
-        if (event.kind === "evidence.created") {
-          void api.listEvidence(projectId, controller.signal)
-            .then((page) => {
-              if (controller.signal.aborted) return;
-              // Keep the older pages the operator loaded; a new record only adds to the newest page.
-              setEvidenceState((current) => current.items.length
-                ? { items: mergeEvidencePages(page.items, current.items), cursor: current.cursor }
-                : { items: page.items, cursor: page.nextCursor });
-            })
-            .catch((caughtError) => {
-              if (!controller.signal.aborted) void logCaughtDiagnostic("interface.workspace_context.caught_failure_03", "A handled interface operation failed.", caughtError, "workspace_context");
-            });
-        }
+        if (SAVED_RESULT_EVENT.test(event.kind)) void refreshResults();
       },
     });
     eventStream.connect();
@@ -1506,6 +1528,12 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   const missions = useMemo(() => ({ run, runs, selectMission, streamState }), [run, runs, selectMission, streamState]);
   return <WorkspaceContext.Provider value={value}><WorkspaceMissionsContext.Provider value={missions}><WorkspaceEventsContext.Provider value={events}>{children}</WorkspaceEventsContext.Provider></WorkspaceMissionsContext.Provider></WorkspaceContext.Provider>;
 }
+
+/**
+ * Core sends no event for a saved finding or evidence record. A tool saves both
+ * before it reports its end, and a task or mission ends after its tools.
+ */
+const SAVED_RESULT_EVENT = /^tool\.(complete|failed)$|^task\.(complete|completed|failed)$|^run\.(completed|failed|cancelled)$/;
 
 /** `first` followed by the records of `rest` it does not already hold. */
 function mergeEvidencePages(first: EvidenceSummary[], rest: EvidenceSummary[]): EvidenceSummary[] {

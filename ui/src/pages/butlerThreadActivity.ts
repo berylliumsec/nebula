@@ -47,6 +47,11 @@ export function activityFromEvent(current: ThreadActivity | undefined, event: Ch
       return { ...base, state: "running", detail: undefined,
         cards: known ? base.cards.map((item) => item.toolCallId === event.toolCallId ? { ...item, ...started } : item) : [...base.cards, started] };
     }
+    case "tool_queued":
+    case "tool_admitted": {
+      const wait = event.type === "tool_queued" ? { status: "queued", summary: event.detail } : { status: "running", summary: undefined };
+      return { ...base, cards: base.cards.map((item) => item.toolCallId === event.toolCallId ? { ...item, ...wait } : item) };
+    }
     case "tool_completed": {
       const done = card(event.toolCallId, event.capability, event.status, { displayName: event.displayName, summary: event.summary });
       const known = base.cards.some((item) => item.toolCallId === event.toolCallId);

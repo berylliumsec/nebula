@@ -1377,6 +1377,8 @@ interface WireChatStreamEvent extends JsonObject {
     | "interrupted"
     | "completed"
     | "tool_started"
+    | "tool_queued"
+    | "tool_admitted"
     | "tool_completed"
     | "approval_required"
     | "callback_required"
@@ -2519,15 +2521,10 @@ function mapAsset(value: WireAsset): AssetSummary {
           ? "internal"
           : "unknown",
     tags: value.tags ?? [],
-    serviceCount:
-      typeof value.metadata?.service_count === "number"
-        ? value.metadata.service_count
-        : undefined,
     findingCount:
       typeof value.metadata?.finding_count === "number"
         ? value.metadata.finding_count
         : undefined,
-    lastSeenAt: stringField(value.metadata?.last_seen_at),
     createdAt: value.created_at,
     updatedAt: value.updated_at,
   };
@@ -8003,6 +8000,15 @@ export class ApiClient {
     );
   }
 
+  /** How many services Core has recorded for each asset of a project. */
+  countAssetServices(engagementId: string, signal?: AbortSignal): Promise<Map<string, number>> {
+    return this.listAll<{ asset_id: string }>("services", signal, engagementId).then((services) => {
+      const counts = new Map<string, number>();
+      for (const { asset_id: assetId } of services) counts.set(assetId, (counts.get(assetId) ?? 0) + 1);
+      return counts;
+    });
+  }
+
   createAsset(body: AssetCreateRequest): Promise<AssetSummary> {
     const exposed =
       body.exposure === "external"
@@ -11262,6 +11268,19 @@ export class ApiClient {
           arguments: wire.arguments ?? wire.payload ?? {},
           step: wire.step ?? 0,
         });
+        return;
+      }
+      if (wire.type === "tool_queued" || wire.type === "tool_admitted") {
+        if (!wire.turn_id || !wire.tool_call_id || !wire.capability) return;
+        const call = {
+          turnId: wire.turn_id,
+          toolCallId: wire.tool_call_id,
+          capability: wire.capability,
+          displayName: wire.display_name ?? undefined,
+        };
+        onEvent(wire.type === "tool_queued"
+          ? { type: "tool_queued", ...call, detail: wire.detail || "Waiting for tool capacity" }
+          : { type: "tool_admitted", ...call });
         return;
       }
       if (wire.type === "tool_completed") {

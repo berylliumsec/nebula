@@ -1,6 +1,7 @@
 /* Domain surfaces: structured data, project records, settings, and runtime forms. */
 /* Structured data tables */
 .summary-strip { display: grid; grid-template-columns: repeat(4, 1fr); margin-bottom: 13px; overflow: hidden; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--surface); }
+.summary-strip-three { grid-template-columns: repeat(3, 1fr); }
 .summary-strip > div { display: flex; align-items: center; gap: 10px; min-height: 62px; padding: 11px 15px; border-right: 1px solid var(--border-soft); }
 .summary-strip > div:last-child { border-right: 0; }
 .summary-strip > div > span:last-child { display: flex; flex-direction: column; }
@@ -686,6 +687,7 @@ body:has(.settings-lens-backdrop) > .dialog-backdrop { z-index: 120; }
   .page-actions { width: 100%; }
   .page-actions .button { flex: 1; }
   .metric-grid, .finding-summary-grid, .summary-strip { grid-template-columns: 1fr 1fr; }
+  .summary-strip-three > div:last-child { grid-column: 1 / -1; }
   .summary-strip > div:nth-child(2) { border-right: 0; }
   .summary-strip > div:nth-child(-n + 2) { border-bottom: 1px solid var(--border-soft); }
   .mission-hero { align-items: flex-start; flex-direction: column; }

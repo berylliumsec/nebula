@@ -29,7 +29,7 @@ function Probe() {
     workspace: value.workspaceState, status: value.resourceStatus,
     library: value.libraryItems, harnesses: value.harnesses, assets: value.assets,
     run: missions.run, runs: missions.runs, events,
-    approvals: value.approvals, evidence: value.evidence, engagement: value.engagement?.id,
+    approvals: value.approvals, evidence: value.evidence, findings: value.findings, engagement: value.engagement?.id,
     workspacePath: value.engagement?.workspacePath,
     projects: value.engagements.map((project) => project.id),
     observations: value.observations,
@@ -592,6 +592,33 @@ describe("mission snapshot and replay integration", () => {
     fixture.methods.listApprovals.mockResolvedValue({ items: [] });
     act(() => fixture.streams[0].options.onEvent({ ...completion, kind: "approval.expired", payload: { approval_id: "approval-1", status: "expired" } }));
     await waitFor(() => expect(state().approvals).toEqual([]));
+  });
+
+  it("reads findings and evidence again after a tool ends, one read at a time", async () => {
+    await mount();
+    await waitFor(() => expect(fixture.streams).toHaveLength(1));
+    const stream = fixture.streams.at(-1)!;
+    const { listFindings, listEvidence } = fixture.methods;
+    const calls = () => [listFindings.mock.calls.length, listEvidence.mock.calls.length];
+    const before = calls();
+    const send = (kind: string) => stream.options.onEvent({ ...completion, id: kind, kind });
+    // A replay of many old events is one read, once it is complete.
+    act(() => { for (let index = 0; index < 5; index += 1) send("tool.complete"); });
+    expect(calls()).toEqual(before);
+    await act(async () => stream.options.onReplayComplete());
+    expect(calls()).toEqual(before.map((count) => count + 1));
+
+    let finish!: (value: unknown) => void;
+    listFindings.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    listFindings.mockResolvedValue({ items: [{ id: "finding-1" }] });
+    listEvidence.mockResolvedValue({ items: [{ id: "evidence-1" }] });
+    await act(async () => { send("tool.running"); send("tool.complete"); send("tool.failed"); send("tool.complete"); });
+    expect(calls()).toEqual(before.map((count) => count + 2));
+    await act(async () => finish({ items: [] }));
+    await waitFor(() => expect(state().findings).toEqual([{ id: "finding-1" }]));
+    expect(state().evidence).toEqual([{ id: "evidence-1" }]);
+    expect(state().status).toMatchObject({ findings: { state: "ready" }, evidence: { state: "ready" } });
+    expect(calls()).toEqual(before.map((count) => count + 3));
   });
 
   it("refetches when another event arrives during a snapshot request", async () => {

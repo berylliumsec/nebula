@@ -375,4 +375,42 @@ describe("mission events as Core records them", () => {
     expect(model).toMatchObject({ status: "cancelled", attentionCount: 0 });
     expect(model.entries.filter((entry) => entry.status === "active")).toHaveLength(0);
   });
+
+  const states = (events: RunEvent[], status: "running" | "complete" | "failed" = "running") =>
+    Object.fromEntries(activityLedgerFromMission(run({ status }), events).entries.map((entry) => [entry.sourceEvent!.kind, entry.statusLabel]));
+
+  it("ends a context compaction with its result", () => {
+    const attempt = { task_id: "task-1", attempt: 1 };
+    const started = event(1, "context.compaction_started", attempt);
+    expect(states([started])).toEqual({ "context.compaction_started": "Running" });
+    expect(states([started, event(2, "context.compacted", attempt)])).toEqual({ "context.compacted": "Completed" });
+    expect(states([started, event(2, "context.compaction_failed", attempt)])).toEqual({ "context.compaction_failed": "Failed" });
+  });
+
+  it("follows one harness turn from its start to its end, and records what only happened once", () => {
+    const turn = { harness_turn_id: "turn-1" };
+    const events = [
+      event(1, "harness.started", turn),
+      event(2, "harness.turn_status", { ...turn, item_status: "running", title: "Turn status" }),
+      event(3, "harness.status", { ...turn, payload: { phase: "running" } }),
+      event(4, "harness.message_delta", { ...turn, delta: "Hi" }),
+      event(5, "harness.usage", turn), event(6, "harness.checkpoint", turn), event(7, "harness.steered", turn),
+      event(8, "harness.notice", { ...turn, title: "Codex request declined", payload: { severity: "warning" } }),
+    ];
+    const records = {
+      "harness.status": "Recorded", "harness.message_delta": "Recorded", "harness.usage": "Recorded",
+      "harness.checkpoint": "Recorded", "harness.steered": "Recorded", "harness.notice": "Recorded",
+    };
+    expect(states(events)).toEqual({ ...records, "harness.turn_status": "Running" });
+    expect(states([...events, event(9, "harness.completed", turn)])).toEqual({ ...records, "harness.completed": "Completed" });
+    expect(states([...events, event(9, "harness.interrupted", turn)])["harness.interrupted"]).toBe("Interrupted");
+    expect(states([...events, event(9, "harness.error", turn)])["harness.error"]).toBe("Failed");
+  });
+
+  it("shows waiting work as queued and leaves nothing running once the mission has ended", () => {
+    const events = [event(1, "run.queued"), event(2, "task.retry_scheduled", { task_id: "task-1" }), event(3, "harness.started", { harness_turn_id: "turn-1" })];
+    expect(states(events)).toEqual({ "run.queued": "Queued", "task.retry_scheduled": "Queued", "harness.started": "Running" });
+    expect(new Set(Object.values(states(events, "complete")))).toEqual(new Set(["Completed"]));
+    expect(new Set(Object.values(states(events, "failed")))).toEqual(new Set(["Interrupted"]));
+  });
 });

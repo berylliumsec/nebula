@@ -1051,9 +1051,9 @@ export interface AssetSummary {
   criticality: "critical" | "high" | "medium" | "low" | "info";
   exposure: "external" | "internal" | "unknown";
   tags: string[];
+  /** Preview data only; Core keeps services as their own records. */
   serviceCount?: number;
   findingCount?: number;
-  lastSeenAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -2391,6 +2391,22 @@ export type ChatStreamEvent =
       arguments: Record<string, unknown>;
       step: number;
     }
+  /** The started call waits for tool capacity; `tool_admitted` says it runs. */
+  | {
+      type: "tool_queued";
+      turnId: Identifier;
+      toolCallId: Identifier;
+      capability: string;
+      displayName?: string;
+      detail: string;
+    }
+  | {
+      type: "tool_admitted";
+      turnId: Identifier;
+      toolCallId: Identifier;
+      capability: string;
+      displayName?: string;
+    }
   | {
       type: "tool_completed";
       turnId: Identifier;
@@ -3316,6 +3332,7 @@ export interface SetupStatus {
     status:
       | "detecting_runner"
       | "needs_runner"
+      | "needs_image"
       | "preparing_image"
       | "ready"
       | "disabled"
@@ -3910,6 +3927,9 @@ export type RunEventKind =
   | "finding.updated"
   | "evidence.created"
   | "system.notice"
+  | `run.${string}`
+  | `task.${string}`
+  | `context.${string}`
   | `harness.${string}`;
 
 export interface RunEvent<T = Record<string, unknown>> {

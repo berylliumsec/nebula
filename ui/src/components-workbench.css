@@ -2377,7 +2377,6 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
   .assets-table td:nth-child(3)::before { content: "Criticality"; }
   .assets-table td:nth-child(4)::before { content: "Services"; }
   .assets-table td:nth-child(5)::before { content: "Findings"; }
-  .assets-table td:nth-child(6)::before { content: "Observed"; }
   .findings-table td:nth-child(1)::before { content: "Severity"; }
   .findings-table td:nth-child(3)::before { content: "Status"; }
   .findings-table td:nth-child(4)::before { content: "Assets"; }
@@ -2644,7 +2643,6 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
   .assets-table td:nth-child(3)::before { content: "Criticality"; }
   .assets-table td:nth-child(4)::before { content: "Services"; }
   .assets-table td:nth-child(5)::before { content: "Findings"; }
-  .assets-table td:nth-child(6)::before { content: "Observed"; }
   .findings-table td:nth-child(1)::before { content: "Severity"; }
   .findings-table td:nth-child(3)::before { content: "Status"; }
   .findings-table td:nth-child(4)::before { content: "Assets"; }

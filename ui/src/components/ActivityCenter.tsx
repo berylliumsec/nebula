@@ -22,7 +22,7 @@ const AssistantMarkdown = lazy(() => import("./AssistantMarkdown").then((module)
 const eventIcons: Partial<Record<RunEventKind, typeof Activity>> = {
   "approval.requested": ShieldAlert,
   "finding.updated": FileCheck2,
-  "tool.completed": TerminalSquare,
+  "tool.complete": TerminalSquare,
   "tool.failed": X,
   "task.blocked": ShieldAlert,
   "task.turn_completed": Bot,

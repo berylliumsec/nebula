@@ -6,7 +6,11 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { ExecutionLanguage } from "../api/types";
+import { useEffect, useState } from "react";
+import type { ApiClient } from "../api/client";
+import { readWhenProjectReady } from "../api/projectRuntime";
+import type { ExecutionLanguage, RunEvent, SetupStatus } from "../api/types";
+import { missionEventStatus, normalizeActivityStatus } from "../components/activityLedgerModel";
 import { AssistantMarkdown } from "../components/AssistantMarkdown";
 import { PageHeader } from "../components/PageHeader";
 import { ProjectSummaryCards } from "../components/ProjectSummaryCards";
@@ -14,6 +18,7 @@ import { ProjectWorkOverview } from "../components/ProjectWorkOverview";
 export { formatProjectModelCost } from "../components/ProjectSummaryCards";
 import { NewMissionButton, StopMissionButton } from "../components/MissionControls";
 import { useWorkspace, useWorkspaceEvents, useWorkspaceMissions } from "../state/WorkspaceContext";
+import { logCaughtDiagnostic } from "../diagnostics";
 import { useChrome } from "../state/ChromeContext";
 import { useTheme } from "../state/ThemeContext";
 import { projectRoot, projectSurface } from "../resourceRoutes";
@@ -22,21 +27,65 @@ type EventStepState = "complete" | "running" | "waiting" | "failed" | "stopped" 
 
 const noRunnableLanguages = new Set<ExecutionLanguage>();
 
-function eventStepState(kind: string): EventStepState {
-  if (kind.includes("failed") || kind.includes("blocked")) return "failed";
-  if (kind.includes("cancelled") || kind === "run.stop_requested" || kind === "tool.denied" || kind === "approval.expired") return "stopped";
-  if (kind.includes("waiting") || kind === "approval.requested" || kind === "tool.requested") return "waiting";
-  if (kind === "task.turn_completed" || kind === "task.continuing" || kind === "task.retry_scheduled") return "running";
-  if (kind.includes("complete") || kind.includes("verified") || kind.includes("resolved") || kind.includes("created") || kind === "finding.updated") return "complete";
-  if (kind.includes("started") || kind === "tool.running" || kind === "run.progress" || kind.includes("status_changed") || kind === "agent.message") return "running";
-  return "queued";
+/** The step an event reports; `ended` is true once its mission has finished, when no step is still under way. */
+function eventStepState(event: RunEvent, ended: boolean): EventStepState {
+  const raw = missionEventStatus(event.kind, event.payload);
+  if (raw === "blocked") return "failed";
+  if (event.kind === "run.stop_requested") return "stopped";
+  switch (normalizeActivityStatus(raw)) {
+    case "complete": return "complete";
+    case "failed": return "failed";
+    case "cancelled": return "stopped";
+    case "attention": return ended ? "complete" : "waiting";
+    case "queued": return ended ? "complete" : "queued";
+    default: return ended ? "complete" : "running";
+  }
+}
+
+const TERMINAL_LABELS: Record<SetupStatus["terminal"]["status"], string> = {
+  ready: "Ready",
+  detecting_runner: "Checking…",
+  needs_runner: "Docker or Podman needed",
+  needs_image: "Kali image not prepared",
+  preparing_image: "Preparing Kali image…",
+  disabled: "Disabled",
+  error: "Needs attention",
+};
+
+type TerminalSetup = { projectId: string; terminal?: SetupStatus["terminal"]; failed?: boolean };
+
+/** The selected project's Terminal setup. Core's health answer covers the host, not a project's runner. */
+function useProjectTerminal(api: ApiClient | undefined, projectId: string | undefined): TerminalSetup | undefined {
+  const [setup, setSetup] = useState<TerminalSetup>();
+  useEffect(() => {
+    if (!api || !projectId) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const load = async () => {
+      try {
+        const { terminal } = await readWhenProjectReady(api.projectRuntime, () => api.setupStatus(controller.signal, projectId), controller.signal);
+        if (controller.signal.aborted) return;
+        setSetup({ projectId, terminal });
+        if (["detecting_runner", "preparing_image"].includes(terminal.status)) timer = window.setTimeout(() => void load(), 1_000);
+      } catch (error) {
+        if (controller.signal.aborted) return; // diagnostic-expected: another project or page supersedes this read.
+        void logCaughtDiagnostic("interface.overview_page.terminal_setup_failed", "The project's Terminal setup could not be read.", error, "overview_page");
+        setSetup({ projectId, failed: true });
+      }
+    };
+    void load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [api, projectId]);
+  return setup?.projectId === projectId ? setup : undefined;
 }
 
 export function OverviewPage() {
   const { setActivityOpen } = useChrome();
   const { resolvedTheme } = useTheme();
   const studioDark = resolvedTheme === "studio-dark";
-  const { approvals, assets, engagement, engagements, findings, health } = useWorkspace();
+  const { api, approvals, assets, engagement, engagements, findings } = useWorkspace();
+  const terminalSetup = useProjectTerminal(api, engagement?.id);
+  const terminalStatus = terminalSetup?.terminal?.status;
   const { run } = useWorkspaceMissions();
   const events = useWorkspaceEvents();
   const parentProject = engagements?.find((project) => project.id === engagement?.parentEngagementId);
@@ -44,6 +93,7 @@ export function OverviewPage() {
   const completedTasks = run?.completedTasks ?? 0;
   const totalTasks = run?.totalTasks ?? 0;
   const progress = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+  const missionEnded = ["complete", "failed", "cancelled"].includes(run?.status ?? "");
   const missionTitle = run?.title;
   const missionStatus = run?.status.replace("_", " ");
   const priorityFinding = findings.find((finding) => finding.severity === "critical") ?? findings[0];
@@ -118,7 +168,7 @@ export function OverviewPage() {
           </div>}
           {events.length > 0 ? (
             <ol className="mission-steps">
-              {events.slice(0, 5).map((event) => { const state = eventStepState(event.kind); return (
+              {events.slice(0, 5).map((event) => { const state = eventStepState(event, missionEnded); return (
                 <li className={state} key={event.id}>
                   <span className="step-state">{state === "complete" ? <CheckCircle2 size={16} /> : state === "running" ? <span /> : state === "waiting" ? <Clock3 size={13} /> : state === "failed" || state === "stopped" ? <CircleAlert size={13} /> : null}</span>
                   <div className="mission-step-summary">
@@ -138,7 +188,7 @@ export function OverviewPage() {
             <ShieldCheck size={20} aria-hidden="true" />
           </header>
           <dl className="policy-facts">
-            <div><dt>Runner</dt><dd><span className={`status-dot ${health?.runner === "ready" ? "healthy" : "unavailable"}`} /> {health?.runner ?? "Core unavailable"}</dd></div>
+            <div><dt>Terminal</dt><dd title={terminalSetup?.terminal?.detail}><span className={`status-dot ${terminalStatus === "ready" ? "healthy" : !api || terminalSetup?.failed || ["needs_runner", "error"].includes(terminalStatus ?? "") ? "unavailable" : "warning"}`} /> {!api ? "Core unavailable" : terminalSetup?.failed ? "Status unavailable" : terminalStatus ? TERMINAL_LABELS[terminalStatus] : "Checking…"}</dd></div>
             <div><dt>Assets</dt><dd>{assets.length} loaded</dd></div>
             <div><dt>Validated</dt><dd>{validatedFindings.length} finding{validatedFindings.length === 1 ? "" : "s"}</dd></div>
             <div><dt>Pending</dt><dd><Clock3 size={14} /> {approvals.length} approval{approvals.length === 1 ? "" : "s"}</dd></div>

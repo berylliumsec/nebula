@@ -52,7 +52,7 @@ interface ContainerTerminalPanelProps {
   capturedBy?: string;
   onUploadEvidence?: (request: EvidenceUploadRequest) => Promise<EvidenceSummary>;
   setupTerminalDetail?: string;
-  setupTerminalStatus?: "detecting_runner" | "needs_runner" | "preparing_image" | "ready" | "disabled" | "error";
+  setupTerminalStatus?: "detecting_runner" | "needs_runner" | "needs_image" | "preparing_image" | "ready" | "disabled" | "error";
   commandRequest?: { id: string; source: string };
   onCommandAccepted?: (id: string) => void;
 }
