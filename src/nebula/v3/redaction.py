@@ -17,15 +17,19 @@ decides whether any pattern can match before a pattern runs.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
-_PRIVATE_KEY = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?"
-    r"-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.DOTALL,
-)
+# A private key and a JWT are searched in steps (``_private_key_spans``,
+# ``_jwt_spans``). One pattern for either takes quadratic time on text that
+# repeats its beginning, and ``re`` lets nothing else run meanwhile.
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PRIVATE_KEY_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+_JWT_START = re.compile(r"\beyJ")
+# Whole runs of three or more dotted segments, the only text that holds a JWT.
+_DOTTED = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}")
 _KNOWN_TOKEN = re.compile(
     r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|"
     r"github_pat_[A-Za-z0-9_]{22,}|sk-[A-Za-z0-9_-]{20,}|"
@@ -36,7 +40,7 @@ _KNOWN_TOKEN = re.compile(
 # A Basic credential pair is base64 (mixed case, digits, "+", "/" or "="),
 # which prose such as "Basic authentication" is not.
 _BASIC_AUTH = re.compile(
-    r"\b(?i:basic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/=]|[a-z][A-Za-z0-9+/]*[A-Z]))"
+    r"\b(?i:basic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/=]|[a-z][A-Z]))"
     r"[A-Za-z0-9+/]{12,}={0,2}"
 )
 _QUERY_SECRET = re.compile(
@@ -49,7 +53,6 @@ _LABELED_SECRET = re.compile(
     r"aws[_-]?secret[_-]?access[_-]?key|client[_-]?secret|password|"
     r"passwd|secret)\b\s*[:=]\s*[\"']?)(?!\[REDACTED)[^\s\"',;]{8,}"
 )
-_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 # Prefilters run on ``value.lower()``: one plain alternation of lowercase
 # literals is several times faster than a ``(?i)`` one. Every match of a
@@ -127,6 +130,54 @@ def held_token_bytes(value: bytes) -> int:
     return held if key is None else max(held, len(value) - key.start())
 
 
+def _private_key_spans(value: str) -> Iterator[tuple[int, int]]:
+    position = 0
+    while begin := _PRIVATE_KEY_BEGIN.search(value, position):
+        end = _PRIVATE_KEY_END.search(value, begin.end())
+        if end is None:
+            return
+        position = end.end()
+        yield begin.start(), position
+
+
+def _jwt_spans(value: str) -> Iterator[tuple[int, int]]:
+    """What ``_JWT.finditer`` finds, looking at each segment once.
+
+    Whether a JWT starts in a segment depends on the two after it, so when the
+    first ``eyJ`` of a segment starts none, no later one in it does.
+    """
+
+    for run in _DOTTED.finditer(value):
+        position, end = run.span()
+        while (first := value.find(".", position, end)) >= 0:
+            if value.find(".", first + 1, end) < 0:
+                break
+            start = _JWT_START.search(value, position, first)
+            token = _JWT.match(value, start.start()) if start else None
+            if token is None:
+                position = first + 1
+            else:
+                position = token.end()
+                yield token.span()
+
+
+def _replaced(value: str, spans: Iterator[tuple[int, int]], label: str) -> str:
+    parts: list[str] = []
+    position = 0
+    for start, end in spans:
+        parts += value[position:start], label
+        position = end
+    return "".join(parts) + value[position:] if parts else value
+
+
+def _without_private_keys(value: str) -> str:
+    return _replaced(value, _private_key_spans(value), "[REDACTED PRIVATE KEY]")
+
+
+def _without_jwts(value: str) -> str:
+    return _replaced(value, _jwt_spans(value), "[REDACTED JWT]")
+
+
 def redact_text(value: str) -> str:
     """Hide PEM private keys, Bearer values, JWTs and known-prefix tokens.
 
@@ -137,9 +188,9 @@ def redact_text(value: str) -> str:
 
     if _OBVIOUS_TRIGGERS.search(_lowered(value)) is None:
         return value
-    redacted = _PRIVATE_KEY.sub("[REDACTED PRIVATE KEY]", value)
+    redacted = _without_private_keys(value)
     redacted = _BEARER_TOKEN.sub("Bearer [REDACTED]", redacted)
-    redacted = _JWT.sub("[REDACTED JWT]", redacted)
+    redacted = _without_jwts(redacted)
     return _KNOWN_TOKEN.sub("[REDACTED TOKEN]", redacted)
 
 
@@ -157,12 +208,12 @@ def redact_text_strict(value: str) -> str:
     strict = _STRICT_TRIGGERS.search(lowered) is not None
     redacted = value
     if obvious:
-        redacted = _PRIVATE_KEY.sub("[REDACTED PRIVATE KEY]", redacted)
+        redacted = _without_private_keys(redacted)
         redacted = _BEARER_TOKEN.sub("Bearer [REDACTED]", redacted)
     if strict:
         redacted = _BASIC_AUTH.sub("Basic [REDACTED]", redacted)
     if obvious:
-        redacted = _JWT.sub("[REDACTED JWT]", redacted)
+        redacted = _without_jwts(redacted)
         redacted = _KNOWN_TOKEN.sub("[REDACTED TOKEN]", redacted)
     if strict:
         redacted = _QUERY_SECRET.sub(r"\1[REDACTED]", redacted)
@@ -198,22 +249,26 @@ def _safe_cut(buffer: str, cut: int) -> int:
         if buffer[index].isspace():
             cut = index + 1
             break
-    for marker in _PRIVATE_KEY_BEGIN.finditer(buffer):
-        if marker.start() >= cut:
+    begin = _PRIVATE_KEY_BEGIN.search(buffer)
+    while begin is not None and begin.start() < cut:
+        end = _PRIVATE_KEY_END.search(buffer, begin.end())
+        if end is None or end.end() > cut:
+            cut = begin.start()
             break
-        block = _PRIVATE_KEY.match(buffer, marker.start())
-        if block is None or block.end() > cut:
-            cut = marker.start()
-            break
+        begin = _PRIVATE_KEY_BEGIN.search(buffer, end.end())
     moved = True
     while moved and cut > 0:
         moved = False
-        for pattern in (_BEARER_TOKEN, _JWT, _KNOWN_TOKEN):
-            for match in pattern.finditer(buffer, 0, len(buffer)):
-                if match.start() >= cut:
+        for spans in (
+            (match.span() for match in _BEARER_TOKEN.finditer(buffer)),
+            _jwt_spans(buffer),
+            (match.span() for match in _KNOWN_TOKEN.finditer(buffer)),
+        ):
+            for first, last in spans:
+                if first >= cut:
                     break
-                if match.end() > cut:
-                    cut = match.start()
+                if last > cut:
+                    cut = first
                     moved = True
                     break
     return cut

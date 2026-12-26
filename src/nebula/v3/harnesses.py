@@ -128,8 +128,10 @@ from .context import estimate_tokens
 from .recovery_markers import (
     GOAL_PROVIDER_RETRY,
     GOAL_RUNTIME_STOP_CONTINUES,
+    GOAL_PAUSED_BY_TURN,
     GOAL_USAGE_ESTIMATED,
     GOAL_USAGE_UNKNOWN,
+    paused_by_turn,
     RUNTIME_STOP_CONTINUE_WINDOW_SECONDS,
     HARNESS_QUEUED_CORE_RESTART_PAUSE,
     HARNESS_RUNTIME_STOP,
@@ -15468,6 +15470,7 @@ class HarnessRuntimeService:
                             action="pause",
                             reason=reason[:2_000],
                         ),
+                        ended_turn_id=settling_turn_id,
                     )
                 )
                 return
@@ -15739,6 +15742,7 @@ class HarnessRuntimeService:
         """Prepare and claim a goal turn while recovery defers this session."""
         from .chat_assistant_config import chat_assistant_config
         from .chat_goals import ChatGoalService
+        from .chat_queue import follow_up_goes_first
 
         switcher = self.store.runtime_switch_service
         if switcher is not None:
@@ -15784,14 +15788,7 @@ class HarnessRuntimeService:
                 queue = await self.store.get(ChatQueue, "chat-queue-" + session_id)
             except NotFoundError:  # diagnostic-expected: no follow-up queue exists yet
                 queue = None
-            if (
-                queue is not None
-                and not queue.paused
-                and any(
-                    item["status"] in {"queued", "claiming", "sending"}
-                    for item in queue.items
-                )
-            ):
+            if queue is not None and follow_up_goes_first(queue):
                 # A saved operator follow-up owns the next available turn.
                 # Its turn will carry this running goal and settle it normally.
                 return None
@@ -18122,9 +18119,13 @@ class HarnessRuntimeService:
             return goal.id, ""
 
         def still_paused_by_it(latest: ChatGoal) -> None:
-            if latest.status != ChatGoalStatus.PAUSED or latest.linked_turn_ids[
-                -1:
-            ] != [original.id]:
+            pause = latest.metadata.get(GOAL_PAUSED_BY_TURN)
+            if (
+                latest.status != ChatGoalStatus.PAUSED
+                or latest.paused_at is None
+                or pause
+                != paused_by_turn(original.id, latest.paused_at)[GOAL_PAUSED_BY_TURN]
+            ):
                 raise HarnessStateError(
                     f"this response belongs to a goal that is {latest.status.value} "
                     "for another reason; resume the goal to continue it"
@@ -18141,6 +18142,20 @@ class HarnessRuntimeService:
         """Create and start a linked replacement without changing prior execution."""
 
         original = await self.store.get(HarnessTurn, turn_id)
+        session_id = original.chat_session_id
+        if session_id is None:
+            return await self._retry_turn(original, actor_id=actor_id)
+        if session_id in self._dispatching_goal_sessions:
+            raise HarnessStateError("this chat is already starting its next response")
+        # The retry resumes its goal before its turn exists. Until then the
+        # goal looks idle, and the idle-goal pass would start a turn for it.
+        self._dispatching_goal_sessions.add(session_id)
+        try:
+            return await self._retry_turn(original, actor_id=actor_id)
+        finally:
+            self._dispatching_goal_sessions.discard(session_id)
+
+    async def _retry_turn(self, original: HarnessTurn, *, actor_id: str) -> HarnessTurn:
         if original.status not in {
             HarnessTurnStatus.FAILED,
             HarnessTurnStatus.CANCELLED,
@@ -18304,7 +18319,9 @@ class HarnessRuntimeService:
                 Exception
             ):  # diagnostic-expected: re-raised once the goal is paused again
                 if lifted_pause:
-                    await self._pause_goal(chat.id, lifted_pause)
+                    await self._pause_goal(
+                        chat.id, lifted_pause, settling_turn_id=original_chat_turn.id
+                    )
                 raise
             replacement = await self.store.update(
                 HarnessTurn,
@@ -25135,6 +25152,7 @@ class HarnessRuntimeService:
                         execution_claimed_at=None,
                     )
                 if goal.status == ChatGoalStatus.RUNNING and not retrying:
+                    metadata.update(paused_by_turn(owner.id, now))
                     changes.update(
                         status=ChatGoalStatus.PAUSED,
                         paused_at=now,

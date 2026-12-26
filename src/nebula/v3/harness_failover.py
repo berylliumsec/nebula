@@ -327,13 +327,13 @@ async def _project_event(
 
 
 async def _queue_waiting(store: NebulaStore, session_id: str) -> bool:
+    from .chat_queue import follow_up_goes_first
+
     try:
         queue = await store.get(ChatQueue, "chat-queue-" + session_id)
     except NotFoundError:  # diagnostic-expected: no follow-up queue exists yet
         return False
-    return not queue.paused and any(
-        item["status"] in {"queued", "claiming", "sending"} for item in queue.items
-    )
+    return follow_up_goes_first(queue)
 
 
 async def run_turn_on_other_harness(runtime: Any, harness_turn_id: str) -> bool:

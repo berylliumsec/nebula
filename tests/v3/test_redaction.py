@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from nebula.v3 import redaction
 from nebula.v3.redaction import (
     StatefulRedactor,
     redact_text,
@@ -368,3 +369,41 @@ def test_clean_tool_output_takes_the_fast_path():
 
     assert elapsed(redact_text) * 3 < elapsed(old_redact_text)
     assert elapsed(sanitize_display_text) * 3 < elapsed(old_sanitize_display_text)
+
+
+def test_hostile_repetitions_are_redacted_in_linear_time():
+    started = time.monotonic()
+    for unit in (
+        "eyJa-",
+        "eyJa.",
+        "a.eyJa ",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN ",
+    ):
+        redact_text(unit * 100_000)
+        StatefulRedactor().feed(unit * 20_000)
+    redact_text_strict("basic " + "a" * 300_000)
+    assert time.monotonic() - started < 10
+
+
+def test_stepwise_search_finds_what_the_whole_patterns_found():
+    jwt = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+    key = re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?"
+        r"-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        re.DOTALL,
+    )
+    pieces = (
+        ["eyJ", "eyJa", "a", "-", "--", "_", ".", ".", ".", " ", "é", "/", "\n"],
+        ["-----BEGIN PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----", "-----", "x"],
+    )
+    random_source = random.Random(82)
+    for _ in range(20_000):
+        value = "".join(random_source.choices(pieces[0], k=14))
+        assert list(redaction._jwt_spans(value)) == [
+            match.span() for match in jwt.finditer(value)
+        ], value
+        value = "".join(random_source.choices(pieces[1], k=8))
+        assert list(redaction._private_key_spans(value)) == [
+            match.span() for match in key.finditer(value)
+        ], value

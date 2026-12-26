@@ -151,6 +151,19 @@ def _ready_item(queue: ChatQueue) -> dict | None:
     return ready if ready is not None and ready["status"] == "queued" else None
 
 
+def follow_up_goes_first(queue: ChatQueue) -> bool:
+    """Whether a follow-up owns the next turn: one is being sent or can be.
+
+    One behind a follow-up that needs review does not: nothing sends it until
+    the operator has decided, so other work must not wait for it.
+    """
+
+    return _ready_item(queue) is not None or (
+        not queue.paused
+        and any(item["status"] in {"claiming", "sending"} for item in queue.items)
+    )
+
+
 async def follow_up_ready(store, session_id: str) -> bool:
     """Whether a follow-up waits for this conversation's current response to end."""
 

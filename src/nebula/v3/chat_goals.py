@@ -11,6 +11,7 @@ from .recovery_markers import (
     GOAL_USAGE_ESTIMATED,
     GOAL_USAGE_UNKNOWN,
     OPERATOR_RECOVERY_PAUSE,
+    paused_by_turn,
 )
 from .async_utils import MaybeAsync, call_async
 
@@ -1175,8 +1176,12 @@ class ChatGoalService:
         retain_execution_claim: bool = False,
         defer_start: bool = False,
         hold_id: str | None = None,
+        ended_turn_id: str | None = None,
     ) -> ChatGoal:
         """Apply one goal action.
+
+        ``ended_turn_id`` names the turn whose end pauses the goal, so a retry
+        of that turn may resume it.
 
         ``retain_execution_claim`` is for a pause while project recovery is
         held: the claim names an interrupted owner's step whose effect is
@@ -1246,6 +1251,11 @@ class ChatGoalService:
                 "elapsed_seconds": goal.active_elapsed_seconds(now),
                 "blocked_reason": body.reason,
             }
+            if ended_turn_id is not None:
+                changes["metadata"] = {
+                    **goal.metadata,
+                    **paused_by_turn(ended_turn_id, now),
+                }
             # Pause stops the goal continuing; it does not stop the turn in
             # flight (Stop does). While a live turn holds the goal's claim,
             # the claim stays with it: the turn checks it before every step

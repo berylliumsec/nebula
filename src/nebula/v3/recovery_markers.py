@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
 
 # ChatGoal.metadata key: the goal was paused by the operator during recovery.
@@ -25,6 +26,17 @@ GOAL_PROVIDER_RETRY = "provider_auto_retry"
 # ChatGoal.metadata key: the last explicit resume and its dispatch instruction.
 # An idle worker can continue it if the latest turn predates that request.
 GOAL_RESUME_DISPATCH = "resume_dispatch"
+# Goal metadata: the turn whose end paused the goal, and that pause's time. A
+# later pause has another time, so the entry never names an operator's pause.
+GOAL_PAUSED_BY_TURN = "paused_by_turn"
+
+
+def paused_by_turn(turn_id: str, paused_at: datetime) -> dict[str, dict[str, str]]:
+    return {
+        GOAL_PAUSED_BY_TURN: {"turn_id": turn_id, "paused_at": paused_at.isoformat()}
+    }
+
+
 # Goal metadata: a completed answer reported no token usage, so a token limit
 # cannot be kept; or a stopped turn was charged an estimate of its prompt.
 GOAL_USAGE_UNKNOWN = "usage_unknown"

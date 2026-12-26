@@ -55,7 +55,7 @@ from .domain import (
 )
 from . import output_views
 from .output_views import json_view
-from .redaction import redacted_display
+from .redaction import held_token_bytes, redacted_display
 from .storage import NebulaStore, NotFoundError
 
 
@@ -1020,7 +1020,7 @@ class ToolOutputService:
             line_floor = start_line if artifact.id == start_artifact else 1
             pretty = self._pretty_json(artifact)
             stream_label = _stream_label(artifact)
-            cut_lines: list[int] = []
+            partial: dict[int, str] = {}
             try:
                 with (
                     io.BytesIO(pretty)
@@ -1032,7 +1032,7 @@ class ToolOutputService:
                         matcher=matcher,
                         context_lines=context_lines,
                         line_floor=line_floor,
-                        cut_lines=cut_lines,
+                        partial=partial,
                     ):
                         bounded_context = []
                         for line in context:
@@ -1083,9 +1083,9 @@ class ToolOutputService:
                     "search time budget exhausted; continue with continuation_cursor"
                 )
             cut.extend(
-                f"line {line} of artifact {artifact.id} was searched only in its first "
-                f"{MAX_SEARCH_LINE_BYTES // (1024 * 1024)} MiB; read the rest with tool_output.read"
-                for line in cut_lines[: max(0, 5 - len(cut))]
+                f"line {line} of artifact {artifact.id} {problem}; "
+                "read it with tool_output.read"
+                for line, problem in list(partial.items())[: max(0, 5 - len(cut))]
             )
             if next_cursor is not None:
                 break
@@ -1920,7 +1920,7 @@ class WorkspaceOutputService:
                     raise ToolOutputQueryError("workspace search file budget exhausted")
                 scanned_files += 1
                 line_floor = start_line if relative == start_path else 1
-                cut_lines: list[int] = []
+                partial: dict[int, str] = {}
                 try:
                     with candidate.open("rb") as stream:
                         prefix = stream.read(
@@ -1935,7 +1935,7 @@ class WorkspaceOutputService:
                             matcher=matcher,
                             context_lines=context_lines,
                             line_floor=line_floor,
-                            cut_lines=cut_lines,
+                            partial=partial,
                         ):
                             bounded_context = []
                             for line in context:
@@ -1978,11 +1978,9 @@ class WorkspaceOutputService:
                 except OSError as exc:
                     # diagnostic-expected: retained in the bounded unreadable list and incomplete status.
                     inaccessible(exc)
-                if cut_lines and cut is None:
-                    cut = (
-                        f"line {cut_lines[0]} of {relative} is longer than "
-                        f"{MAX_SEARCH_LINE_BYTES // (1024 * 1024)} MiB and was searched only to there"
-                    )
+                if partial and cut is None:
+                    cut_line, problem = next(iter(partial.items()))
+                    cut = f"line {cut_line} of {relative} {problem}"
                 if next_cursor is not None:
                     break
         except ToolOutputQueryError as exc:
@@ -2055,8 +2053,8 @@ class WorkspaceOutputService:
             encoded_size = 0
             continuation: int | None = None
             next_offset = 0
-            cut_lines: list[int] = []
-            for line_no, raw in _iter_lines(stream, cut_lines):
+            partial: dict[int, str] = {}
+            for line_no, raw in _iter_lines(stream, partial):
                 if line_no < starting_line:
                     continue
                 if len(lines) >= line_count:
@@ -2084,7 +2082,7 @@ class WorkspaceOutputService:
                     item["line_truncated"] = True
                     continuation = line_no
                     next_offset = offset + len(shown)
-                elif cut_lines and cut_lines[-1] == line_no:
+                elif line_no in partial:
                     # The end of what is held of a line beyond the limit.
                     item["line_truncated"] = True
                     continuation = line_no + 1
@@ -2148,6 +2146,10 @@ class WorkspaceOutputService:
         return candidate
 
 
+class _LineTimedOut(ToolOutputQueryError):
+    """One line took a regular expression longer than its own limit."""
+
+
 class _Matcher:
     def __init__(
         self,
@@ -2189,9 +2191,7 @@ class _Matcher:
                 if granted < self.regex_seconds:
                     # The search budget cut the regex short; its own guard did not.
                     raise _SearchBudgetExhausted() from exc
-                raise ToolOutputQueryError(
-                    "regular-expression search timed out"
-                ) from exc
+                raise _LineTimedOut("regular-expression search timed out") from exc
             return None if found is None else found.start()
         haystack = value if self.case_sensitive else value.casefold()
         position = haystack.find(self.literal)
@@ -2212,9 +2212,9 @@ class _LineReader(Protocol):
 
 
 def _iter_lines(
-    stream: _LineReader, cut_lines: list[int] | None = None
+    stream: _LineReader, partial: dict[int, str]
 ) -> Iterator[tuple[int, bytes]]:
-    """Physical lines; one longer than the limit is cut and named in ``cut_lines``."""
+    """Physical lines; one longer than the limit is cut and named in ``partial``."""
 
     max_line_bytes = MAX_SEARCH_LINE_BYTES
     line_no = 0
@@ -2224,9 +2224,13 @@ def _iter_lines(
             return
         line_no += 1
         if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
-            if cut_lines is not None:
-                cut_lines.append(line_no)
-            retained = raw[:max_line_bytes] + b"\n"
+            partial[line_no] = (
+                f"is longer than {max_line_bytes // (1024 * 1024)} MiB and was "
+                "searched only to there"
+            )
+            retained = raw[:max_line_bytes]
+            # The first part of a secret that the cut divides is not redacted.
+            retained = retained[: len(retained) - held_token_bytes(retained)] + b"\n"
             # Drain the rest of the physical line without retaining it.
             while raw and not raw.endswith(b"\n"):
                 raw = stream.readline(max_line_bytes + 1)
@@ -2251,11 +2255,13 @@ def _matching_lines(
     matcher: _Matcher,
     context_lines: int,
     line_floor: int,
-    cut_lines: list[int] | None = None,
+    partial: dict[int, str],
 ) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """Matching lines with context; what was not searched is named in ``partial``."""
+
     before: deque[tuple[int, str]] = deque(maxlen=context_lines)
     pending: list[dict[str, Any]] = []
-    for line_no, raw in _iter_lines(stream, cut_lines):
+    for line_no, raw in _iter_lines(stream, partial):
         text = redacted_display(raw.decode("utf-8", errors="replace").rstrip("\n"))
         completed: list[dict[str, Any]] = []
         for match in pending:
@@ -2270,6 +2276,12 @@ def _matching_lines(
         if line_no >= line_floor:
             try:
                 matched = matcher.find(text)
+            except _LineTimedOut:
+                # diagnostic-expected: the caller reports the line; the others can still match.
+                partial.setdefault(
+                    line_no,
+                    "exceeded the regular-expression time limit and was skipped",
+                )
             except _SearchBudgetExhausted as exc:
                 # diagnostic-expected: the interrupted position travels with the error so the caller can resume.
                 exc.resume_line = min(

@@ -28,6 +28,7 @@ from nebula.v3.domain import (
     HarnessTurnStatus,
     utc_now,
 )
+from nebula.v3.harness_idle_goals import reconcile_idle_harness_goals
 from nebula.v3.harnesses import HarnessEvent, HarnessStateError
 from nebula.v3.storage import ConflictError, NebulaStore
 from tests.v3.test_chat import FakeProvider
@@ -511,4 +512,54 @@ async def test_retry_leaves_out_a_removed_lifecycle_hook(tmp_path):
     ).status == HarnessTurnStatus.COMPLETE
     events = await store.replay_operation_events(replacement.id, limit=100)
     assert any("'Lint'" in str(event.payload.get("summary")) for event in events)
+    await runtime.shutdown()
+
+
+async def test_retry_does_not_lift_a_pause_the_operator_made(tmp_path):
+    store, runtime, goals, session, turn = await _failed_goal_turn(
+        tmp_path, step_budget=3
+    )
+    goal = await goals.write(
+        session.id,
+        GoalWrite(
+            expected_revision=(await goals.get(session.id)).revision, action="resume"
+        ),
+    )
+    await goals.write(
+        session.id,
+        GoalWrite(
+            expected_revision=goal.revision, action="pause", reason="Do not continue"
+        ),
+    )
+
+    with pytest.raises(HarnessStateError, match="resume the goal"):
+        await runtime.retry_turn(turn.id)
+
+    after = await goals.get(session.id)
+    assert (after.status, after.blocked_reason) == (
+        ChatGoalStatus.PAUSED,
+        "Do not continue",
+    )
+    await runtime.shutdown()
+
+
+async def test_the_idle_goal_pass_leaves_a_goal_whose_retry_is_starting(
+    tmp_path, monkeypatch
+):
+    store, runtime, goals, session, turn = await _failed_goal_turn(
+        tmp_path, step_budget=2
+    )
+    prepare = runtime.prepare_chat
+
+    async def slow(**arguments):
+        for _ in range(3):
+            assert await reconcile_idle_harness_goals(runtime) == []
+        return await prepare(**arguments)
+
+    monkeypatch.setattr(runtime, "prepare_chat", slow)
+    replacement = await runtime.retry_turn(turn.id)
+    turns = await _settled(store, runtime, session.id)
+
+    assert len(turns) == 2
+    assert replacement.metadata["retry_of_turn_id"] == turn.id
     await runtime.shutdown()
