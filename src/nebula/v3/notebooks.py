@@ -35,6 +35,7 @@ from .storage import ConflictError, NebulaStore, NotFoundError, revise_latest
 MAX_NOTEBOOK_BYTES = 20_000_000
 MAX_SOURCE_BYTES = 1_000_000
 MAX_WARM_KERNELS = 4
+RUN_EVENT_PAGE = 1000
 CELL_OUTCOME_UNKNOWN = (
     "Nebula lost its connection to the kernel while this cell ran. The cell may "
     "have finished or had effects; its outcome is unknown. The next cell starts a "
@@ -875,12 +876,19 @@ class NotebookService:
         if run.engagement_id != engagement_id:
             raise NotebookError("run is outside the selected project")
         events = await self.store.replay_events(
-            run_id, after_sequence=after_sequence, limit=1000
+            run_id, after_sequence=after_sequence, limit=RUN_EVENT_PAGE
+        )
+        next_sequence = events[-1].sequence if events else after_sequence
+        has_more = len(events) == RUN_EVENT_PAGE and bool(
+            await self.store.replay_events(
+                run_id, after_sequence=next_sequence, limit=1
+            )
         )
         return {
             "run": run.model_dump(mode="json"),
             "events": [event.model_dump(mode="json") for event in events],
-            "next_sequence": events[-1].sequence if events else after_sequence,
+            "next_sequence": next_sequence,
+            "has_more": has_more,
         }
 
     async def recent_runs(
@@ -888,11 +896,12 @@ class NotebookService:
     ) -> builtins.list[dict[str, Any]]:
         (await self.read(engagement_id, path))
         runs = await self.store.find_entities(
-            NotebookRun, {"engagement_id": engagement_id}, newest_first=True, limit=200
+            NotebookRun,
+            {"engagement_id": engagement_id, "notebook_path": path},
+            newest_first=True,
+            limit=20,
         )
-        return [
-            run.model_dump(mode="json") for run in runs if run.notebook_path == path
-        ][:20]
+        return [run.model_dump(mode="json") for run in runs]
 
     async def start_run(
         self,

@@ -2961,6 +2961,7 @@ export interface NotebookRunState {
   run: NotebookRun;
   events: NotebookRunEvent[];
   next_sequence?: number;
+  has_more?: boolean;
 }
 export interface NotebookRunEvent {
   sequence: number;

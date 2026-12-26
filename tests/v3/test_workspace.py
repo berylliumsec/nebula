@@ -5,6 +5,7 @@ from tests.v3.async_test_support import (
 )
 
 import asyncio
+import errno
 import hashlib
 import os
 import signal
@@ -1041,6 +1042,104 @@ async def test_workspace_names_that_are_not_utf8_do_not_hide_other_files(tmp_pat
         headers=AUTH,
     )
     assert refused.status_code == 422
+
+
+async def test_workspace_upload_to_a_long_path_is_saved_and_recorded(tmp_path):
+    store, _artifacts, platform, _workspace, engagement, client = await _services(
+        tmp_path
+    )
+    folder = "/".join(["d" * 60] * 4)
+    (platform.workspace_for(engagement.id) / folder).mkdir(parents=True)
+    path = f"{folder}/notes.txt"
+    async with client:
+        saved = await client.put(
+            f"/api/v1/engagements/{engagement.id}/workspace/file",
+            params={"path": path},
+            content=b"notes",
+            headers=AUTH,
+        )
+    assert saved.status_code == 201
+    assert saved.json()["path"] == path
+    events = await store.list_operation_events(engagement.id, limit=100)
+    assert [
+        event.payload["path"]
+        for event in events
+        if event.event_type == "workspace.uploaded"
+    ] == [path]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
+async def test_workspace_changes_explain_a_read_only_folder(tmp_path):
+    _store, _artifacts, platform, workspace, engagement, client = await _services(
+        tmp_path
+    )
+    locked = platform.workspace_for(engagement.id) / "locked"
+    locked.mkdir()
+    (locked / "keep.txt").write_text("keep", encoding="utf-8")
+    identity = workspace._directory_identity(locked.stat())
+    base = f"/api/v1/engagements/{engagement.id}/workspace"
+    locked.chmod(0o555)
+    try:
+        async with client:
+            responses = [
+                await client.put(
+                    f"{base}/file",
+                    params={"path": "locked/new.txt"},
+                    content=b"new",
+                    headers=AUTH,
+                ),
+                await client.post(
+                    f"{base}/directory",
+                    json={
+                        "path": "locked/new",
+                        "expected_parent_identity": identity,
+                    },
+                    headers=AUTH,
+                ),
+                await client.patch(
+                    f"{base}/entry",
+                    json={"path": "locked/keep.txt", "new_name": "moved.txt"},
+                    headers=AUTH,
+                ),
+                await client.delete(
+                    f"{base}/entry", params={"path": "locked/keep.txt"}, headers=AUTH
+                ),
+            ]
+    finally:
+        locked.chmod(0o755)
+    for response in responses:
+        assert response.status_code == 403, response.text
+        assert response.json()["code"] == "workspace_permission_denied"
+        assert "Check the permissions" in response.json()["detail"]
+    assert [entry.name for entry in locked.iterdir()] == ["keep.txt"]
+
+
+async def test_workspace_upload_explains_a_full_disk_and_leaves_no_partial_file(
+    tmp_path, monkeypatch
+):
+    _store, _artifacts, platform, _workspace, engagement, client = await _services(
+        tmp_path
+    )
+    write = os.write
+
+    def full_disk(descriptor, data):
+        if bytes(data) == b"does not fit":
+            return write(descriptor, data[:4])
+        if bytes(data) == b" not fit":
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return write(descriptor, data)
+
+    monkeypatch.setattr(workspace_module.os, "write", full_disk)
+    async with client:
+        refused = await client.put(
+            f"/api/v1/engagements/{engagement.id}/workspace/file",
+            params={"path": "large.bin"},
+            content=b"does not fit",
+            headers=AUTH,
+        )
+    assert refused.status_code == 507
+    assert refused.json()["code"] == "workspace_storage_full"
+    assert list(platform.workspace_for(engagement.id).iterdir()) == []
 
 
 async def test_workspace_upload_rejects_escape_and_symlink_destination(tmp_path):

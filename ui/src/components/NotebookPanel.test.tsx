@@ -82,6 +82,35 @@ it("shows authenticated notebook events as they arrive", async () => {
   expect(api.watchNotebookRun).toHaveBeenCalledWith("p", "run1", 0, expect.any(Function), expect.any(AbortSignal));
 });
 
+it("keeps live output past the first page of events and reads events the stream missed", async () => {
+  const run = (id: string) => ({id, engagement_id: "p", notebook_path: "quick.ipynb", cell_id: "cell1", status: "running", detail: "", revision: 1});
+  const event = (sequence: number, label = "line") => ({sequence, event_type: "notebook.output", payload: {kind: "stream", content: {name: "stdout", text: `${label} ${sequence}`}}});
+  const saved: Record<string, ReturnType<typeof event>[]> = {
+    run1: Array.from({length: 1100}, (_, index) => event(index + 1)),
+    run2: [event(1, "second run")],
+  };
+  api.listNotebookRuns.mockResolvedValue([run("run1")]);
+  api.readNotebookRun.mockImplementation(async (_projectId: string, id: string, after = 0) => {
+    const events = saved[id].filter(item => item.sequence > after).slice(0, 1000);
+    return {run: run(id), events, next_sequence: events[events.length - 1]?.sequence ?? after};
+  });
+  api.watchNotebookRun.mockImplementation(async (_projectId: string, id: string, after: number, onEvent: (event: unknown) => void) => {
+    saved[id].filter(item => item.sequence > after).forEach(onEvent);
+  });
+  const lines = () => screen.queryAllByText(/^line \d+$/).map(item => item.textContent);
+  const expected = () => saved.run1.map(item => item.payload.content.text);
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  await waitFor(() => expect(lines()).toEqual(expected()), {timeout: 4000});
+
+  // The stream has ended, so only the periodic refresh can bring this one.
+  saved.run1.push(event(1101));
+  await waitFor(() => expect(lines()).toEqual(expected()), {timeout: 4000});
+
+  api.listNotebookRuns.mockResolvedValue([run("run2")]);
+  expect(await screen.findByText("second run 1", {}, {timeout: 4000})).toBeVisible();
+  expect(lines()).toEqual([]);
+}, 20_000);
+
 it("opens a selected notebook while a large workspace inventory is still running", async () => {
   api.listNotebooks.mockImplementation(() => new Promise(() => undefined));
   render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
