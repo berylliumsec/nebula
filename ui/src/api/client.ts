@@ -1989,6 +1989,8 @@ interface WireWorkspaceSearchResult extends JsonObject {
     preview: string;
   }>;
   scanned_files: number;
+  unsearched_count?: number;
+  unsearched_files?: string[];
   truncated: boolean;
 }
 
@@ -3656,6 +3658,8 @@ function mapWorkspaceSearchResult(value: WireWorkspaceSearchResult): WorkspaceSe
       preview: match.preview,
     })),
     scannedFiles: value.scanned_files,
+    unsearchedCount: value.unsearched_count,
+    unsearchedFiles: value.unsearched_files,
     truncated: value.truncated,
   };
 }

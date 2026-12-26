@@ -3763,6 +3763,9 @@ export interface WorkspaceSearchResult {
   mode: "files" | "text";
   matches: WorkspaceSearchMatch[];
   scannedFiles: number;
+  /** Files too large to search in full; `unsearchedFiles` names the first few. */
+  unsearchedCount?: number;
+  unsearchedFiles?: string[];
   truncated: boolean;
 }
 
