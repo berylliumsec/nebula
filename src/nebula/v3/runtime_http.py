@@ -19,12 +19,14 @@ from typing import Any, Literal
 from builtins import BaseExceptionGroup
 
 import httpx
+from sqlalchemy.exc import DBAPIError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from websockets.asyncio.client import ClientConnection, unix_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from .async_utils import finish_cleanup
+from .database import transient_database_error
 from .deployment_protocol import IPC_PROTOCOL
 from .diagnostics import record_caught_exception, record_diagnostic
 from .runtime_ipc import (
@@ -124,6 +126,40 @@ def _sequence(nonce: str) -> tuple[str, int] | None:
     if not nonce.startswith(_SEQUENCE_TAG):
         return None
     return nonce[8:32], int(nonce[32:], 16)
+
+
+def mount_read_outage(app) -> None:
+    """Answer a read that lost its SQL connection as retryable, not as a 500.
+
+    A database restart leaves closed connections in every pool; the first read
+    on each finds out. Only reads: a change may have been committed before its
+    connection was lost.
+    """
+
+    @app.exception_handler(DBAPIError)
+    async def read_lost_database(request, error):
+        if request.method not in {
+            "GET",
+            "HEAD",
+            "OPTIONS",
+        } or not transient_database_error(error):
+            raise error
+        record_caught_exception(
+            "api",
+            "api.read.database_unavailable",
+            "A read lost its database connection; it can be repeated.",
+            error,
+            stage="request",
+        )
+        return JSONResponse(
+            {
+                "detail": "Core is reconnecting to its database. Saved work is unchanged; read again shortly.",
+                "code": "database_unavailable",
+                "retryable": True,
+            },
+            status_code=503,
+            headers={"Retry-After": "1", "Cache-Control": "private, no-store"},
+        )
 
 
 async def _runtime_unavailable(scope, receive, send, *, project_read=False) -> None:

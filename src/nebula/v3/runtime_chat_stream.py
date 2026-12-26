@@ -63,17 +63,20 @@ class RuntimeChatJournal:
             if apply is not None:
                 await apply(session, frames)
 
+        return await self._committed(
+            lambda: self.coordination.append_stream_batch(
+                lease, turn_id, batch_key=batch_key, events=events, apply=publication
+            )
+        )
+
+    async def _committed(self, write):
+        """Finish one idempotent journal transaction, waiting out lost SQL."""
+
         async def commit():
             delay, retried = 0.1, False
             while True:
                 try:
-                    return await self.coordination.append_stream_batch(
-                        lease,
-                        turn_id,
-                        batch_key=batch_key,
-                        events=events,
-                        apply=publication,
-                    )
+                    return await write()
                 except Exception as error:
                     remaining = self.outage_remaining
                     if (
@@ -199,9 +202,26 @@ class RuntimeChatJournal:
                 resource.state = "closed"
                 resource.updated_at_ms = await self.coordination._clock_ms(session)
 
-        await self.publish(
-            turn_id, frames, batch_key="stream-end/" + segment, apply=release
-        )
+        try:
+            await self.publish(
+                turn_id, frames, batch_key="stream-end/" + segment, apply=release
+            )
+        except LeaseLost:
+            raise
+        except CoordinationConflict:
+            # Its conversation was deleted once the answer was saved, before
+            # this end. No reader is left for the frame, but an open resource
+            # would keep the project from being handed over or recovered.
+            async def release_deleted():
+                async with self.coordination.fenced(lease) as session:
+                    if await session.get(EntityRow, turn_id) is not None:
+                        return False
+                    await release(session, [])
+                    return True
+
+            # diagnostic-expected: only a deleted turn is settled here; any other conflict is re-raised.
+            if not await self._committed(release_deleted):
+                raise
 
     async def validate_cursor(self, turn_id, *, after_sequence=0, epoch=None):
         if type(after_sequence) is not int or after_sequence < 0:

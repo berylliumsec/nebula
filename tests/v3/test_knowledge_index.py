@@ -8,6 +8,7 @@ import re
 import zipfile
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
@@ -459,3 +460,48 @@ async def test_default_chroma_index_reports_first_use_download_before_ingestion(
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.anyio
+async def test_index_requests_free_their_project_lane_and_answer_when_done(tmp_path):
+    from nebula.v3.runtime_coordination import RUNTIME_RELEASE_LANE_STATE
+
+    index = ChromaKnowledgeIndex(
+        tmp_path / "index", embedding_function=SecurityEmbeddingFunction()
+    )
+    store = NebulaStore(tmp_path / "nebula.db")
+    await store.create(Engagement(id="eng-a", name="A"))
+    app = create_app(
+        store,
+        artifact_store=ArtifactStore(tmp_path / "artifacts"),
+        auth_token="test-token",
+        knowledge_index=index,
+    )
+    released = []
+
+    async def release():
+        released.append([s.status for s in await store.list_entities(KnowledgeSource)])
+
+    async def on_lane(scope, receive, send):
+        scope.setdefault("state", {})[RUNTIME_RELEASE_LANE_STATE] = release
+        await app(scope, receive, send)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=on_lane),
+        base_url="http://127.0.0.1",
+        headers=_auth(),
+    ) as client:
+        added = await client.post(
+            "/api/v1/knowledge/ingest",
+            json={
+                "engagement_id": "eng-a",
+                "filename": "a.txt",
+                "content_base64": base64.b64encode(b"login credential").decode(),
+            },
+        )
+        path = f"/api/v1/knowledge/{added.json()['id']}"
+        again = await client.post(path + "/reindex")
+        removed = await client.delete(path)
+    assert (added.json()["status"], again.json()["status"]) == ("ready", "ready")
+    assert removed.status_code == 204
+    assert released == [["indexing"], ["indexing"], []]

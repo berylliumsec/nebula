@@ -44,7 +44,7 @@ from .release_store import ReleaseStore
 from .memory_policy import MemoryBudgetError
 from .runtime_coordination import CoordinationConflict, OperationRejected, ProjectLease
 from .runtime_bootstrap import RuntimeBootstrap
-from .runtime_http import HttpUpstream, RuntimeHttpProxy
+from .runtime_http import HttpUpstream, RuntimeHttpProxy, mount_read_outage
 from .runtime_identity import mount_runtime_identity
 from .runtime_ipc import RuntimeIpcError
 from .runtime_processes import RuntimeProcessHost
@@ -287,6 +287,8 @@ class RuntimeSupervisor:
         @api.exception_handler(CoordinationConflict)
         async def conflict(_request, error):
             return JSONResponse({"detail": str(error)}, status_code=409)
+
+        mount_read_outage(api)
 
         @api.exception_handler(DatabaseBusyError)
         async def database_busy(_request, _error):
@@ -1372,6 +1374,7 @@ class RuntimeSupervisor:
             # cancelled, finish with a definite receipt before host authority
             # is released; only then do later operations fail as closed.
             self.closing = True
+            self.shared_services.interrupt_indexing()
             pending = set(self.management.inflight)
             caller = asyncio.current_task()
 

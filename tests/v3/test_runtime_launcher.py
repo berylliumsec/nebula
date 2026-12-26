@@ -426,3 +426,46 @@ def test_shutdown_reports_a_deployment_that_never_settles(tmp_path, monkeypatch)
         "(Core workers kept starting or stopping for 0 s; retry once they "
         "settle.) Receipt changed: " + json.dumps(result)
     )
+
+
+def test_a_refused_first_start_on_an_external_database_can_be_adopted(
+    tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from nebula.v3 import cli
+
+    monkeypatch.setenv("NEBULA_V3_DATABASE_URL", "postgresql://db.invalid/nebula")
+    monkeypatch.delenv("NEBULA_V3_API_TOKEN", raising=False)
+    monkeypatch.setattr(cli, "probe_listen_address", lambda *_args: None)
+    retained = []
+    monkeypatch.setattr(
+        launcher, "retain_bundle", lambda *_args, **_kwargs: retained.append(1)
+    )
+    root = ["--data-dir", str(tmp_path)]
+    refused = CliRunner().invoke(cli.app, ["serve", *root])
+    assert refused.exit_code == 1 and "runtime-adopt" in refused.output
+    assert retained == []
+    # A root an older Core left with only its retained release is adopted too.
+    state = launcher.runtime_root(tmp_path)
+    (state / "releases").mkdir()
+    adopt = ["runtime-adopt", "--confirm-core-stopped", *root]
+    adopted = CliRunner().invoke(cli.app, adopt)
+    assert adopted.exit_code == 0, adopted.output
+    # Once served or adopted, it is refused as before.
+    assert CliRunner().invoke(cli.app, adopt).exit_code == 2
+
+
+def test_a_second_core_on_the_same_data_says_what_to_wait_for(tmp_path):
+    from nebula.v3.runtime_processes import CoreAlreadyRunning, HostRuntimeLock
+
+    first = HostRuntimeLock(launcher.runtime_root(tmp_path))
+    second = HostRuntimeLock(launcher.runtime_root(tmp_path))
+    first.acquire()
+    try:
+        with pytest.raises(CoreAlreadyRunning, match="still stopping"):
+            second.acquire()
+    finally:
+        first.close()
+    second.acquire()
+    second.close()

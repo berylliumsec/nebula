@@ -6,10 +6,10 @@ remains the immutable Nebula artifact referenced by ``KnowledgeSource``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Literal, Protocol, cast
 
 import chromadb
@@ -33,6 +33,9 @@ PRODUCT_COLLECTION_NAME = "nebula-product-help-v1"
 INDEX_BACKEND = "chromadb"
 INDEX_VERSION = "nebula.chroma.v1"
 UPSERT_BATCH_SIZE = 500
+# An index write can be interrupted only between embedded batches, and the
+# model embeds this many texts at a time, so larger ones only delay a stop.
+EMBED_BATCH_SIZE = 32
 DEFAULT_MODEL_BYTES = 83_178_821
 _MODEL_FILES = (
     "config.json",
@@ -54,6 +57,10 @@ class KnowledgeIndexUnconfirmed(KnowledgeIndexError):
     The write may have completed, so it is never sent again; its saved index
     state says what happened.
     """
+
+
+class KnowledgeIndexInterrupted(KnowledgeIndexError):
+    """Core is stopping, so an index write ended before its last batch."""
 
 
 class KnowledgeIndexStatus(NebulaModel):
@@ -257,6 +264,7 @@ class ChromaKnowledgeIndex:
         reranker: CrossEncoderReranker | None = None,
     ) -> None:
         self.reranker = reranker
+        self._stopping = Event()
         self.path = Path(path).expanduser().resolve()
         self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path.chmod(0o700)
@@ -304,6 +312,19 @@ class ChromaKnowledgeIndex:
             )
         except Exception as exc:
             raise KnowledgeIndexError("could not initialize the Chroma index") from exc
+
+    def interrupt(self) -> None:
+        """End running and later index writes at their next batch; Core stops."""
+        self._stopping.set()
+
+    def _batches(self, items: Sequence[Any]) -> Iterator[Any]:
+        for start in range(0, len(items), EMBED_BATCH_SIZE):
+            self._check_running()
+            yield items[start : start + EMBED_BATCH_SIZE]
+
+    def _check_running(self) -> None:
+        if self._stopping.is_set():
+            raise KnowledgeIndexInterrupted("Core stopped before indexing finished")
 
     def close(self) -> None:
         """Release this host's persistent client after its accepted work drains."""
@@ -397,9 +418,9 @@ class ChromaKnowledgeIndex:
         """Replace all indexed chunks for one authoritative source."""
 
         try:
+            self._check_running()
             self._collection.delete(where={"source_id": source.id})
-            for start in range(0, len(chunks), UPSERT_BATCH_SIZE):
-                batch = chunks[start : start + UPSERT_BATCH_SIZE]
+            for batch in self._batches(chunks):
                 ids: list[str] = []
                 documents: list[str] = []
                 metadatas: list[dict[str, Any]] = []
@@ -428,6 +449,8 @@ class ChromaKnowledgeIndex:
                     documents=documents,
                     metadatas=cast(Any, metadatas),
                 )
+        except KnowledgeIndexInterrupted:
+            raise
         except Exception as exc:
             raise KnowledgeIndexError(
                 f"could not index knowledge source {source.id}"
@@ -451,9 +474,9 @@ class ChromaKnowledgeIndex:
         """Replace all indexed chunks for one workspace Library item."""
 
         try:
+            self._check_running()
             self._library_collection.delete(where={"source_id": item.id})
-            for start in range(0, len(chunks), UPSERT_BATCH_SIZE):
-                batch = chunks[start : start + UPSERT_BATCH_SIZE]
+            for batch in self._batches(chunks):
                 ids: list[str] = []
                 documents: list[str] = []
                 metadatas: list[dict[str, Any]] = []
@@ -480,6 +503,8 @@ class ChromaKnowledgeIndex:
                     documents=documents,
                     metadatas=cast(Any, metadatas),
                 )
+        except KnowledgeIndexInterrupted:
+            raise
         except Exception as exc:
             raise KnowledgeIndexError(
                 f"could not index Library item {item.id}"
@@ -532,13 +557,14 @@ class ChromaKnowledgeIndex:
                 self._tool_collection.get(ids=list(documents), include=[])["ids"]
             )
             missing = [key for key in documents if key not in known]
-            for start in range(0, len(missing), UPSERT_BATCH_SIZE):
-                batch = missing[start : start + UPSERT_BATCH_SIZE]
+            for batch in self._batches(missing):
                 self._tool_collection.upsert(
                     ids=batch,
                     documents=[documents[key] for key in batch],
                     metadatas=cast(Any, [{"fingerprint": key} for key in batch]),
                 )
+        except KnowledgeIndexInterrupted:
+            raise
         except Exception as exc:
             raise KnowledgeIndexError("could not index tool descriptions") from exc
 

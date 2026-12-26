@@ -704,3 +704,86 @@ async def test_startup_gives_sources_left_mid_index_their_saved_result(
     finally:
         await fenced.event_history.close()
         await database.dispose()
+
+
+async def test_a_long_index_write_leaves_the_project_lane_to_later_work(
+    boundary, monkeypatch
+):
+    index, store = boundary.index, boundary.stores[0]
+    started, finish, writes = threading.Event(), threading.Event(), []
+    upsert = index.upsert_source
+
+    def slowly(source, chunks):
+        writes.append(source.name)
+        started.set()
+        assert finish.wait(10)
+        upsert(source, chunks)
+
+    monkeypatch.setattr(index, "upsert_source", slowly)
+    released = []
+
+    async def add(name):
+        async def release():
+            sources = await store.list_entities(KnowledgeSource)
+            released.append({item.name: item.status for item in sources}[name])
+
+        with execution_context(boundary.leases[0]):
+            return await ingest_document(
+                store=store,
+                artifact_store=boundary.artifacts,
+                engagement_id="project",
+                filename=name,
+                data=b"Authentication login requires a valid credential.",
+                knowledge_index=boundary.remotes[0],
+                on_saved=release,
+            )
+
+    try:
+        first = asyncio.create_task(add("first.txt"))
+        assert await asyncio.to_thread(started.wait, 5)
+        # The lane was released before the write, for a source that says so.
+        assert released == ["indexing"] and not first.done()
+        second = asyncio.create_task(add("second.txt"))
+        third = asyncio.create_task(add("third.txt"))
+        async with asyncio.timeout(5):
+            while len(released) < 3:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        # Waiting documents take no further host call.
+        assert writes == ["first.txt"]
+        # A worker that stops leaves none of them "indexing" for ever.
+        third.cancel()
+        await asyncio.gather(third, return_exceptions=True)
+    finally:
+        finish.set()
+    assert (await first).status == (await second).status == "ready"
+    assert {
+        item.name: item.status for item in await store.list_entities(KnowledgeSource)
+    } == {"first.txt": "ready", "second.txt": "ready", "third.txt": "error"}
+
+
+async def test_a_stopping_host_ends_a_long_index_write_between_batches(
+    boundary, monkeypatch
+):
+    index = boundary.index
+    upsert, batches = index._collection.upsert, []
+
+    def embed(**batch):
+        batches.append(len(batch["ids"]))
+        boundary.service.interrupt()
+        upsert(**batch)
+
+    monkeypatch.setattr(index._collection, "upsert", embed)
+    with pytest.raises(KnowledgeIndexError):
+        await ingest(boundary, data=b"Authentication login requires care. " * 20_000)
+    # One small batch ran; the source is not reported as indexed.
+    assert len(batches) == 1 and batches[0] <= 32
+    (source,) = await boundary.stores[0].list_entities(KnowledgeSource)
+    assert source.status == "error" and source.document_count > 100
+    with execution_context(boundary.leases[0]):
+        assert (
+            await index_call(
+                boundary.remotes[0].query, "project", ["authentication"], limit=8
+            )
+            == []
+        )

@@ -63,7 +63,7 @@ from .runtime_delivery import (
     http_intent_body_limit,
     replayed_headers,
 )
-from .runtime_http import HttpUpstream, RuntimeHttpProxy
+from .runtime_http import HttpUpstream, RuntimeHttpProxy, mount_read_outage
 from .runtime_ipc import (
     ProjectRuntimeUnavailable,
     RuntimeIpcError,
@@ -230,6 +230,8 @@ def create_api_worker(
         app, store, auth, allow_insecure_pairing=allow_insecure_device_pairing
     )
     mount_runtime_identity(app, store, auth)
+
+    mount_read_outage(app)
 
     @app.exception_handler(CoordinationConflict)
     async def conflict(_request, error):

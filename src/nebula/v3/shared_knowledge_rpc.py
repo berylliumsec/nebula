@@ -80,6 +80,16 @@ class SharedKnowledge:
         )
         self._writes = asyncio.Lock()
 
+    def interrupt(self):
+        """Core is stopping: end index writes at their next batch.
+
+        Each interrupted write is settled as failed like any other, so its
+        source is saved as needing a reindex, never as ready.
+        """
+        interrupt = getattr(self.index, "interrupt", None)
+        if interrupt is not None:
+            interrupt()
+
     def metadata(self):
         reranker = getattr(self.index, "reranker", None)
         return {

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .diagnostics import record_caught_exception
 
+import asyncio
 import hashlib
 import html
 import importlib
@@ -21,14 +22,15 @@ import shutil
 import socket
 import time
 import zipfile
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 from urllib.parse import SplitResult, unquote, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
@@ -112,28 +114,109 @@ class LibraryItemIndexError(KnowledgeIndexError):
 _IndexSource = TypeVar("_IndexSource", KnowledgeSource, LibraryItem)
 
 
+# Frees the project's work lane once a request's records are saved.
+_Saved = Callable[[], Awaitable[None]]
+# Text of saved sources that may wait in memory for their turn to be indexed.
+# A source beyond it keeps the lane, so further documents wait on disk instead.
+MAX_WAITING_INDEX_CHARACTERS = 32 * 1024 * 1024
+
+
+class _IndexTurns:
+    """One index write at a time in this process.
+
+    The host writes one source at a time anyway. Each further write sent to it
+    would only occupy a worker thread and one of the host's few call slots.
+    """
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.characters = 0
+
+
+_index_turns: WeakKeyDictionary[asyncio.AbstractEventLoop, _IndexTurns] = (
+    WeakKeyDictionary()
+)
+
+
+def _turns() -> _IndexTurns:
+    return _index_turns.setdefault(asyncio.get_running_loop(), _IndexTurns())
+
+
+async def _release_lane(on_saved: _Saved) -> None:
+    try:
+        await on_saved()
+    except Exception as exc:
+        # The request still finishes; later project work only waits for it.
+        record_caught_exception(
+            "knowledge",
+            "knowledge.index.lane_release_failed",
+            "A document is indexed while other changes to its project wait.",
+            exc,
+            stage="knowledge",
+        )
+
+
+@asynccontextmanager
+async def _index_turn(chunks: list[dict[str, Any]], on_saved: _Saved):
+    """Let the project's other work run, then wait for this source's turn."""
+
+    turns = _turns()
+    size = sum(len(str(chunk["text"])) for chunk in chunks)
+    if not turns.characters or turns.characters + size <= MAX_WAITING_INDEX_CHARACTERS:
+        await _release_lane(on_saved)
+    turns.characters += size
+    try:
+        async with turns.lock:
+            yield
+    finally:
+        turns.characters -= size
+
+
 async def _finish_index(
     store: NebulaStore, model: type[_IndexSource], submitted: _IndexSource, status: str
 ) -> _IndexSource:
-    current = await store.get(model, submitted.id)
-    if current.metadata.get("runtime_index_request") != submitted.metadata.get(
-        "runtime_index_request"
-    ):
-        raise ConflictError(
-            "A newer indexing request changed this source; refresh its current state"
-        )
-    return await store.update(
-        model, current.id, {"status": status}, expected_revision=current.revision
-    )
+    attempts = 5
+    while True:
+        current = await store.get(model, submitted.id)
+        if current.metadata.get("runtime_index_request") != submitted.metadata.get(
+            "runtime_index_request"
+        ):
+            raise ConflictError(
+                "A newer indexing request changed this source; refresh its current state"
+            )
+        try:
+            return await store.update(
+                model,
+                current.id,
+                {"status": status},
+                expected_revision=current.revision,
+            )
+        except ConflictError:
+            # diagnostic-expected: other project work changed the source while
+            # it was indexed; its new revision takes the outcome.
+            attempts -= 1
+            if not attempts:
+                raise
 
 
 async def remove_from_index(
-    store: NebulaStore, delete: Callable[[str], None], source_id: str
+    store: NebulaStore,
+    delete: Callable[[str], None],
+    source_id: str,
+    *,
+    on_saved: _Saved | None = None,
 ) -> None:
-    """Remove a deleted source's chunks, trusting the saved result if unsure."""
+    """Remove a deleted source's chunks, trusting the saved result if unsure.
+
+    ``on_saved`` is called first: the source's record is already gone.
+    """
 
     try:
-        await index_call(delete, source_id)
+        if on_saved is None:
+            await index_call(delete, source_id)
+        else:
+            async with _index_turn([], on_saved):
+                await index_call(delete, source_id)
     except KnowledgeIndexUnconfirmed:
         async with store.database.session() as session:
             state = await session.get(RuntimeIndexStateRow, source_id)
@@ -174,8 +257,14 @@ async def _publish_index(
     upsert: Callable[..., None],
     submitted: _IndexSource,
     chunks: list[dict[str, Any]],
+    on_saved: _Saved | None = None,
 ) -> _IndexSource:
-    """Index a saved source and save the outcome, even if the caller leaves."""
+    """Index a saved source and save the outcome, even if the caller leaves.
+
+    ``on_saved`` is called before the write, which can take minutes: the
+    source is saved as ``indexing`` and nothing else in its project depends on
+    the result.
+    """
 
     async def publish() -> _IndexSource:
         try:
@@ -187,7 +276,19 @@ async def _publish_index(
             raise LibraryItemIndexError(errored, exc) from exc
         return await _finish_index(store, model, submitted, "ready")
 
-    return await finish_cleanup(publish())
+    if on_saved is None:
+        return await finish_cleanup(publish())
+    writing = False
+    try:
+        async with _index_turn(chunks, on_saved):
+            writing = True
+            return await finish_cleanup(publish())
+    except asyncio.CancelledError:
+        # Its worker is stopping and this write never started: nothing
+        # indexes the source any more, so it must not stay ``indexing``.
+        if not writing:
+            await finish_cleanup(_finish_index(store, model, submitted, "error"))
+        raise
 
 
 async def settle_interrupted_indexes(store: NebulaStore) -> int:
@@ -481,6 +582,7 @@ async def ingest_document(
     artifact_source: str = "knowledge-upload",
     citation: str | None = None,
     source_metadata: dict[str, Any] | None = None,
+    on_saved: _Saved | None = None,
 ) -> KnowledgeSource:
     """Atomically persist an authoritative artifact and its retrieval source."""
 
@@ -546,7 +648,7 @@ async def ingest_document(
     if knowledge_index is None:
         return source
     return await _publish_index(
-        store, KnowledgeSource, knowledge_index.upsert_source, source, chunks
+        store, KnowledgeSource, knowledge_index.upsert_source, source, chunks, on_saved
     )
 
 
@@ -956,6 +1058,7 @@ async def reindex_document(
     knowledge_index: KnowledgeIndex | None = None,
     expected_revision: int | None = None,
     engagement_id: str | None = None,
+    on_saved: _Saved | None = None,
 ) -> KnowledgeSource:
     """Rebuild a knowledge index exclusively from its immutable artifact."""
 
@@ -1016,7 +1119,12 @@ async def reindex_document(
     if knowledge_index is None:
         return indexing
     return await _publish_index(
-        store, KnowledgeSource, knowledge_index.upsert_source, indexing, chunks
+        store,
+        KnowledgeSource,
+        knowledge_index.upsert_source,
+        indexing,
+        chunks,
+        on_saved,
     )
 
 

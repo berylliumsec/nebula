@@ -300,6 +300,10 @@ async def _finish_starting(client, lease, *, timeout=STARTING_PROJECT_WAIT_SECON
         return
 
 
+class CoreAlreadyRunning(RuntimeError):
+    """Another supervisor holds this data directory's lock."""
+
+
 class HostRuntimeLock:
     """Releasing the host lock deliberately leaves independent workers alive."""
 
@@ -331,7 +335,14 @@ class HostRuntimeLock:
                 or details.st_mode & 0o077
             ):
                 raise ValueError("the supervisor lock file is not private")
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise CoreAlreadyRunning(
+                    f"Another Core is running, or still stopping, with the data in "
+                    f"{self.root.parent}. Wait until it has exited, then start Core "
+                    "again. Nothing was changed."
+                ) from error
         except BaseException:
             os.close(descriptor)
             raise
