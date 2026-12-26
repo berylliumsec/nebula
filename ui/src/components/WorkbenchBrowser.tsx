@@ -549,6 +549,11 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           if (!/no longer open/i.test(errorMessage(caught))) throw caught;
         });
         if (closedRef.current) return false;
+        // The first request of the page must already meet the active rules.
+        const rules = persistedSession.proxyEnabled && typeof api.getSecurityBrowserAutomation === "function"
+          ? (await api.getSecurityBrowserAutomation(projectId)).rules.filter((rule) => rule.sessionId === persistedSession.id)
+          : [];
+        if (closedRef.current) return false;
         await workbenchBrowser.create(
           id,
           projectId,
@@ -565,6 +570,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
           persistedSession.captureMode === "bodies",
           persistedSession.proxyEnabled && persistedSession.interceptionEnabled,
           currentScope,
+          rules,
         );
         if (closedRef.current) {
           await workbenchBrowser.close(id, projectId);
@@ -1257,12 +1263,14 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     if (!approved) return;
     try {
       await workbenchBrowser.clear(projectId);
-      const next = blankTab();
-      setTabs([next]); setActiveId(next.id); setNotice({ kind: "info", message: "Project browser data was cleared." });
+      setNotice({ kind: "info", message: "Project browser data was cleared." });
     } catch (caught) {
       void logCaughtDiagnostic("interface.workbench_browser.clear_failed", "Project browser data could not be cleared.", caught, "workbench_browser");
       setError(errorMessage(caught));
     }
+    // The desktop closes the tabs first, also when removing their data fails.
+    const next = blankTab();
+    setTabs([next]); setActiveId(next.id);
   };
 
   const addCurrentPageToKnowledge = async () => {
@@ -1847,7 +1855,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       <div className="browser-research-toolbar"><span>Metadata and redacted headers</span><button type="button" disabled={selectedExchangeIds.length !== 2} onClick={() => setSelectedExchangeIds([])}><GitCompareArrows size={13} /> {selectedExchangeIds.length === 2 ? "Clear comparison" : "Select two to compare"}</button></div>
       {comparison && <div className="browser-exchange-diff"><strong>Authorization response diff</strong><span>Status: {comparison.status}</span><span>Bytes: {comparison.bytes}</span><span>{comparison.changedHeaders.length ? `${comparison.changedHeaders.length} response headers changed: ${comparison.changedHeaders.join(", ")}` : "Response headers are identical."}</span></div>}
       {sessionTraffic.length ? <ol className="browser-traffic-list">{[...sessionTraffic].reverse().map((exchange) => <li key={exchange.id} className={selectedExchangeIds.includes(exchange.id) ? "selected" : ""}>
-        <label><input type="checkbox" checked={selectedExchangeIds.includes(exchange.id)} onChange={(event) => setSelectedExchangeIds((current) => event.target.checked ? [...current.filter((id) => id !== exchange.id), exchange.id].slice(-2) : current.filter((id) => id !== exchange.id))} /><span className={`browser-method method-${exchange.method.toLowerCase()}`}>{exchange.method}</span><code>{exchange.blocked ? "BLOCKED" : exchange.statusCode ?? "…"}</code><span title={exchange.url}>{exchange.url}</span><small>{exchange.blocked ? (exchange.error ?? "Rejected by Project scope or proxy rule") : `${exchange.protocol} · ${exchange.durationMs === undefined ? "—" : `${exchange.durationMs} ms`}`}</small></label>
+        <label><input type="checkbox" checked={selectedExchangeIds.includes(exchange.id)} onChange={(event) => setSelectedExchangeIds((current) => event.target.checked ? [...current.filter((id) => id !== exchange.id), exchange.id].slice(-2) : current.filter((id) => id !== exchange.id))} /><span className={`browser-method method-${exchange.method.toLowerCase()}`}>{exchange.method}</span><code>{exchange.blocked ? "BLOCKED" : exchange.statusCode ?? "…"}</code><span title={exchange.url}>{exchange.url}</span><small>{exchange.blocked ? (exchange.error ?? "Rejected by Project scope or proxy rule") : `${exchange.protocol} · ${exchange.durationMs === undefined ? "—" : `${exchange.durationMs} ms`}${exchange.truncated ? " · partial body copy" : ""}`}</small></label>
         <details><summary>Request and response</summary><section><strong>Request headers</strong><pre>{JSON.stringify(exchange.requestHeaders, null, 2)}</pre><strong>Response headers</strong><pre>{JSON.stringify(exchange.responseHeaders, null, 2)}</pre><span className="browser-suite-actions"><button className="button secondary" type="button" disabled={!desktop || !activeTab?.created} onClick={() => beginReplay(exchange)}>Edit and replay with {activeIdentity?.name ?? "active identity"}</button><button className="button secondary" type="button" onClick={() => void saveExchangeToRepeater(exchange)}>Send to Repeater</button></span></section></details>
       </li>)}</ol> : <div className="browser-research-empty"><Network size={20} /><strong>No captured traffic</strong><span>Traffic appears here when the native interception proxy is available and capture is enabled.</span></div>}
       {replayExchange && <form className="browser-replay-editor" onSubmit={proposeReplay}><header><strong>Edit request · no request sent yet</strong><button type="button" aria-label="Close request editor" onClick={() => setReplayExchange(undefined)}><X size={14} /></button></header><label>Method<input value={replayMethod} maxLength={16} onChange={(event) => setReplayMethod(event.target.value.toUpperCase())} /></label><label>URL<input value={replayUrl} maxLength={16384} onChange={(event) => setReplayUrl(event.target.value)} /></label><label>Headers JSON<textarea value={replayHeaders} rows={5} onChange={(event) => setReplayHeaders(event.target.value)} /></label><label>Body<textarea value={replayBody} rows={5} maxLength={65536} onChange={(event) => setReplayBody(event.target.value)} /></label><p>Cookies remain inside the selected identity and are attached by the system webview. Reusable secret headers are never copied into this editor.</p><button className="button primary" type="submit" disabled={replayBusy || !replayUrl.trim()}>{replayBusy ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />} Create approval proposal</button></form>}

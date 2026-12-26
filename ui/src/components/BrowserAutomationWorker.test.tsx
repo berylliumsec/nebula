@@ -28,6 +28,7 @@ beforeEach(() => {
   core = {};
   answer = { state: "complete", result: { status: 200, links: [] } };
   for (const name of ["stopProxy", "configureProxy", "applyProxyScope", "applyProxyRule", "clearProxyScope", "decideProxyIntercept", "executeAutomationCommand"]) h.native[name] = vi.fn(async () => undefined);
+  h.native.proxyInstance = vi.fn(async () => "proxy-1");
   h.native.executeAction = vi.fn(async (_tab: string, _project: string, action: { actionId: string }) => {
     setTimeout(() => h.listeners.get("nebula-browser-action")!({ payload: { actionId: action.actionId, tabId: "tab", ...answer } }), 10);
   });
@@ -123,6 +124,47 @@ describe("bounded crawls", () => {
     await polls(3);
     expect(requested()).toEqual([]);
     expect(core.crawl).toMatchObject({ state: "complete", error: "Skipped 1 URL outside Project scope: http://[2001:db8::1]/" });
+  });
+});
+
+describe("native proxy settings", () => {
+  const rule = { id: "rule-1", sessionId: "session-one", match: {}, action: { type: "block" }, priority: 1, enabled: true };
+  const leases: Job[] = [];
+  beforeEach(() => {
+    leases.length = 0;
+    api.getSecurityBrowserAutomation.mockImplementation(async () => ({ leases: [...leases], commands: [], rules: [rule] }));
+    api.getSecurityBrowserWorkspace.mockResolvedValue({ traffic: [], sessions: [{ id: "session-one", deviceOwner: "desktop-1", activeTabId: "tab", proxyEnabled: true, captureMode: "metadata", tabs: [{ id: "tab", url: page }] }] });
+  });
+  const applied = () => [h.native.configureProxy, h.native.applyProxyScope, h.native.applyProxyRule].map((call) => call.mock.calls.length);
+
+  it("applies rules and scope again when the native proxy was replaced", async () => {
+    render(<BrowserAutomationWorker />);
+    await polls(3);
+    expect(applied()).toEqual([1, 1, 1]);
+    h.native.proxyInstance.mockResolvedValue(undefined);
+    await polls(2);
+    expect(applied()).toEqual([1, 1, 1]);
+    h.native.proxyInstance.mockResolvedValue("proxy-2");
+    await polls(2);
+    expect(applied()).toEqual([2, 2, 2]);
+  });
+
+  it("applies them again after an ended lease stopped the proxy", async () => {
+    leases.push({ id: "lease", sessionId: "session-one", status: "active" });
+    render(<BrowserAutomationWorker />);
+    await polls(2);
+    leases[0] = { ...leases[0], status: "revoked" };
+    await polls(1);
+    expect(h.native.stopProxy).toHaveBeenCalledTimes(1);
+    await polls(2);
+    expect(applied()).toEqual([2, 2, 2]);
+  });
+
+  it("keeps what is applied while the desktop does not name its proxy", async () => {
+    h.native.proxyInstance.mockRejectedValue(new Error("unknown command"));
+    render(<BrowserAutomationWorker />);
+    await polls(3);
+    expect(applied()).toEqual([1, 1, 1]);
   });
 });
 

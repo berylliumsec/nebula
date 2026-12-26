@@ -3,6 +3,7 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 import base64
+import time
 from datetime import timedelta
 from itertools import product
 
@@ -12,6 +13,12 @@ from tests.v3.async_test_support import AsyncTestClient as TestClient
 
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
+from nebula.v3.browser_security import (
+    MAX_BROWSER_BODY_ARTIFACT_BYTES,
+    BrowserWorkflowError,
+    redact_browser_body,
+    redact_browser_headers,
+)
 from nebula.v3.domain import (
     BrowserAction,
     BrowserHandoff,
@@ -674,3 +681,59 @@ async def test_browser_capture_settings_matrix(
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('{"user":"é","token":"abc', '{"user":"é"}'),
+        (
+            '{"a":{"password":"x","b":[1,{"c":"}, \\"',
+            '{"a":{"password":"<redacted>","b":[1,{}]}}',
+        ),
+        ('[{"a":1},{"secret":12', '[{"a":1},{}]'),
+        ('{"a":1}', '{"a":1}'),
+    ],
+)
+def test_the_start_of_a_json_body_is_stored_redacted(body, expected):
+    assert (
+        redact_browser_body(body.encode(), "application/json", truncated=True).decode()
+        == expected
+    )
+    if body != expected:
+        with pytest.raises(BrowserWorkflowError, match="valid UTF-8 JSON"):
+            redact_browser_body(body.encode(), "application/json")
+
+
+def test_the_start_of_a_text_body_may_end_anywhere_and_stays_within_the_limit():
+    cut_character = "price €".encode()[:-1]
+    assert redact_browser_body(cut_character, "text/plain", truncated=True) == b"price "
+    cut_value = b'a=1 password="two words'
+    assert (
+        redact_browser_body(cut_value, "text/plain", truncated=True)
+        == b"a=1 password=<redacted>"
+    )
+    full = b"token=a " + b"x" * (MAX_BROWSER_BODY_ARTIFACT_BYTES - 8)
+    stored = redact_browser_body(full, "text/plain", truncated=True)
+    assert len(stored) == MAX_BROWSER_BODY_ARTIFACT_BYTES
+    assert stored.startswith(b"token=<redacted> x")
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_quoted_secret_cut_after_several_lines_is_redacted_whole(quote):
+    body = f"a=1 token={quote}first\nsecond secret\nthird".encode()
+    stored = redact_browser_body(body, "text/plain", truncated=True)
+    assert stored == b"a=1 token=<redacted>"
+    started = time.perf_counter()
+    for unit in (quote, f"token={quote}", f"token={quote}\n{quote}", "token="):
+        full = (unit * MAX_BROWSER_BODY_ARTIFACT_BYTES).encode()
+        redact_browser_body(
+            full[:MAX_BROWSER_BODY_ARTIFACT_BYTES], "text/plain", truncated=True
+        )
+    assert time.perf_counter() - started < 20
+
+
+def test_websocket_protocols_are_redacted_because_they_can_carry_tokens():
+    name = "Sec-WebSocket-Protocol"
+    stored = redact_browser_headers({name: "bearer, s3cret"})
+    assert stored[name].startswith("<redacted:sha256:")

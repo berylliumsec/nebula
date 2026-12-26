@@ -2594,6 +2594,7 @@ dependencies = [
  "tauri-plugin-updater",
  "time",
  "tokio",
+ "tokio-rustls",
  "tower-service",
 ]
 

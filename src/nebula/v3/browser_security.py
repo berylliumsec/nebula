@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import base64
 import binascii
+import codecs
 import json
 import os
 import re
@@ -66,6 +67,8 @@ SENSITIVE_HEADER_FRAGMENTS = (
     "api-key",
     "apikey",
     "token",
+    # Clients without another place for it put a bearer token here.
+    "sec-websocket-protocol",
 )
 
 
@@ -293,25 +296,67 @@ def _redact_body_json(value: Any, key: str = "") -> Any:
     return value
 
 
-def redact_browser_body(data: bytes, media_type: str | None) -> bytes:
+# In the start of a longer text the quote that ends a value may be missing.
+_CUT_ASSIGNMENT_BODY = re.compile(
+    _ASSIGNMENT_BODY.pattern.replace(r"[^\s,;&}]+", r"\"[^\"]*\Z|'[^']*\Z|[^\s,;&}]+")
+)
+_JSON_STRUCTURE = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{},]', re.DOTALL)
+
+
+def _close_cut_json(text: str) -> str:
+    """Close the start of a JSON document after its last complete value.
+
+    The result parses, so the redaction of whole documents applies to it.
+    """
+
+    closers: list[str] = []
+    end = 0
+    for token in _JSON_STRUCTURE.finditer(text):
+        value = token.group()
+        if value == "{":
+            closers.append("}")
+        elif value == "[":
+            closers.append("]")
+        elif value in ("}", "]"):
+            if not closers or closers.pop() != value:
+                return text
+        elif value != ",":
+            continue
+        end = token.start() if value == "," else token.end()
+    return text[:end] + "".join(reversed(closers))
+
+
+def redact_browser_body(
+    data: bytes, media_type: str | None, *, truncated: bool = False
+) -> bytes:
     """Return a bounded body with common credential-bearing fields removed.
 
     Body capture is deliberately text-only. Binary and compressed payloads are
     not safe to persist without a format-specific decoder and are rejected at
     the Core boundary rather than being stored as apparently redacted bytes.
+
+    ``truncated`` data is the start of a longer body: it may end inside a
+    character or a JSON value, and what cannot be read there is left out.
     """
 
     if not data:
         raise BrowserWorkflowError("empty browser bodies are not stored as artifacts")
     if len(data) > MAX_BROWSER_BODY_ARTIFACT_BYTES:
         raise BrowserWorkflowError("browser body exceeds the 1 MiB artifact limit")
+    if truncated:
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        try:
+            data = decoder.decode(data).encode("utf-8")
+        except UnicodeDecodeError:
+            pass  # Refused below, as in a whole body.
     normalized = (media_type or "text/plain").partition(";")[0].strip().lower()
     if normalized in {
         "application/json",
         "application/graphql+json",
     } or normalized.endswith("+json"):
         try:
-            parsed = json.loads(data.decode("utf-8"))
+            text = data.decode("utf-8")
+            parsed = json.loads(_close_cut_json(text) if truncated else text)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BrowserWorkflowError(
                 "JSON body capture must be valid UTF-8 JSON"
@@ -350,13 +395,18 @@ def redact_browser_body(data: bytes, media_type: str | None) -> bytes:
             text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise BrowserWorkflowError("text body capture must be valid UTF-8") from exc
-        redacted = _ASSIGNMENT_BODY.sub(
+        assignment = _CUT_ASSIGNMENT_BODY if truncated else _ASSIGNMENT_BODY
+        redacted = assignment.sub(
             r"\1<redacted>", _BEARER_BODY.sub(r"\1<redacted>", text)
         ).encode("utf-8")
     else:
         raise BrowserWorkflowError(
             "body capture supports JSON, form, GraphQL, XML, and text media types only"
         )
+    if truncated:
+        # Redaction can lengthen it past the limit; its end is arbitrary anyway.
+        redacted = redacted[:MAX_BROWSER_BODY_ARTIFACT_BYTES]
+        redacted = redacted.decode("utf-8", errors="ignore").encode("utf-8")
     if len(redacted) > MAX_BROWSER_BODY_ARTIFACT_BYTES:
         raise BrowserWorkflowError(
             "redacted browser body exceeds the 1 MiB artifact limit"
@@ -645,7 +695,9 @@ class BrowserSecurityService:
             raise BrowserWorkflowError(
                 "body artifact content must be valid base64"
             ) from exc
-        redacted = redact_browser_body(data, request.media_type)
+        redacted = redact_browser_body(
+            data, request.media_type, truncated=request.truncated
+        )
         stored = self.artifact_store.put_bytes_with_status(
             redacted,
             engagement_id=session.engagement_id,

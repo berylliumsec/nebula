@@ -352,9 +352,11 @@ function nativeProxyScope(scope: EngagementScopePolicy) {
   };
 }
 
+interface NativeProxyRule { id: string; match: Record<string, unknown>; action: Record<string, unknown>; priority: number; expiresAt?: string; enabled: boolean }
+
 export const workbenchBrowser = {
   capabilities: () => invoke<BrowserCapabilities>("browser_capabilities"),
-  create: (tabId: string, projectId: string, identityPartition: string, sessionId: string, proxyEnabled: boolean, url: string, bounds: BrowserBounds, upstreamProxy?: { enabled: boolean; url?: string; credentialRef?: string }, captureBodies = false, interceptionEnabled = false, scope?: EngagementScopePolicy) => invoke<void>("browser_create_tab", { tabId, projectId, identityPartition, sessionId, proxyEnabled, url, bounds, upstreamProxyEnabled: upstreamProxy?.enabled ?? false, upstreamProxyUrl: upstreamProxy?.url, upstreamProxyCredentialRef: upstreamProxy?.credentialRef, captureBodies, interceptionEnabled, scope: scope ? nativeProxyScope(scope) : undefined }),
+  create: (tabId: string, projectId: string, identityPartition: string, sessionId: string, proxyEnabled: boolean, url: string, bounds: BrowserBounds, upstreamProxy?: { enabled: boolean; url?: string; credentialRef?: string }, captureBodies = false, interceptionEnabled = false, scope?: EngagementScopePolicy, rules: NativeProxyRule[] = []) => invoke<void>("browser_create_tab", { tabId, projectId, identityPartition, sessionId, proxyEnabled, url, bounds, upstreamProxyEnabled: upstreamProxy?.enabled ?? false, upstreamProxyUrl: upstreamProxy?.url, upstreamProxyCredentialRef: upstreamProxy?.credentialRef, captureBodies, interceptionEnabled, scope: scope ? nativeProxyScope(scope) : undefined, rules: rules.map(({ id, match, action, priority, expiresAt, enabled }) => ({ id, match, action, priority, expiresAt, enabled })) }),
   navigate: (tabId: string, projectId: string, url: string) => invoke<void>("browser_navigate", { tabId, projectId, url }),
   control: (tabId: string, projectId: string, action: "back" | "forward" | "stop" | "reload") => invoke<void>("browser_control", { tabId, projectId, action }),
   bounds: (tabId: string, projectId: string, bounds: BrowserBounds) => invoke<void>("browser_set_bounds", { tabId, projectId, bounds }),
@@ -365,6 +367,8 @@ export const workbenchBrowser = {
   proxyCaStatus: (projectId: string) => invoke<BrowserCaStatus>("browser_proxy_ca_status", { projectId }),
   rotateProxyCa: (projectId: string) => invoke<BrowserCaStatus>("browser_rotate_proxy_ca", { projectId }),
   revokeProxyCa: (projectId: string) => invoke<void>("browser_revoke_proxy_ca", { projectId }),
+  /** Names the running native proxy; undefined without one. Applied rules and scope belong to one instance. */
+  proxyInstance: async (projectId: string, sessionId: string) => (await invoke<string | null>("browser_session_proxy_instance", { projectId, sessionId })) ?? undefined,
   stopProxy: (projectId: string, sessionId: string) => invoke<void>("browser_stop_session_proxy", { projectId, sessionId }),
   configureProxy: (projectId: string, sessionId: string, upstreamProxy: { enabled: boolean; url?: string; credentialRef?: string }, captureBodies: boolean, interceptionEnabled = false) => invoke<string[]>("browser_configure_session_proxy", { projectId, sessionId, upstreamProxyEnabled: upstreamProxy.enabled, upstreamProxyUrl: upstreamProxy.url, upstreamProxyCredentialRef: upstreamProxy.credentialRef, captureBodies, interceptionEnabled }),
   decideProxyIntercept: (projectId: string, sessionId: string, transactionId: string, decision: "forward" | "drop", edits?: { method?: string; url?: string; headers?: Array<[string, string]> }) => invoke<void>("browser_decide_session_intercept", { projectId, sessionId, transactionId, decision, method: edits?.method, url: edits?.url, headers: edits?.headers ?? [] }),
@@ -375,7 +379,7 @@ export const workbenchBrowser = {
   captureContext: (tabId: string, projectId: string, requestId: string) => invoke<void>("browser_capture_context", { tabId, projectId, requestId }),
   executeAction: (tabId: string, projectId: string, request: { actionId: string; kind: string; locator: Record<string, string>; arguments: Record<string, unknown>; pageUrl: string }) => invoke<void>("browser_execute_action", { tabId, projectId, request }),
   executeAutomationCommand: (tabId: string, projectId: string, request: { commandId: string; kind: string; locator?: Record<string, string>; arguments?: Record<string, unknown>; pageUrl?: string }) => invoke<void>("browser_execute_automation_command", { tabId, projectId, commandId: request.commandId, kind: request.kind, locator: request.locator ?? {}, arguments: request.arguments ?? {}, pageUrl: request.pageUrl }),
-  applyProxyRule: (projectId: string, sessionId: string, rule: { id: string; match: Record<string, unknown>; action: Record<string, unknown>; priority: number; expiresAt?: string; enabled: boolean }) => invoke<void>("browser_apply_proxy_rule", { projectId, sessionId, ruleId: rule.id, matchCriteria: rule.match, action: rule.action, priority: rule.priority, expiresAt: rule.expiresAt, enabled: rule.enabled }),
+  applyProxyRule: (projectId: string, sessionId: string, rule: NativeProxyRule) => invoke<void>("browser_apply_proxy_rule", { projectId, sessionId, ruleId: rule.id, matchCriteria: rule.match, action: rule.action, priority: rule.priority, expiresAt: rule.expiresAt, enabled: rule.enabled }),
   applyProxyScope: (projectId: string, sessionId: string, scope: EngagementScopePolicy) => invoke<void>("browser_apply_proxy_scope", {
     projectId,
     sessionId,

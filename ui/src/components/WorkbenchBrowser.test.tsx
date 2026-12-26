@@ -252,6 +252,21 @@ describe("WorkbenchBrowser", () => {
     expect(browserMocks.create.mock.calls[0][10]).toEqual(fresh);
   });
 
+  it("passes the active proxy rules of the session into tab creation", async () => {
+    runtimeMocks.isTauriRuntime.mockReturnValue(true);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) { return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600); });
+    const api = browserApi();
+    const workspace = await api.getSecurityBrowserWorkspace("project-1");
+    const session = { ...workspace.sessions[0], proxyEnabled: true };
+    vi.mocked(api.getSecurityBrowserWorkspace).mockResolvedValue({ ...workspace, sessions: [session] });
+    vi.mocked(api.syncSecurityBrowserSession).mockResolvedValue(session);
+    const rule = { id: "rule-1", sessionId: session.id, match: {}, action: { type: "block" }, priority: 1, enabled: true };
+    Object.assign(api, { getSecurityBrowserAutomation: vi.fn(async () => ({ leases: [], commands: [], rules: [rule, { ...rule, id: "rule-2", sessionId: "another" }] })) });
+    renderBrowser(undefined, undefined, scope, undefined, api);
+    await openPage();
+    expect(browserMocks.create.mock.calls[0][11]).toEqual([rule]);
+  });
+
   it("opens an assistant link in the scoped native browser after the durable session loads", async () => {
     runtimeMocks.isTauriRuntime.mockReturnValue(true);
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) { return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600); });
@@ -340,6 +355,32 @@ describe("WorkbenchBrowser", () => {
     }}));
     expect(screen.queryByText(/Navigation blocked: browser scope unavailable/)).not.toBeInTheDocument();
     expect(screen.getByText("Project: all targets")).toBeVisible();
+  });
+
+  it("says that a captured body is only a part of what was sent", async () => {
+    runtimeMocks.isTauriRuntime.mockReturnValue(true);
+    const api = browserApi();
+    const workspace = await api.getSecurityBrowserWorkspace("project-1");
+    const exchange = { sessionId: "browser-session-1", tabId: "tab-durable", method: "GET", url: "https://docs.example.com/", protocol: "http/1.1", statusCode: 200, durationMs: 5, requestHeaders: {}, responseHeaders: {}, startedAt: "2026-09-12T13:21:24Z", scopePolicyRevision: 3, blocked: false };
+    workspace.traffic = [{ ...exchange, id: "whole", truncated: false }, { ...exchange, id: "part", truncated: true }] as never;
+    vi.mocked(api.getSecurityBrowserWorkspace).mockResolvedValue(workspace);
+    renderBrowser(undefined, undefined, scope, undefined, api);
+    fireEvent.click(await screen.findByRole("button", { name: /research/i }));
+    expect(await screen.findByText("http/1.1 · 5 ms · partial body copy")).toBeInTheDocument();
+    expect(screen.getByText("http/1.1 · 5 ms")).toBeInTheDocument();
+  });
+
+  it("reports browser data that could not be removed and drops the closed tabs", async () => {
+    runtimeMocks.isTauriRuntime.mockReturnValue(true);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) { return new DOMRect(0, 0, 900, this.classList.contains("browser-toolbar") ? 48 : 600); });
+    renderBrowser();
+    await openPage();
+    browserMocks.clear.mockRejectedValueOnce(new Error("The browser data was not removed because macOS still uses it."));
+    fireEvent.click(screen.getByRole("button", { name: "Clear Project browser data" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Clear browser data" }));
+    expect(await screen.findByText(/macOS still uses it/)).toBeVisible();
+    expect(screen.queryByText("Project browser data was cleared.")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Start browsing")).toBeInTheDocument();
   });
 
   it("ignores a saved missing-scope block from an older Project revision", async () => {
