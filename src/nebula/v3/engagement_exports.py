@@ -56,7 +56,10 @@ class EngagementExportService:
         exports_root: Path,
         command: list[str] | None = None,
         environment: dict[str, str] | None = None,
+        butler_memory_path: Path | None = None,
     ) -> None:
+        # Set only where Butler's memory is a file outside the database.
+        self.butler_memory_path = butler_memory_path
         self.store = store
         self.artifact_store = artifact_store
         self.exports_root = exports_root
@@ -301,7 +304,10 @@ class EngagementExportService:
                 destination.unlink(missing_ok=True)
             return
         manifest = outcome.get("manifest") or {}
-        counts = manifest.get("entity_counts") or {}
+        counts = [
+            *(manifest.get("entity_counts") or {}).values(),
+            *(manifest.get("record_counts") or {}).values(),
+        ]
         try:
             size = destination.stat().st_size
             ready = await self._settle(
@@ -312,7 +318,7 @@ class EngagementExportService:
                     "file_name": file_name,
                     "size_bytes": size,
                     "record_count": sum(
-                        value for value in counts.values() if isinstance(value, int)
+                        value for value in counts if isinstance(value, int)
                     ),
                     "file_count": manifest.get("file_count"),
                     "excluded_entity_kinds": manifest.get("excluded_entity_kinds")
@@ -383,6 +389,8 @@ class EngagementExportService:
             if export.include_artifact_files
             else "--no-include-artifact-files",
         ]
+        if self.butler_memory_path is not None:
+            command += ["--butler-memory-path", str(self.butler_memory_path)]
         process = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.DEVNULL,

@@ -98,6 +98,7 @@ async def _run(arguments: argparse.Namespace) -> int:
             artifact_store=ArtifactStore(Path(arguments.artifact_root)),
             include_artifact_files=arguments.include_artifact_files,
             progress=progress,
+            butler_memory_path=arguments.butler_memory_path,
         )
     except (ExportError, NotFoundError) as exc:
         # diagnostic-expected: an export failure is reported to the worker, which records it.
@@ -118,6 +119,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--destination", required=True)
     parser.add_argument("--artifact-root", required=True)
     parser.add_argument("--database-url", required=True)
+    parser.add_argument("--butler-memory-path")
     parser.add_argument("--parent-pid", type=int, required=True)
     parser.add_argument(
         "--include-artifact-files", action=argparse.BooleanOptionalAction, default=True

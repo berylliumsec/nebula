@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import Field
@@ -273,6 +273,8 @@ def _register_crud_routes(
     after_create: Callable[[Entity], Any] | None = None,
     after_write: MaybeAsync[[str], Any] | None = None,
     delete_archived_project: Callable[[Engagement], Any] | None = None,
+    after_project_delete: Callable[[str], Awaitable[None]] | None = None,
+    before_read: Callable[[Any], Awaitable[Entity]] | None = None,
     actor_id: MaybeAsync[[], str],
 ) -> None:
     """Register typed routes while preserving concrete OpenAPI schemas.
@@ -507,6 +509,8 @@ def _register_crud_routes(
     def make_get() -> Callable[..., Any]:
         async def get_entity(entity_id: str) -> Entity:
             entity = await store.get(model, entity_id)
+            if before_read is not None:
+                entity = await before_read(entity)
             if (
                 isinstance(entity, ChatSession)
                 and entity.metadata.get("butler_initiated") is not True
@@ -692,6 +696,8 @@ def _register_crud_routes(
                             "Refresh the project and supply its revision in If-Match before deleting."
                         )
                     await delete_archived_project(current)
+                    if after_project_delete is not None:
+                        await after_project_delete(entity_id)
                     return Response(status_code=204)
                 owned_scope: ScopePolicy | None = None
                 if current.scope_policy_id:
@@ -744,6 +750,8 @@ def _register_crud_routes(
                                 expected_revision=current.revision,
                             )
                         )
+                    if after_project_delete is not None:
+                        await after_project_delete(entity_id)
                     return Response(status_code=204)
             if model is ProviderProfile:
                 if await store.provider_has_history_references(entity_id):
@@ -780,6 +788,8 @@ def _register_crud_routes(
             # Always guard the final delete with the revision we validated so a
             # concurrent update cannot be removed using stale relationship data.
             (await store.delete(model, entity_id, expected_revision=current.revision))
+            if model is Engagement and after_project_delete is not None:
+                await after_project_delete(entity_id)
             return Response(status_code=204)
 
         delete_entity.__name__ = f"delete_{resource.replace('-', '_')}"

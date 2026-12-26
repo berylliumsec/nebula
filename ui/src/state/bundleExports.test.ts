@@ -37,6 +37,7 @@ function exportApi(reads: EngagementExport[]) {
 beforeEach(() => {
   vi.useFakeTimers();
   resetBundleExportsForTest();
+  localStorage.clear();
 });
 
 afterEach(() => {
@@ -86,6 +87,33 @@ describe("bundle exports are Core jobs the app follows", () => {
     await act(async () => { await Promise.resolve(); });
     expect(result.current).toMatchObject({ status: "exporting", job: { id: "export-1" } });
     expect(api.startEngagementExport).not.toHaveBeenCalled();
+  });
+
+  it("downloads a running export after a reload only on the browser that started it", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    URL.createObjectURL = vi.fn(() => "blob:bundle");
+    URL.revokeObjectURL = vi.fn();
+    const openReports = async () => {
+      const api = exportApi([]);
+      api.getLatestEngagementExport.mockResolvedValueOnce(job({ status: "exporting" }));
+      const page = renderHook(() => useBundleExport("project", { api, projectName: "Project" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(POLL_MS); });
+      expect(page.result.current).toMatchObject({ status: "ready" });
+      page.unmount();
+      resetBundleExportsForTest(); // the page is closed; browser storage stays
+      return api.downloadEngagementExport.mock.calls.length;
+    };
+
+    // Another browser follows the export and offers it, without a copy landing there.
+    expect(await openReports()).toBe(0);
+
+    const closedPage = exportApi([]);
+    closedPage.getEngagementExport.mockReturnValue(new Promise(() => {}));
+    await act(async () => { await startBundleExport(closedPage, "project", "Project"); });
+    resetBundleExportsForTest();
+    expect(await openReports()).toBe(1);
+    // A second tab or a later visit does not download it again.
+    expect(await openReports()).toBe(0);
   });
 
   it("follows a new export started just after cancelling the previous one", async () => {

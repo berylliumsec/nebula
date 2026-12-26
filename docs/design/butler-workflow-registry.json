@@ -842,9 +842,8 @@
         "ui/src/components/NebulaControlAssistant.tsx::renderReport",
         "ui/src/components/NebulaControlAssistant.tsx::downloadReportPdf",
         "ui/src/components/reports/ReportWorkspace.tsx::renderReport",
-        "ui/src/components/reports/ReportWorkspace.tsx::getReportRender",
-        "ui/src/components/reports/ReportWorkspace.tsx::downloadReportPdf",
-        "ui/src/components/NebulaControlAssistant.tsx::getReportRender"
+        "ui/src/components/reports/reportRender.ts::getReportRender",
+        "ui/src/components/reports/ReportWorkspace.tsx::downloadReportPdf"
       ],
       "core_owner": "Core report render job and exact report revision",
       "butler": {
@@ -5030,10 +5029,6 @@
       "count": 4
     },
     {
-      "key": "ui/src/components/NebulaControlAssistant.tsx::getReportRender",
-      "count": 1
-    },
-    {
       "key": "ui/src/components/NebulaControlAssistant.tsx::getWorkspaceEntryState",
       "count": 7
     },
@@ -5842,10 +5837,6 @@
       "count": 1
     },
     {
-      "key": "ui/src/components/reports/ReportWorkspace.tsx::getReportRender",
-      "count": 1
-    },
-    {
       "key": "ui/src/components/reports/ReportWorkspace.tsx::listReportTemplates",
       "count": 1
     },
@@ -5863,6 +5854,10 @@
     },
     {
       "key": "ui/src/components/reports/TemplateReportEditor.tsx::resolveReportEdit",
+      "count": 1
+    },
+    {
+      "key": "ui/src/components/reports/reportRender.ts::getReportRender",
       "count": 1
     },
     {

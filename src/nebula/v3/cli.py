@@ -808,7 +808,7 @@ async def export_command(
 ) -> None:
     """Export an integrity-manifested engagement bundle."""
 
-    _, store, artifacts = _services(data_dir)
+    root, store, artifacts = _services(data_dir)
     try:
         manifest = await export_engagement(
             engagement_id=engagement_id,
@@ -816,6 +816,7 @@ async def export_command(
             store=store,
             artifact_store=artifacts,
             overwrite=overwrite,
+            butler_memory_path=root / "butler-memory.sqlite3",
         )
     except (ExportError, NotFoundError) as exc:
         # diagnostic-expected: known export failures become a bounded operator message and exit status.

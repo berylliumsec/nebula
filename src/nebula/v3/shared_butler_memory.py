@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic import Field
-from sqlalchemy import or_, select, text
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.exc import IntegrityError
 
 from .butler_memory import (
@@ -298,3 +298,26 @@ class SharedButlerMemory(ButlerMemoryService):
                     raise MemoryConflictError("Memory changed; refresh before deleting")
                 await session.delete(row)
             await asyncio.to_thread(self._delete_from_index, item_id)
+
+    async def delete_project(self, project_id: str) -> int:
+        async with self._lock:
+            async with self._authority(project_id) as session:
+                removed = list(
+                    await session.scalars(
+                        delete(ButlerMemoryItemRow)
+                        .where(
+                            ButlerMemoryItemRow.scope == "project_lesson",
+                            ButlerMemoryItemRow.scope_key == project_id,
+                        )
+                        .returning(ButlerMemoryItemRow.id)
+                        .execution_options(synchronize_session=False)
+                    )
+                )
+                await session.execute(
+                    delete(ButlerMemoryCursorRow)
+                    .where(ButlerMemoryCursorRow.project_id == project_id)
+                    .execution_options(synchronize_session=False)
+                )
+            if removed:
+                await asyncio.to_thread(self._delete_from_index, *removed)
+        return len(removed)

@@ -12,7 +12,15 @@ Approved request: archived projects should be deletable; linked host folders mus
 | Files | No filesystem removal, mount cleanup, chmod or chown; shared artifact blobs and immutable event audit ledgers retained | host filesystem / audit stores | backend + real Core |
 
 Remove owned entities, graph/schema/history, search projections, resource relations,
-terminal history/preferences and run budget counters. Retain immutable run/operation
+terminal history/preferences and run budget counters. Linked memory goes in the same
+transaction. Butler's lessons of the project and its event cursor go right after it:
+they belong to the host (or to a file of their own without a supervisor). If that
+removal fails, the lessons stay stored and the diagnostic
+`butler.memory_project_delete_failed` says so. Core never removes lessons because
+their project is missing: with a copied, empty or wrong database that looks the
+same as a deletion. Preferences and lessons Butler saved for every project stay and
+can be deleted in Memory. A finished export bundle stays on the Core host. Retain
+immutable run/operation
 event ledgers as existing conversation/mission deletion does, along with physical
 artifact blobs and workspace files. This is project removal, not secure erasure.
 Block unfinished missions, chat/harness turns, executions, browser commands and

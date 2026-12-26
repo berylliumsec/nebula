@@ -2497,6 +2497,8 @@ def create_execution_kernel(
             store=store,
             artifact_store=artifact_store,
             exports_root=artifact_store.root.parent / "exports",
+            # A project worker's memory is remote: it is in the database.
+            butler_memory_path=getattr(butler_memory_service, "path", None),
         )
     execution_ai = execution_ai_service
     if execution_ai is None and artifact_store is not None:
@@ -15105,6 +15107,19 @@ def create_execution_kernel(
                     stage="exports",
                 )
 
+    async def forget_project_memory(project_id: str) -> None:
+        try:
+            await butler_memory_service.delete_project(project_id)
+        except Exception as exc:  # noqa: BLE001
+            # The project is gone and nothing retries this: the lessons stay.
+            record_caught_exception(
+                "butler",
+                "butler.memory_project_delete_failed",
+                "A deleted project's Butler lessons could not be removed and remain stored.",
+                exc,
+                stage="memory_project_delete",
+            )
+
     for resource, model in ENTITY_MODEL_BY_KIND.items():
         if resource in CUSTOM_RESOURCES or resource.startswith("application_model_"):
             continue
@@ -15127,6 +15142,12 @@ def create_execution_kernel(
             read_only=resource in READ_ONLY_RESOURCES,
             append_only=resource in APPEND_ONLY_RESOURCES,
             delete_archived_project=delete_archived_project,
+            after_project_delete=forget_project_memory,
+            before_read=(
+                report_renders.settle_lost_render
+                if model is ReportRender and report_renders is not None
+                else None
+            ),
             actor_id=active_operator_id,
             after_write=(
                 openrouter_credit_observer.schedule

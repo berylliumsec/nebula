@@ -633,3 +633,454 @@ async def test_export_survives_the_deletion_of_a_provider_that_only_compacted(
     counts = await exported("after.zip")
     assert counts["context_snapshots"] == 1
     assert counts["providers"] == 1
+
+
+async def test_export_carries_project_records_kept_outside_the_entity_table(tmp_path):
+    from sqlalchemy import insert
+
+    from nebula.v3.application_model.persistence import edits, graphs
+    from nebula.v3.butler_memory import ButlerMemoryService
+    from nebula.v3.database import (
+        ButlerMemoryItemRow,
+        ChatTurnStepEventRow,
+        LinkedMemoryCardRow,
+        LinkedMemoryCardSourceRow,
+        LinkedMemoryLinkRow,
+        ResourceRelationRow,
+    )
+    from nebula.v3.domain import ChatTurn, utc_now
+
+    store = NebulaStore(tmp_path / "nebula.db")
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    memory = ButlerMemoryService(tmp_path / "butler-memory.sqlite3")
+    own = await store.create(Engagement(name="Exported"))
+    other = await store.create(Engagement(name="Another client"))
+    provider = await store.create(
+        ProviderProfile(name="Provider", provider_type="openai")
+    )
+    stamp = utc_now().isoformat()
+    for project in (own, other):
+        chat = await store.create(
+            ChatSession(
+                engagement_id=project.id,
+                title="Chat",
+                model="model",
+                provider_profile_id=provider.id,
+            )
+        )
+        turn = await store.create(
+            ChatTurn(
+                engagement_id=project.id,
+                session_id=chat.id,
+                provider_profile_id=provider.id,
+                model="model",
+            )
+        )
+        name = project.name
+        async with store.database.session() as session:
+            # More steps than one page, so paging shows.
+            for number in range(1, 252 if project is own else 2):
+                session.add(
+                    ChatTurnStepEventRow(
+                        id=f"{turn.id}-{number}",
+                        turn_id=turn.id,
+                        sequence=number,
+                        step=number,
+                        event_type="tool.completed",
+                        payload={
+                            "name": "http.request",
+                            "arguments": {
+                                "headers": {
+                                    "Accept": "text/html",
+                                    "X-Api-Key": "step-api-key-value",
+                                    "X-Note": "Bearer abcdefghijklmnop1234",
+                                }
+                            },
+                            "provider_result": f"result of {name}",
+                            "reasoning_state": {"opaque": "replay-only"},
+                            "provider_call": {
+                                "function": {
+                                    "name": "http.request",
+                                    "arguments": '{"headers": {"X-Pin": "4821"}}',
+                                }
+                            },
+                        },
+                        idempotency_key=f"step-{number}",
+                    )
+                )
+            card = dict(
+                engagement_id=project.id,
+                scope="project",
+                kind="fact",
+                title=f"Card of {name}",
+                summary="Summary",
+                authority="observed",
+                audience="all",
+                state="active",
+                curator_version="1",
+                curator_model="model",
+                verified_at=stamp,
+                created_at=stamp,
+                updated_at=stamp,
+                revision=1,
+            )
+            for suffix in ("a", "b"):
+                session.add(
+                    LinkedMemoryCardRow(
+                        id=f"{suffix}-{project.id}", content_hash=suffix * 64, **card
+                    )
+                )
+            session.add(
+                LinkedMemoryCardSourceRow(
+                    id=f"s-{project.id}",
+                    card_id=f"a-{project.id}",
+                    engagement_id=project.id,
+                    kind="message",
+                    ref={"session_id": chat.id},
+                    excerpt=f"Quote of {name}",
+                    excerpt_hash="c" * 64,
+                    captured_at=stamp,
+                )
+            )
+            session.add(
+                LinkedMemoryLinkRow(
+                    id=f"l-{project.id}",
+                    engagement_id=project.id,
+                    from_card=f"a-{project.id}",
+                    to_card=f"b-{project.id}",
+                    type="supports",
+                    state="active",
+                    reason="Synthetic",
+                    basis="curator",
+                    confidence=80,
+                    curator_version="1",
+                    curator_model="model",
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+            )
+            session.add(
+                ResourceRelationRow(
+                    id=f"r-{project.id}",
+                    project_id=project.id,
+                    source_kind="findings",
+                    source_id="finding",
+                    predicate="supported_by",
+                    target_kind="evidence",
+                    target_id="evidence",
+                    provenance={"secret_ref": "keyring:entry"},
+                )
+            )
+            await session.execute(
+                insert(graphs).values(
+                    project_id=project.id, revision=1, payload={"owner": name}
+                )
+            )
+            await session.execute(
+                insert(edits).values(
+                    project_id=project.id,
+                    revision=1,
+                    idempotency_key="edit",
+                    digest="d" * 64,
+                    payload={"owner": name},
+                )
+            )
+        for scope in ("project_lesson", "global_lesson"):
+            await memory._save(
+                source_project_id=project.id,
+                scope=scope,
+                content=f"The {scope} saved while working on {project.id}.",
+                source_kind="verified_core_result",
+                source_label="Synthetic",
+                source_ref=None,
+            )
+
+    destination = tmp_path / "records.nebula.zip"
+    manifest = await export_engagement(
+        engagement_id=own.id,
+        destination=destination,
+        store=store,
+        artifact_store=artifacts,
+        butler_memory_path=memory.path,
+    )
+
+    with zipfile.ZipFile(destination) as archive:
+        assert set(manifest.record_counts) <= set(manifest.files)
+        content = {
+            name: json.loads(archive.read(name)) for name in manifest.record_counts
+        }
+        for name, digest in manifest.files.items():
+            assert _sha256(archive.read(name)) == digest
+    assert manifest.record_counts == {
+        "chat_turn_steps.json": 251,
+        "resource_relations.json": 1,
+        "application_graphs.json": 1,
+        "application_graph_edits.json": 1,
+        "linked_memory_cards.json": 2,
+        "linked_memory_card_sources.json": 1,
+        "linked_memory_links.json": 1,
+        "butler_project_memory.json": 1,
+    }
+    assert {name: len(rows) for name, rows in content.items()} == manifest.record_counts
+    assert [step["sequence"] for step in content["chat_turn_steps.json"]] == list(
+        range(1, 252)
+    )
+    assert content["chat_turn_steps.json"][0]["payload"] == {
+        "name": "http.request",
+        "arguments": {
+            "headers": {
+                "Accept": "text/html",
+                "X-Api-Key": "[redacted]",
+                "X-Note": "[redacted]",
+            }
+        },
+        "provider_result": "result of Exported",
+    }
+    assert content["resource_relations.json"][0]["provenance"] == {"secret_ref": None}
+    assert content["application_graphs.json"][0]["payload"] == {"owner": "Exported"}
+    assert content["butler_project_memory.json"][0]["scope_key"] == own.id
+    everything = json.dumps(content)
+    assert "Another client" not in everything and other.id not in everything
+    assert "butler_global_memory" in manifest.excluded_records
+
+    # A supervised Core keeps the same memory in the database.
+    async with store.database.session() as session:
+        row = content["butler_project_memory.json"][0]
+        session.add(ButlerMemoryItemRow(**{**row, "content": "From the database."}))
+    manifest = await export_engagement(
+        engagement_id=own.id,
+        destination=destination,
+        store=store,
+        artifact_store=artifacts,
+        overwrite=True,
+    )
+    with zipfile.ZipFile(destination) as archive:
+        (lesson,) = json.loads(archive.read("butler_project_memory.json"))
+    assert lesson["content"] == "From the database."
+
+
+async def test_export_keeps_header_dicts_without_their_credentials(tmp_path):
+    from nebula.v3.domain import McpServerProfile, Observation
+    from nebula.v3.exporter import _export_entity
+
+    note = Observation(
+        engagement_id="project",
+        observation_type="note",
+        title="Recorded request",
+        metadata={
+            "headers": {
+                "Host": "example.test",
+                "Content-Type": "text/html",
+                "Cookie": "sid=private",
+                "X-Acme-Auth": "private",
+                "X-Forwarded-Host": "example.test",
+                "X-Forwarded-Author": "someone",
+                "Set-Cookie": ["a=private", "b=private"],
+                "Accept": ["text/html", "text/plain"],
+            },
+            "response_headers": {"X-CSRF-Token": "private", "Server": "nginx"},
+        },
+    )
+    assert _export_entity(note)["metadata"] == {
+        "headers": {
+            "Host": "example.test",
+            "Content-Type": "text/html",
+            "Cookie": "[redacted]",
+            "X-Acme-Auth": "[redacted]",
+            "X-Forwarded-Host": "example.test",
+            "X-Forwarded-Author": "[redacted]",
+            "Set-Cookie": "[redacted]",
+            "Accept": ["text/html", "text/plain"],
+        },
+        "response_headers": {"X-CSRF-Token": "[redacted]", "Server": "nginx"},
+    }
+    # A profile's headers configure this installation; they never leave it.
+    profile = McpServerProfile.model_construct(metadata={"headers": {"X-Site": "a"}})
+    assert _export_entity(profile)["metadata"] == {"headers": {}}
+
+
+_NAMES = (
+    "Authorization Cookie Set-Cookie X-Api-Key X-AuthKey X-Pwd X-Sid SID X-CSRF DPoP "
+    "X-Otp X-Bearer X-Oauth X-Pin X-Anything"
+).split()
+
+
+@pytest.mark.parametrize("name", _NAMES)
+@pytest.mark.parametrize(
+    "field",
+    ["headers", "header", "requestHeaders", "request-headers", "raw_headers"],
+)
+def test_export_keeps_only_harmless_header_values_in_every_shape(field, name):
+    from nebula.v3.export_redaction import clean
+
+    secret = "s3cretletters"
+    shapes = [
+        {"Host": "example.test", name: secret},
+        {"Host": "example.test", name: [secret]},
+        {"Host": "example.test", name: {"value": secret}},
+        [["Host", "example.test"], [name, secret]],
+        [("Host", "example.test"), (name, secret)],
+        ["Host", "example.test", name, "secretletters"],
+        [{"name": "Host", "value": "example.test"}, {"name": name, "value": secret}],
+        [{"Key": "Host", "Value": "example.test"}, {"Key": name, "Value": [secret]}],
+        ["Host: example.test", f"{name}: {secret}"],
+        f"Host: example.test\r\n{name}: {secret}",
+        f"GET /path HTTP/1.1\nHost: example.test\n{name}:{secret}\n",
+        f"< Host: example.test\n< {name}: Basic {secret}\n folded {secret}",
+        json.dumps({"Host": "example.test", name: secret}),
+    ]
+    for shape in shapes:
+        for text in (False, True):
+            kept = json.dumps(clean({"a": [{field: shape}]}, text=text))
+            assert "example.test" in kept and name in kept, shape
+            assert "secret" not in kept and "s3cret" not in kept, (shape, kept)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Basic dTpw",
+        "https://example.test/?access_token=abc",
+        "https://example.test/#id_token=abc&x=1",
+        "https://user:abc@example.test/",
+        "example.test\r\nX-Pin: abc",
+    ],
+)
+def test_export_cleans_the_values_of_harmless_headers(value):
+    from nebula.v3.export_redaction import clean
+
+    for headers in ({"Referer": value}, [["Referer", value]], f"Referer: {value}"):
+        kept = json.dumps(clean({"headers": headers}))
+        assert "abc" not in kept and "dTpw" not in kept, kept
+
+
+def test_export_keeps_what_is_no_credential():
+    from nebula.v3.export_redaction import clean
+
+    record = {
+        "headers": {
+            "Host": "example.test",
+            "Accept": "text/html;q=0.9",
+            "Location": "https://example.test/next?page=2",
+            "Content-Length": 12,
+        },
+        "column_headers": ["Host", "Open ports", "Severity"],
+        "has_cookies": True,
+        "session_id": "chat-1",
+        "text": "SID: S-1-5-21-1004\nNote: open\nHost: example.test\n[1] done",
+        "json": '{"b": 1.50, "session_id": "chat-1"}',
+        "command": "grep -H 'a1' f; ldapsearch -H ldap://192.0.2.1 -u",
+        "time": "HTTP/1.1 200 OK\nServer: nginx\n\nTotal: 3",
+    }
+    assert clean(record, text=True) == record
+
+
+@pytest.mark.parametrize(
+    "cookies",
+    [
+        {"sid": "abc"},
+        {"sid": {"value": "abc", "path": "/"}},
+        [{"name": "sid", "value": "abc", "domain": "example.test"}],
+        ["sid=abc"],
+        "sid=abc",
+    ],
+)
+def test_export_removes_cookie_values(cookies):
+    from nebula.v3.export_redaction import clean
+
+    for field in ("cookies", "cookie", "setCookie", "cookie_jar"):
+        assert "abc" not in json.dumps(clean({field: cookies}))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"headers": {"X-Pin": "abc"}}',
+        '{"call": "{\\"headers\\": {\\"X-Pin\\": \\"abc\\"}}"}',
+        '[{"name": "Cookie", "value": "abc"}]',
+        '{"cut": {"Authorization": "Digest user=\\"abc\\", nonce=\\"abc\\"", "b',
+        '"{\\"Authorization\\": \\"Basic abc\\", \\"b',
+        'before\n{"headers": {"X-Pin": "abc"}}\nafter',
+        'x = {"name": "X-Pin", "value": "abc"}; {',
+        "> GET / HTTP/1.1\n> Host: example.test\n> SID: abc\n>\n< HTTP/2 200\n< Token: abc",
+        "Cookie: sid=abc; b=abc",
+        "b'GET / HTTP/1.1\\r\\nCookie: sid=abc\\r\\n\\r\\n'",
+        "curl -H 'X-Pin: abc' -H \"Authorization: Basic abc\" https://example.test",
+        "curl -H X-Pin:abc --cookie 'sid=abc; b=abc' -u user:abc https://example.test",
+        "requests.get(url, headers={'Authorization': 'Basic abc', 'Cookie': 'abc'})",
+        "session.headers['X-Pin'] = 'abc'",
+        "https://example.test/?access_token=abc4567890123456",
+        "git clone https://user:abc@example.test/repo",
+        "curl -sSu user:abc https://example.test",
+        "* [HTTP/2] [1] [authorization: Bearer abc]\n* [HTTP/2] [1] [cookie: sid=abc]",
+        "iwr https://example.test -Headers @{Authorization='Bearer abc'}",
+        '{"password": "abc", "token": "abc"}',
+    ],
+)
+def test_export_removes_header_credentials_from_tool_text(text):
+    from nebula.v3.export_redaction import clean
+
+    for record in (
+        {"provider_result": text},
+        {"artifacts": [{"preview": text}]},
+        {"response_text": f"I ran this:\n{text}"},
+    ):
+        kept = json.dumps(clean(record, text=True))
+        assert "abc" not in kept, kept
+
+
+async def test_export_reads_large_rows_in_small_pages(tmp_path, monkeypatch):
+    from nebula.v3 import exporter
+    from nebula.v3.database import ChatTurnStepEventRow
+    from nebula.v3.domain import ChatTurn
+
+    store = NebulaStore(tmp_path / "nebula.db")
+    engagement = await store.create(Engagement(name="Large steps"))
+    provider = await store.create(ProviderProfile(name="P", provider_type="openai"))
+    chat = await store.create(
+        ChatSession(
+            engagement_id=engagement.id,
+            title="Chat",
+            model="model",
+            provider_profile_id=provider.id,
+        )
+    )
+    turn = await store.create(
+        ChatTurn(
+            engagement_id=engagement.id,
+            session_id=chat.id,
+            provider_profile_id=provider.id,
+            model="model",
+        )
+    )
+    async with store.database.session() as session:
+        for number in range(1, 41):
+            session.add(
+                ChatTurnStepEventRow(
+                    id=f"step-{number}",
+                    turn_id=turn.id,
+                    sequence=number,
+                    step=number,
+                    event_type="tool.completed",
+                    payload={"provider_result": "x " * 5_000},
+                    idempotency_key=f"step-{number}",
+                )
+            )
+    monkeypatch.setattr(exporter, "_ROW_PAGE_CHARACTERS", 100_000, raising=False)
+    pages = []
+    write_items = exporter._BundleWriter.write_items
+
+    def written(self, items):
+        if items and "sequence" in items[0] and "step" in items[0]:
+            pages.append([item["sequence"] for item in items])
+        write_items(self, items)
+
+    monkeypatch.setattr(exporter._BundleWriter, "write_items", written)
+    await export_engagement(
+        engagement_id=engagement.id,
+        destination=tmp_path / "large.nebula.zip",
+        store=store,
+        artifact_store=ArtifactStore(tmp_path / "artifacts"),
+    )
+    assert [number for page in pages for number in page] == list(range(1, 41))
+    assert max(map(len, pages)) <= 10

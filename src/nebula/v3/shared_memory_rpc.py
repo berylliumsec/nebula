@@ -114,6 +114,9 @@ def register_shared_memory(
                 elif action == "delete":
                     body = MemoryDeleteArguments.model_validate(arguments)
                     value = await memory.delete(lease.project_id, **body.model_dump())
+                elif action == "delete_project":
+                    EmptyArguments.model_validate(arguments)
+                    value = await memory.delete_project(lease.project_id)
                 elif action == "review_lessons":
                     EmptyArguments.model_validate(arguments)
                     value = await memory._review_lesson_contents(lease.project_id)
@@ -304,3 +307,6 @@ class RemoteButlerMemory(ButlerMemoryService):
 
     async def _advance_event_cursor(self, project_id: str, sequence: int) -> None:
         await self._call(project_id, "advance_cursor", {"sequence": sequence})
+
+    async def delete_project(self, project_id: str) -> int:
+        return await self._call(project_id, "delete_project", {})

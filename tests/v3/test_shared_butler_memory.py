@@ -14,7 +14,7 @@ from nebula.v3.butler_memory import (
     MemoryNotFoundError,
     UnsafeMemoryError,
 )
-from nebula.v3.database import ButlerMemoryItemRow
+from nebula.v3.database import ButlerMemoryCursorRow, ButlerMemoryItemRow
 from nebula.v3.domain import Engagement
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.runtime_coordination import LEASE_MS, LeaseLost
@@ -387,3 +387,32 @@ async def test_shared_edit_cannot_name_the_source_project(boundary):
                 f"Check the source evidence of {name} first.",
                 expected_revision=1,
             )
+
+
+async def _stored(boundary):
+    async with boundary.coordinators[0].database.session() as session:
+        return (
+            set(await session.scalars(select(ButlerMemoryItemRow.content))),
+            set(await session.scalars(select(ButlerMemoryCursorRow.project_id))),
+        )
+
+
+async def test_project_deletion_removes_only_that_projects_lessons(boundary):
+    own, other = boundary.proxies
+    with execution_context(boundary.leases[0]):
+        await remember(own, content="The deleted client's own private lesson.")
+        await remember(own, content="Useful in every project.", scope="global_lesson")
+        await own._advance_event_cursor("project", 3)
+    with execution_context(boundary.leases[1]):
+        await remember(other, "other", content="The other project's own lesson.")
+        await other._advance_event_cursor("other", 5)
+        with pytest.raises(LeaseLost):
+            await other.delete_project("project")
+    # The worker asks after its project's records are gone.
+    await boundary.stores[0].delete(Engagement, "project")
+    with execution_context(boundary.leases[0]):
+        assert await own.delete_project("project") == 1
+    assert await _stored(boundary) == (
+        {"Useful in every project.", "The other project's own lesson."},
+        {"other"},
+    )
