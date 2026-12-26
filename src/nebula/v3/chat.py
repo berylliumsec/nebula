@@ -22,6 +22,7 @@ from .recovery_markers import (
     TURN_CALLBACK_STALL,
     TURN_FOLLOW_UP_WAKE,
     TURN_GOAL_AUTO_RETRY,
+    TURN_GOAL_RETRY_DUE,
 )
 from .async_utils import MaybeAsync
 
@@ -586,6 +587,44 @@ def _goal_retryable_provider_failure(error: BaseException | None) -> bool:
     return getattr(error, "status_code", None) in _RETRYABLE_STATUS_CODES
 
 
+def _goal_retry_due(turn: ChatTurn, error: BaseException | None) -> dict[str, Any]:
+    """The mark saved with a goal turn's transient failure: a retry is due.
+
+    Another failure of the same turn drops the mark an earlier one left.
+    """
+
+    snapshot = dict(turn.request_snapshot)
+    marked = snapshot.pop(TURN_GOAL_RETRY_DUE, None) is not None
+    if turn.goal_id is not None and _goal_retryable_provider_failure(error):
+        return {"request_snapshot": {**snapshot, TURN_GOAL_RETRY_DUE: True}}
+    return {"request_snapshot": snapshot} if marked else {}
+
+
+def unsettled_goal_failure(turn: ChatTurn, goal: ChatGoal) -> bool:
+    """Whether a harness goal turn ended, but Core stopped before settling it.
+
+    Its usage is not charged and its goal neither retries nor pauses. A goal
+    already due to continue (a retry mark or a later resume) is not such a one.
+    """
+
+    from .chat_goals import saved_goal_dispatch
+
+    if (
+        turn.backend != ChatBackend.HARNESS
+        or turn.goal_id != goal.id
+        or goal.status != ChatGoalStatus.RUNNING
+        or goal.execution_claim_id not in {None, turn.id}
+        or turn.status not in {ChatTurnStatus.FAILED, ChatTurnStatus.INTERRUPTED}
+        or turn.request_snapshot.get("harness_usage_accounted")
+    ):
+        return False
+    retry = goal.metadata.get(GOAL_PROVIDER_RETRY)
+    if isinstance(retry, dict) and retry.get("failed_turn_id") == turn.id:
+        return False
+    dispatch = saved_goal_dispatch(goal)
+    return dispatch is None or turn.created_at.timestamp() >= dispatch[0]
+
+
 def _completion_hook_goal_pause_reason(error: CompletionHookBlocked) -> str:
     return (
         f"Required completion hook '{error.execution.hook_id}' still blocks this "
@@ -893,6 +932,11 @@ async def resolve_chat_model_content(
     return parts
 
 
+# ChatTurn.request_snapshot key: the schedule whose occurrence a turn is.
+TURN_SCHEDULE_ID = "schedule_id"
+NEVER_ADMITTED = "Core stopped before this response started."
+
+
 class ChatCompletionRequest(NebulaModel):
     _queue_claim: tuple[str, int, str] | None = PrivateAttr(default=None)
     _runtime_command_id: str | None = PrivateAttr(default=None)
@@ -915,6 +959,9 @@ class ChatCompletionRequest(NebulaModel):
     _subagents_closed: bool = PrivateAttr(default=False)
     # Core-only recovery context; never accepted from the public request body.
     _butler_recovery_case_id: str | None = PrivateAttr(default=None)
+    # The schedule whose occurrence this turn is. It is saved with the turn, so
+    # a schedule that could not record its start still finds it.
+    _schedule_id: str | None = PrivateAttr(default=None)
     _butler_recovery_instructions: str | None = PrivateAttr(default=None)
     backend: ChatBackend = ChatBackend.PROVIDER
     control_assistant: bool = False
@@ -4363,6 +4410,8 @@ class ChatService:
             ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
         ):
             try:
+                if await self._arm_retry_lost_with_core(goal):
+                    continue
                 (await self._pause_goal_orphaned_by_restart(goal))
             except Exception as exc:
                 record_caught_exception(
@@ -4424,6 +4473,54 @@ class ChatService:
             for turn, _entry, producer in await self._callback_wait_candidates()
             if producer is None or producer.metadata.get("results_received") is not True
         }
+
+    async def _arm_retry_lost_with_core(self, goal: ChatGoal) -> bool:
+        """Finish the retry a stopped Core owed this goal's last failed turn.
+
+        The failure is saved first; the claim's release and the goal's retry
+        mark follow it. Returns whether the goal is left to its owner: armed
+        here, or for a harness turn settled by the harness runtime's startup.
+        """
+
+        latest = await self.store.list_session_entities(
+            ChatTurn, goal.session_id, newest_first=True, limit=1
+        )
+        if not latest or latest[0].goal_id != goal.id:
+            return False
+        turn = latest[0]
+        if turn.backend == ChatBackend.HARNESS:
+            return unsettled_goal_failure(turn, goal)
+        if (
+            turn.status != ChatTurnStatus.FAILED
+            or turn.request_snapshot.get(TURN_GOAL_RETRY_DUE) is not True
+            or turn.request_snapshot.get(OPERATOR_RECOVERY_STOP)
+        ):
+            return False
+        if goal.execution_claim_id is not None:
+            if goal.execution_claim_id != turn.execution_claim_id:
+                return False
+            now = utc_now()
+            released = {
+                "execution_owner_id": None,
+                "execution_claim_id": None,
+                "execution_claimed_at": None,
+            }
+            async with self.store.transaction() as transaction:
+                await transaction.update(
+                    ChatTurn, turn.id, released, expected_revision=turn.revision
+                )
+                await transaction.update(
+                    ChatGoal,
+                    goal.id,
+                    {
+                        **released,
+                        "active_since": None,
+                        "elapsed_seconds": goal.active_elapsed_seconds(now),
+                    },
+                    expected_revision=goal.revision,
+                )
+        # A held project's idle-goal pass waits for the release by itself.
+        return await self._arm_goal_provider_retry(turn.id, while_held=True)
 
     async def _pause_goal_orphaned_by_restart(self, goal: ChatGoal) -> None:
         """Pause a running goal whose worker or turn the previous Core held."""
@@ -4568,7 +4665,7 @@ class ChatService:
                     turn.id,
                     {
                         "status": ChatTurnStatus.CANCELLED,
-                        "error": "Core stopped before this response started.",
+                        "error": NEVER_ADMITTED,
                     },
                     expected_revision=turn.revision,
                 )
@@ -7737,6 +7834,14 @@ class ChatService:
                 await self._record_schedule_outcome(schedule.id, turn_id)
         for schedule in await schedules.due():
             try:
+                started = await self._unrecorded_occurrence(schedule)
+                if started is not None:
+                    # It ran, or still runs: only its record was lost.
+                    await schedules.record_run(
+                        schedule, turn_id=started.id, status="started"
+                    )
+                    await self._follow_occurrence(schedule.id, started.id)
+                    continue
                 await self._fire_schedule(schedule, schedules, goals)
             except (
                 ConflictError,
@@ -7757,6 +7862,27 @@ class ChatService:
                     exc,
                     stage="schedule",
                 )
+
+    async def _unrecorded_occurrence(self, schedule: ChatSchedule) -> ChatTurn | None:
+        """The turn a due occurrence already started, if its start was not saved.
+
+        The turn is saved before the schedule records it. Core can stop, or the
+        record can fail, in between; the schedule then still looks due.
+        """
+
+        for turn in await self.store.list_session_entities(
+            ChatTurn, schedule.session_id, newest_first=True, limit=20
+        ):
+            if turn.created_at < schedule.next_run_at:
+                break
+            if (
+                turn.request_snapshot.get(TURN_SCHEDULE_ID) == schedule.id
+                and turn.id != schedule.last_turn_id
+                # Nothing ran for a turn no Core admitted; the occurrence is due.
+                and turn.error != NEVER_ADMITTED
+            ):
+                return turn
+        return None
 
     async def _fire_schedule(
         self,
@@ -7835,36 +7961,37 @@ class ChatService:
         # reasoning effort and subagents the operator last chose, exactly as a
         # manual send would.
         settings = await schedules.turn_settings(schedule.session_id)
+        turn_id: str | None = None
         try:
-            prepared = await self.prepare_async(
-                ChatCompletionRequest(
-                    provider_id=schedule.provider_profile_id,
-                    engagement_id=schedule.engagement_id,
-                    session_id=schedule.session_id,
-                    goal_id=goal.id,
-                    model=schedule.model,
-                    messages=[
-                        ChatRequestMessage(
-                            role=ChatRole.USER,
-                            content="Continue the scheduled conversation goal.",
-                        )
-                    ],
-                    include_knowledge=False,
-                    tools_enabled=settings.tools_enabled,
-                    mcp_server_ids=settings.mcp_server_ids,
-                    excluded_mcp_server_ids=settings.excluded_mcp_server_ids,
-                    mcp_context_mode=settings.mcp_context_mode,
-                    ssh_environment_ids=settings.ssh_environment_ids,
-                    hook_ids=settings.hook_ids,
-                    allow_subagents=settings.allow_subagents,
-                    allow_agent_messaging=settings.allow_agent_messaging,
-                    max_active_subagents=settings.max_active_subagents,
-                    subagent_reasoning_effort=settings.subagent_reasoning_effort,
-                    allow_cloud_tool_results=settings.allow_cloud_tool_results,
-                    reasoning_effort=settings.reasoning_effort,
-                    stream=True,
-                )
+            request = ChatCompletionRequest(
+                provider_id=schedule.provider_profile_id,
+                engagement_id=schedule.engagement_id,
+                session_id=schedule.session_id,
+                goal_id=goal.id,
+                model=schedule.model,
+                messages=[
+                    ChatRequestMessage(
+                        role=ChatRole.USER,
+                        content="Continue the scheduled conversation goal.",
+                    )
+                ],
+                include_knowledge=False,
+                tools_enabled=settings.tools_enabled,
+                mcp_server_ids=settings.mcp_server_ids,
+                excluded_mcp_server_ids=settings.excluded_mcp_server_ids,
+                mcp_context_mode=settings.mcp_context_mode,
+                ssh_environment_ids=settings.ssh_environment_ids,
+                hook_ids=settings.hook_ids,
+                allow_subagents=settings.allow_subagents,
+                allow_agent_messaging=settings.allow_agent_messaging,
+                max_active_subagents=settings.max_active_subagents,
+                subagent_reasoning_effort=settings.subagent_reasoning_effort,
+                allow_cloud_tool_results=settings.allow_cloud_tool_results,
+                reasoning_effort=settings.reasoning_effort,
+                stream=True,
             )
+            request._schedule_id = schedule.id
+            prepared = await self.prepare_async(request)
             # Dispatched like goal auto-continue, never awaited here: the
             # scheduler tick also drives restart and callback recovery, which
             # a long occurrence must not hold up.
@@ -7872,16 +7999,7 @@ class ChatService:
             schedule = await schedules.record_run(
                 schedule, turn_id=turn_id, status="started"
             )
-            runtime = self._active_provider_turns.get(turn_id)
-            if runtime is not None and runtime.task is not None:
-                schedule_id = schedule.id
-                runtime.task.add_done_callback(
-                    async_done_callback(
-                        lambda _task: self._record_schedule_outcome(
-                            schedule_id, turn_id
-                        )
-                    )
-                )
+            await self._follow_occurrence(schedule.id, turn_id)
         except Exception as exc:
             record_caught_exception(
                 "chat",
@@ -7890,6 +8008,9 @@ class ChatService:
                 exc,
                 stage="schedule",
             )
+            if turn_id is not None:
+                # It runs; only its record failed. The next pass records it.
+                return
             (
                 await schedules.skip(
                     schedule,
@@ -7907,6 +8028,19 @@ class ChatService:
         except NotFoundError:  # diagnostic-expected: no follow-up queue exists yet
             return False
         return follow_up_goes_first(queue)
+
+    async def _follow_occurrence(self, schedule_id: str, turn_id: str) -> None:
+        """Record a started occurrence's outcome once its turn has ended."""
+
+        runtime = self._active_provider_turns.get(turn_id)
+        if runtime is None or runtime.task is None:
+            await self._record_schedule_outcome(schedule_id, turn_id)
+            return
+        runtime.task.add_done_callback(
+            async_done_callback(
+                lambda _task: self._record_schedule_outcome(schedule_id, turn_id)
+            )
+        )
 
     async def _record_schedule_outcome(self, schedule_id: str, turn_id: str) -> None:
         """Record how a dispatched scheduled occurrence settled."""
@@ -8174,6 +8308,9 @@ class ChatService:
                                     if stopped
                                     else str(runtime.error)[:1_000]
                                 ),
+                                **_goal_retry_due(
+                                    latest, None if stopped else runtime.error
+                                ),
                             },
                             expected_revision=latest.revision,
                         )
@@ -8182,11 +8319,10 @@ class ChatService:
                     # The admission was released first, and parked if the
                     # turn was waiting then; the turn has ended since.
                     (await self._settle_admission(latest.id))
-                    if not stopped and _goal_retryable_provider_failure(runtime.error):
-                        # Before the outcome note, which says so.
-                        goal_retry_armed = await self._arm_goal_provider_retry(
-                            latest.id
-                        )
+                if not stopped and _goal_retryable_provider_failure(runtime.error):
+                    # Before the outcome note, which says so. Also when the
+                    # run saved the failure itself, as a turn with tools does.
+                    goal_retry_armed = await self._arm_goal_provider_retry(latest.id)
                 # Before subagent reports held for this turn are posted, so
                 # the note follows the operator's message it answers.
                 (await self.record_turn_outcome(turn.id))
@@ -10148,6 +10284,11 @@ class ChatService:
                 scope_revision=tool_components.scope.revision,
                 request_snapshot={
                     "client_surface": request.client_surface,
+                    **(
+                        {TURN_SCHEDULE_ID: request._schedule_id}
+                        if request._schedule_id
+                        else {}
+                    ),
                     "preparation": _preparation_receipt(started_at),
                     "operator_decisions": operator_decisions,
                     "skill_snapshots": [
@@ -10260,6 +10401,11 @@ class ChatService:
                 tools_enabled=False,
                 request_snapshot={
                     "client_surface": request.client_surface,
+                    **(
+                        {TURN_SCHEDULE_ID: request._schedule_id}
+                        if request._schedule_id
+                        else {}
+                    ),
                     "preparation": _preparation_receipt(started_at),
                     "operator_decisions": operator_decisions,
                     "skill_snapshots": [
@@ -13702,6 +13848,7 @@ class ChatService:
                         {
                             "status": ChatTurnStatus.FAILED,
                             "error": str(exc)[:1_000],
+                            **_goal_retry_due(latest, exc),
                         },
                         expected_revision=latest.revision,
                     )
@@ -19204,7 +19351,9 @@ class ChatService:
                 expected_revision=turn.revision,
             )
 
-    async def _arm_goal_provider_retry(self, turn_id: str) -> bool:
+    async def _arm_goal_provider_retry(
+        self, turn_id: str, *, while_held: bool = False
+    ) -> bool:
         """Keep a goal running after a transient provider failure.
 
         The failed turn's goal must still be running and unheld. Every
@@ -19219,7 +19368,10 @@ class ChatService:
             if (
                 turn.goal_id is None
                 or turn.status != ChatTurnStatus.FAILED
-                or await is_held(self.store, turn.engagement_id, turn.session_id)
+                or (
+                    not while_held
+                    and await is_held(self.store, turn.engagement_id, turn.session_id)
+                )
             ):
                 return False
             now = utc_now().isoformat()

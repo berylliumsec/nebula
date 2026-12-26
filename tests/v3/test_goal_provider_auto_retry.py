@@ -318,6 +318,40 @@ async def test_hold_placed_after_arming_defers_the_continuation(tmp_path):
         await chat.shutdown()
 
 
+async def test_a_transient_failure_of_a_turn_with_tools_is_retried_too(tmp_path):
+    provider = ScriptedProvider(
+        [ProviderOverloadedError("provider overloaded", status_code=503)]
+    )
+    provider.config.capabilities.tools = True
+    provider.config.local = True
+    store, goals, chat = await _setup(tmp_path, provider, step_budget=2)
+    await store.update(
+        ProviderProfile,
+        "provider",
+        {
+            # A local endpoint's window is the configured one.
+            "provider_type": "vllm",
+            "is_local": True,
+            "capabilities": {"tool_calling": True},
+            "metadata": {"options": {"context_window": 65536}},
+            "capability_verifications": {
+                "model": {"model": "model", "status": "verified"}
+            },
+        },
+    )
+    try:
+        assert await chat.dispatch_running_goal("session", "Begin the goal.")
+        [failed] = await _settled(store, chat, 1)
+        assert failed.status == ChatTurnStatus.FAILED
+        goal = await goals.get("session")
+        assert goal.status == ChatGoalStatus.RUNNING, goal.blocked_reason
+        assert goal.metadata[GOAL_PROVIDER_RETRY]["failed_turn_id"] == failed.id
+        assert await _reconcile(chat) == [goal.id]
+        assert len(await _settled(store, chat, 2)) == 2
+    finally:
+        await chat.shutdown()
+
+
 async def test_pause_during_provider_tool_response_reports_goal_status(tmp_path):
     from nebula.v3.providers import ToolCall as ModelToolCall
 

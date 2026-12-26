@@ -20,7 +20,7 @@ The row changes only through the routes here (``/butler/night-mode``).
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -32,6 +32,7 @@ from .storage import NebulaStore
 from .stored_entities import decode_stored
 
 NIGHT_MODE_ID = "butler-night-mode"
+_MINUTE = timedelta(minutes=1)
 _CLOCK = r"^([01]\d|2[0-3]):[0-5]\d$"
 
 
@@ -69,16 +70,27 @@ def _clock(value: str) -> time:
     return time(int(hours), int(minutes))
 
 
+def _occurrence(day: date, clock: str, zone: ZoneInfo) -> datetime:
+    """When local ``clock`` comes on ``day``, in UTC: once, also when it changes.
+
+    A time the autumn change repeats counts the first time. One the spring
+    change skips counts as the moment the clock jumps past it.
+    """
+
+    at = datetime.combine(day, _clock(clock), tzinfo=zone).astimezone(UTC)
+    wanted = datetime.combine(day, _clock(clock))
+    if at.astimezone(zone).replace(tzinfo=None) != wanted:
+        while (at - _MINUTE).astimezone(zone).replace(tzinfo=None) >= wanted:
+            at -= _MINUTE
+    return at
+
+
 def _next_at(clock: str, zone: ZoneInfo, now: datetime) -> datetime:
     """The first local ``clock`` time strictly after ``now``, in UTC."""
 
-    local = now.astimezone(zone)
-    candidate = datetime.combine(local.date(), _clock(clock), tzinfo=zone)
-    if candidate <= local:
-        candidate = datetime.combine(
-            local.date() + timedelta(days=1), _clock(clock), tzinfo=zone
-        )
-    return candidate.astimezone(UTC)
+    day = now.astimezone(zone).date()
+    today = _occurrence(day, clock, zone)
+    return today if today > now else _occurrence(day + timedelta(days=1), clock, zone)
 
 
 def _moved_wake(
@@ -91,20 +103,18 @@ def _moved_wake(
     day = previous.astimezone(zone).date()
     moved = min(
         (
-            datetime.combine(day + timedelta(days=offset), _clock(clock), tzinfo=zone)
+            _occurrence(day + timedelta(days=offset), clock, zone)
             for offset in (-1, 0, 1)
         ),
-        key=lambda at: abs(at.astimezone(UTC) - previous),
-    ).astimezone(UTC)
+        key=lambda at: abs(at - previous),
+    )
     return moved if moved > now else None
 
 
 def _in_window(mode: ButlerNightMode, zone: ZoneInfo, now: datetime) -> bool:
-    current = now.astimezone(zone).time().replace(second=0, microsecond=0)
-    start, end = _clock(mode.start), _clock(mode.end)
-    if start < end:
-        return start <= current < end
-    return current >= start or current < end
+    # Inside the night, its end comes before the next start. Comparing moments
+    # instead of clock times keeps one night whole when an hour repeats.
+    return _next_at(mode.end, zone, now) < _next_at(mode.start, zone, now)
 
 
 def night_status(

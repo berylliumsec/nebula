@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -51,6 +52,46 @@ def test_schedule_crosses_midnight_in_the_operator_time_zone():
     assert not night_status(
         _mode(schedule_enabled=False), datetime(2026, 12, 21, 5, 0, tzinfo=UTC)
     )["asleep"]
+
+
+def _flips(mode: ButlerNightMode, first: datetime, hours: int) -> list[str]:
+    """Each change of asleep, in local time, checking every minute's promise."""
+    zone = ZoneInfo(mode.timezone)
+    flips: list[str] = []
+    asleep = None
+    for minute in range(hours * 60):
+        now = first + timedelta(minutes=minute)
+        status = night_status(mode, now)
+        assert status["until"] is None or status["until"] > now
+        assert status["next_start"] is None or status["next_start"] > now
+        if asleep is not None and status["asleep"] != asleep:
+            flips.append(now.astimezone(zone).strftime("%d %H:%M %z"))
+        asleep = status["asleep"]
+    return flips
+
+
+def test_a_repeated_or_skipped_hour_neither_splits_nor_doubles_a_night():
+    autumn = datetime(2026, 10, 31, 16, 0, tzinfo=UTC)
+    # New York repeats 01:00-02:00 on November 1.
+    assert _flips(_mode(start="22:00", end="01:30"), autumn, 24) == [
+        "31 22:00 -0400",
+        "01 01:30 -0400",
+    ]
+    assert _flips(_mode(start="01:30", end="09:00"), autumn, 24) == [
+        "01 01:30 -0400",
+        "01 09:00 -0500",
+    ]
+    assert _flips(_mode(start="22:00", end="07:00"), autumn, 24) == [
+        "31 22:00 -0400",
+        "01 07:00 -0500",
+    ]
+    # It skips 02:00-03:00 on March 14.
+    spring = datetime(2027, 3, 13, 17, 0, tzinfo=UTC)
+    assert _flips(_mode(start="22:00", end="02:30"), spring, 24) == [
+        "13 22:00 -0500",
+        "14 03:00 -0400",
+    ]
+    assert _flips(_mode(start="02:10", end="02:50"), spring, 24) == []
 
 
 def test_manual_choice_overrides_the_schedule_until_it_expires():

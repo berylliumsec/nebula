@@ -2876,6 +2876,12 @@ class ButlerRecoveryService:
             summary=payload.summary,
         )
 
+    async def _capture_ready_events(self, project_id: str, worker_id: str) -> None:
+        for _ in range(5):
+            consumed = await self.capture_events(project_id, worker_id)
+            if consumed < 100:
+                break
+
     async def capture_events(self, project_id: str, worker_id: str) -> int:
         policy = await self._current_act(project_id, worker_id)
         state = await self.store.find_entity(
@@ -3757,6 +3763,9 @@ class ButlerRecoveryService:
         (await self.recover_interrupted_cases(project_id))
         (await self.retry_overloaded_cases(project_id, worker_id))
         (await self.recheck_unfinished_goal_cases(project_id, worker_id))
+        # A check a stopped Core had fired is only an event until it is
+        # captured; as an open case it keeps another one from starting.
+        (await self._capture_ready_events(project_id, worker_id))
         try:
             (await self.fire_global_periodic_check(project_id, worker_id))
         except ButlerInstructionsError as exc:
@@ -3766,10 +3775,7 @@ class ButlerRecoveryService:
         else:
             await self._instructions_alert(project_id, "")
         (await self.fire_periodic_check(project_id, worker_id))
-        for _ in range(5):
-            consumed = await self.capture_events(project_id, worker_id)
-            if consumed < 100:
-                break
+        (await self._capture_ready_events(project_id, worker_id))
         async for verifying_case in self.store.iter_readable_entities(
             ButlerRecoveryCase,
             {"status": "verifying"},
