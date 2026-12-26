@@ -402,7 +402,8 @@ test("assistant upgrade Send now interrupts Butler in a Butler mode thread on pr
       if (await threadsTab.isVisible()) await threadsTab.click();
       await expect(butlerComposer).toBeEditable({timeout: 60_000});
       await butlerComposer.fill(PROMPTS.threadHeld);
-      await butlerComposer.press("Enter");
+      // Return adds a line on a touch keyboard; the button sends everywhere.
+      await page.getByRole("button", {name: "Start thread"}).click();
       await expect.poll(stub.prompts, {timeout: 120_000}).toContainEqual(expect.stringContaining(PROMPTS.threadHeld));
       const thread = new URL(page.url()).searchParams.get("thread");
       expect(thread).toBeTruthy();

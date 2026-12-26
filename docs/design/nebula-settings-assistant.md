@@ -114,8 +114,15 @@ hideable control conversation. Closing the window preserves its Core transcript.
 The operator may open Settings from a catalog result without losing the draft.
 
 The installed iPhone app is Butler mode, the same page desktop shows, laid out
-for a phone: the board with its status line, Check-ins, Threads, Oversight, and
-under More: All projects, Code & files (read-only), Memory and Settings. A
+for a phone: Board, Check-ins, Threads, Notes and More tabs at the bottom, with
+Oversight, All projects, Code & files (read-only), Memory, Reports and Settings
+under More. In every phone-width Butler mode, tapping "need you", "working" or
+"failed" under the title filters the board to those goal chats; Board tools
+(beside the search box) holds Group, Stage, Hold all active and Resume all idle;
+More actions on a selection holds priority, runtime, archive and delete; and
+arrows in a chat brief open the previous or next goal chat. Return adds a line on
+a touch keyboard and the send button sends. The unsent question stays on the
+phone through a reload or restart of the app. A
 chat brief opens the Project Snapshot as a sheet and Open full chat shows the
 goal chat itself full screen, with Back to Butler. It does not mount this
 Settings assistant or its destination and mutation tools, and its App
