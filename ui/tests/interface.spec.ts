@@ -11179,8 +11179,8 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 });
 
-test("phone shell tab indicator, context gauge, and terminal surface stay aligned in Quiet Lens", async ({ page }, testInfo) => {
-  test.skip(!["narrow", "mobile-chromium"].includes(testInfo.project.name), "Phone geometry.");
+test("phone shell tab indicator, context gauge, and terminal surface stay aligned in Quiet Lens", async ({ page }) => {
+  test.skip((page.viewportSize()?.width ?? 1440) > 760, "Phone geometry.");
   await page.addInitScript(() => {
     localStorage.setItem("nebula.theme.paletteVersion", "2");
     localStorage.setItem("nebula.theme", "quiet-lens");
