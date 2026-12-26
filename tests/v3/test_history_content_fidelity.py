@@ -307,10 +307,12 @@ async def test_image_history_counts_toward_compaction(tmp_path):
     limits = resolve_context_limits(profile, model="model-a")
     assert estimate_model_request(prepared.model_request) <= limits.input_capacity
     # Only the current message fits beside the images, so the memory of the
-    # archived ones leads it.
+    # archived ones leads it and the originals retrieved from them follow it.
     current = prepared.model_request.messages[-1].content
     assert current.startswith("EARLIER CONVERSATION, COMPACTED BY NEBULA")
-    assert current.endswith("Compare the three screenshots.")
+    request, excerpts = current.split("\n\nRETRIEVED CANONICAL TRANSCRIPT EXCERPTS")
+    assert request.endswith("\n\nCompare the three screenshots.")
+    assert "screenshot 0" in excerpts
 
 
 async def test_switch_preflight_estimates_history_images_for_the_target_model(tmp_path):

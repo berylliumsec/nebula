@@ -188,6 +188,25 @@ def test_ordinary_project_conversation_gets_no_operator_help():
     assert _articles("What port is relevant?") == []
 
 
+def test_a_postgresql_question_about_nebula_gets_the_migration_runbook():
+    # PostgreSQL names the runbook's topic only beside a Nebula surface: a
+    # project's own database is not a question about Nebula's.
+    assert (
+        _articles(
+            "Our client's app runs PostgreSQL behind docker; the import job is fine."
+        )
+        == []
+    )
+    for question in (
+        "move Nebula to PostgreSQL",
+        "How do I migrate Nebula from SQLite to PostgreSQL?",
+        "How do I set up PostgreSQL for Nebula Core?",
+        "Core cannot connect to PostgreSQL",
+        "PostgreSQL migration failed",
+    ):
+        assert _articles(question) == ["migration-import-export"], question
+
+
 def test_a_chatty_runbook_question_still_gets_its_runbook():
     assert _articles(
         "Hi! I've been trying all morning and I keep seeing that Nebula says no "

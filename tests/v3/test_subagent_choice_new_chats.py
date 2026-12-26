@@ -42,7 +42,9 @@ from nebula.v3.domain import (
     ProviderProfile,
     ProviderVerificationStatus,
 )
+from nebula.v3.host_load import HostLoadGate
 from nebula.v3.storage import NebulaStore
+from tests.v3.host_load_fixture import ManualMonitor
 from tests.v3.test_harness_provider_subagents import _setup as _setup_harness
 from tests.v3.test_subagent_choice_sticks import ToolProvider
 
@@ -243,8 +245,14 @@ async def test_new_harness_chat_remembers_a_subagent_model_still_being_verified(
     tmp_path,
 ):
     store, project, harness, _, _, runtime = await _setup_harness(tmp_path)
-    client = TestClient(
-        create_app(store, auth_token="test-token", harness_runtime_service=runtime)
+    # Admission must not depend on this machine's own load.
+    quiet_host = ManualMonitor()
+    quiet_host.recover()
+    app = create_app(
+        store,
+        auth_token="test-token",
+        harness_runtime_service=runtime,
+        host_load_gate=HostLoadGate(quiet_host),
     )
     choice = {
         "provider_profile_id": "provider",
@@ -252,42 +260,44 @@ async def test_new_harness_chat_remembers_a_subagent_model_still_being_verified(
         "max_active": 2,
     }
 
-    # Subagents is checked on a model that has not passed the tool check yet:
-    # this first message cannot use it, but carries the choice to remember.
-    response = await client.post(
-        "/api/v1/chat/completions",
-        headers=HEADERS,
-        json={
-            "backend": "harness",
-            "engagement_id": project.id,
-            "harness_profile_id": harness.id,
-            "mcp_server_ids": [],
-            "stream": True,
-            "messages": [{"role": "user", "content": "Hello."}],
-            "pending_provider_subagent": choice,
-        },
-    )
+    # The turn waits for Core startup, so the client runs the app lifespan.
+    async with TestClient(app) as client:
+        # Subagents is checked on a model that has not passed the tool check yet:
+        # this first message cannot use it, but carries the choice to remember.
+        response = await client.post(
+            "/api/v1/chat/completions",
+            headers=HEADERS,
+            json={
+                "backend": "harness",
+                "engagement_id": project.id,
+                "harness_profile_id": harness.id,
+                "mcp_server_ids": [],
+                "stream": True,
+                "messages": [{"role": "user", "content": "Hello."}],
+                "pending_provider_subagent": choice,
+            },
+        )
 
-    assert response.status_code == 200, response.text
-    frames = _sse_frames(response.text)
-    assert frames[0]["type"] == "started"
-    assert frames[-1]["type"] == "done", frames[-1]
-    chat_session = await store.get(ChatSession, frames[0]["session_id"])
-    # The new conversation holds the choice, so the box stays checked ...
-    assert chat_session.metadata["provider_subagent"] == choice
-    listed = await client.get(
-        "/api/v1/chat-sessions",
-        headers=HEADERS,
-        params={"engagement_id": project.id},
-    )
-    assert listed.status_code == 200, listed.text
-    (summary,) = listed.json()
-    assert summary["metadata"]["provider_subagent"] == choice
-    # ... while this turn ran without subagent tools, exactly as before.
-    (turn,) = await store.list_session_entities(ChatTurn, chat_session.id)
-    assert turn.request_snapshot["provider_subagent"] is None
-    vendor = await store.get(HarnessSession, chat_session.harness_session_id or "")
-    assert "provider_subagent" not in vendor.metadata
+        assert response.status_code == 200, response.text
+        frames = _sse_frames(response.text)
+        assert frames[0]["type"] == "started"
+        assert frames[-1]["type"] == "done", frames[-1]
+        chat_session = await store.get(ChatSession, frames[0]["session_id"])
+        # The new conversation holds the choice, so the box stays checked ...
+        assert chat_session.metadata["provider_subagent"] == choice
+        listed = await client.get(
+            "/api/v1/chat-sessions",
+            headers=HEADERS,
+            params={"engagement_id": project.id},
+        )
+        assert listed.status_code == 200, listed.text
+        (summary,) = listed.json()
+        assert summary["metadata"]["provider_subagent"] == choice
+        # ... while this turn ran without subagent tools, exactly as before.
+        (turn,) = await store.list_session_entities(ChatTurn, chat_session.id)
+        assert turn.request_snapshot["provider_subagent"] is None
+        vendor = await store.get(HarnessSession, chat_session.harness_session_id or "")
+        assert "provider_subagent" not in vendor.metadata
 
 
 pytestmark = pytest.mark.anyio

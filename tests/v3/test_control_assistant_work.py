@@ -2532,6 +2532,10 @@ async def test_saved_harness_switch_binds_on_next_message_in_disposable_core(tmp
         adapter = FakeAdapter()
         work = app.state.control_assistant_work
         work.harness.adapter_factory = lambda _: adapter
+        # Turns wait for Core startup, which only the app lifespan finishes.
+        work.harness.startup_complete.set()
+        # Admission must not depend on this machine's own load.
+        work.harness.host_load = None
         project = await store.create(Engagement(name="Disposable switch check"))
         old_profile = await store.create(
             HarnessProfile(
