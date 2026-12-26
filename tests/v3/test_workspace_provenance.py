@@ -1,4 +1,6 @@
 import asyncio
+import json
+import os
 import pytest
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
@@ -14,12 +16,20 @@ from alembic.config import Config
 from sqlalchemy import MetaData, Table, create_engine, func, inspect, select
 
 from nebula.v3.database import (
+    Database,
     EntityRow,
     WorkspaceProvenanceBlobRow,
     WorkspaceProvenanceIndexRow,
     WorkspaceProvenanceOwnerRow,
 )
-from nebula.v3.domain import ChatSession, Engagement, WorkspaceProvenanceObservation
+from nebula.v3.domain import (
+    ChatSession,
+    ChatTurn,
+    ChatTurnStatus,
+    Engagement,
+    WorkspaceProvenanceObservation,
+)
+from nebula.v3.runtime_coordination import RuntimeCoordination
 from nebula.v3.storage import NebulaStore
 from nebula.v3 import workspace_provenance
 from nebula.v3.workspace_provenance import (
@@ -223,6 +233,151 @@ async def test_parallel_actors_are_uncertain_instead_of_misattributed(tmp_path):
         "parallel.txt"
     ]
     assert completed.attribution["owned"] == []
+
+
+async def test_file_names_that_are_not_utf8_are_recorded_without_collisions(tmp_path):
+    root = _repository(tmp_path)
+    service, _ = await _service(tmp_path)
+    names = {
+        b"caf\xe9.txt": '"caf\\351.txt"',
+        b"caf\xe8.txt": '"caf\\350.txt"',
+        # Valid names that spell the escaped forms.
+        b"caf\\351.txt": "caf\\351.txt",
+        b'"caf\\351.txt"': '"\\"caf\\\\351.txt\\""',
+        "café.txt".encode(): "café.txt",
+    }
+    await _begin(service, root, scope="turn-a", actor="chat:a")
+    for index, name in enumerate(names):
+        with open(os.path.join(os.fsencode(root), name), "wb") as stream:
+            stream.write(b"x" * (index + 1))
+    completed = await service.finish(
+        root, engagement_id="eng", scope_kind="turn", scope_id="turn-a"
+    )
+
+    assert completed.confidence == "exact"
+    assert {row["path"]: row["after"]["size"] for row in completed.mutations} == {
+        shown: index + 1 for index, shown in enumerate(names.values())
+    }
+    # The receipt reaches hooks and the database as ordinary text.
+    json.dumps(service.receipt(completed), ensure_ascii=False).encode("utf-8")
+
+    await _begin(service, root, scope="turn-b", actor="chat:b")
+    later = await service.finish(
+        root, engagement_id="eng", scope_kind="turn", scope_id="turn-b"
+    )
+    assert later.confidence == "exact"
+    assert {row["path"] for row in later.attribution["other"]} == set(names.values())
+
+
+def test_a_long_escaped_name_fits_the_stored_path_and_stays_unique():
+    first = workspace_provenance._recorded_path("\udce9" * 4_000 + "a")
+    second = workspace_provenance._recorded_path("\udce9" * 4_000 + "b")
+    assert first != second
+    assert max(len(first), len(second)) <= 4_096
+
+
+async def test_a_turn_a_dead_core_left_open_overlaps_only_work_from_before_it_ended(
+    tmp_path,
+):
+    root = _repository(tmp_path)
+    service, store = await _service(tmp_path)
+    turn = await store.create(
+        ChatTurn(
+            id="turn-dead",
+            engagement_id="eng",
+            session_id="dead",
+            provider_profile_id="provider",
+            model="model",
+            status=ChatTurnStatus.ROUTING,
+        )
+    )
+    await _begin(service, root, scope=turn.id, actor="chat:dead")
+
+    async def confidence(scope: str) -> str:
+        completed = await service.finish(
+            root, engagement_id="eng", scope_kind="turn", scope_id=scope
+        )
+        return completed.confidence
+
+    await _begin(service, root, scope="during", actor="chat:b")
+    assert await confidence("during") == "uncertain_parallel_turns"
+    await _begin(service, root, scope="across", actor="chat:b")
+    await store.update(ChatTurn, turn.id, {"status": ChatTurnStatus.INTERRUPTED})
+    assert await confidence("across") == "uncertain_parallel_turns"
+    await _begin(service, root, scope="after", actor="chat:b")
+    assert await confidence("after") == "exact"
+
+
+async def test_a_project_worker_reads_only_its_own_open_observations(tmp_path):
+    """The store of a real execution worker refuses reads it cannot scope."""
+
+    root = _repository(tmp_path)
+    control = NebulaStore(tmp_path / "workers.db")
+    coordinator = RuntimeCoordination(control.database)
+    services = {}
+    for project in ("eng", "other"):
+        await control.create(Engagement(id=project, name=project))
+        await coordinator.register_runtime(f"worker-{project}", "test")
+        await coordinator.claim_project(project, f"worker-{project}")
+        services[project] = WorkspaceProvenanceService(
+            NebulaStore(
+                Database(
+                    tmp_path / "workers.db",
+                    bootstrap=False,
+                    execution_runtime_id=f"worker-{project}",
+                )
+            )
+        )
+
+    async def begin(project: str, kind: str, scope: str, actor: str) -> str:
+        observation = await services[project].begin(
+            root,
+            engagement_id=project,
+            scope_kind=kind,
+            scope_id=scope,
+            actor_id=actor,
+            owner_kind="chat",
+            owner_id=actor,
+            chat_session_id=None,
+            chat_turn_id=None,
+        )
+        return observation.id
+
+    mine = await begin("eng", "tool", "call", "chat:a")
+    theirs = await begin("other", "tool", "call-other", "chat:a")
+    await begin("eng", "turn", "turn-b", "chat:b")
+    assert await services["eng"].open_tool_observations() == [(mine, "call")]
+
+    await services["eng"].abandon(mine, "owner_process_ended")
+    assert await services["eng"].open_tool_observations() == []
+    assert await services["other"].open_tool_observations() == [(theirs, "call-other")]
+
+    # An approved call is observed again, then closed when it ends.
+    call = {"engagement_id": "eng", "scope_kind": "tool", "scope_id": "call"}
+    await services["eng"].restart(root, **call)
+    assert await services["eng"].open_tool_observations() == [(mine, "call")]
+    await services["eng"].settle(root, **call)
+    assert (await services["eng"].get(**call)).confidence == "uncertain_parallel_turns"
+
+    await services["eng"].store.create(
+        ChatTurn(
+            id="turn-dead",
+            engagement_id="eng",
+            session_id="dead",
+            provider_profile_id="provider",
+            model="model",
+            status=ChatTurnStatus.INTERRUPTED,
+        )
+    )
+    await begin("eng", "turn", "turn-dead", "chat:dead")
+    await begin("eng", "turn", "turn-c", "chat:c")
+    completed = await services["eng"].finish(
+        root, engagement_id="eng", scope_kind="turn", scope_id="turn-c"
+    )
+    assert completed.concurrent_scope_ids == ["turn-b"]
+    for service in services.values():
+        await service.store.database.dispose()
+    await control.database.dispose()
 
 
 async def test_non_git_workspace_is_explicitly_unsupported_and_subagent_id_is_stable(

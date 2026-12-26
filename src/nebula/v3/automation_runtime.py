@@ -9,6 +9,7 @@ Nebula tools.
 from __future__ import annotations
 
 from .work_priority import is_high
+from .workspace_provenance import WorkspaceProvenanceService
 from .async_utils import finish_cleanup, MaybeAsync
 
 from .async_utils import call_async, resolve_workspace
@@ -57,6 +58,7 @@ from .process_results import (
 )
 from .process_reaping import (
     kill_marked,
+    marked_identities,
     marked_processes,
     marker_supported,
     new_owner_token,
@@ -138,6 +140,7 @@ HOST_PIPE_RELEASE_SECONDS = 2.0
 HOST_PIPE_EOF_POLL_SECONDS = 0.005
 # Marker kind for Host command process trees (process_reaping.OWNER_ENV).
 HOST_COMMAND_MARKER = "host-command"
+ORPHAN_TORN_DOWN = "Core restarted; detached runtime teardown requested"
 # Leftover Host processes (docs/design/host-command-queue.md, "Leftover
 # processes"): a process is leftover when the shell of the command that started
 # it has exited -- so ``process_io`` reports that command terminal and nothing
@@ -1445,7 +1448,84 @@ class AutomationRuntimeManager:
                 )
             )
         await self._reap_orphaned_host_processes()
+        await self._close_abandoned_observations(
+            {
+                session.id: detail
+                for session, detail in zip(active_sessions, cleanup_details)
+            }
+        )
         await asyncio.to_thread(self._sweep_stale_captures)
+
+    async def _close_abandoned_observations(self, teardowns: dict[str, str]) -> None:
+        """Close tool observations left open by the Core process that died.
+
+        This process is the only owner of the projects it can read and has
+        started no tool yet, so no open tool observation has a live caller. One
+        stays open only while its command may have outlived that caller.
+        """
+
+        provenance = WorkspaceProvenanceService(self.store)
+        abandoned = await provenance.open_tool_observations()
+        if not abandoned:
+            return
+        surviving = await asyncio.to_thread(marked_identities, HOST_COMMAND_MARKER)
+        for observation_id, tool_call_id in abandoned:
+            try:
+                if not await self._command_may_survive(
+                    tool_call_id, surviving, teardowns
+                ):
+                    await provenance.abandon(observation_id, "owner_process_ended")
+            except Exception as caught_error:
+                record_caught_exception(
+                    "runtime",
+                    "runtime.workspace_observation_unsettled",
+                    "A workspace observation left by a previous Core process could not be closed; the next start retries.",
+                    caught_error,
+                    stage="workspace-provenance",
+                )
+
+    async def _command_may_survive(
+        self, tool_call_id: str, surviving: set[str], teardowns: dict[str, str]
+    ) -> bool:
+        executions = await self.store.find_entities(
+            CommandExecution, {"metadata.tool_call_id": tool_call_id}
+        )
+        if not executions:
+            # process_io works on a command that an earlier call started.
+            try:
+                call = await self.store.get(ToolCall, tool_call_id)
+                process_id = call.arguments.get("process_id")
+                if isinstance(process_id, str):
+                    executions = [
+                        await self.store.get(
+                            CommandExecution, self._execution_id(process_id)
+                        )
+                    ]
+            except NotFoundError:
+                # diagnostic-expected: a call without a command left nothing running.
+                pass
+        for execution in executions:
+            try:
+                session = await self.store.get(AutomationSession, execution.session_id)
+            except NotFoundError:
+                # diagnostic-expected: without its session, only a live marked process counts.
+                session = None
+            if session is None or session.execution_mode == "host":
+                if execution.process_id in surviving or not marker_supported():
+                    return True
+                continue
+            if session.status != AutomationSessionStatus.INTERRUPTED:
+                continue
+            if session.id not in teardowns:
+                # An earlier start could not verify this teardown; try again.
+                teardowns[session.id] = (
+                    ORPHAN_TORN_DOWN
+                    if session.failure_detail == ORPHAN_TORN_DOWN
+                    else await self._cleanup_orphan_session(session)
+                )
+            if teardowns[session.id] != ORPHAN_TORN_DOWN:
+                return True
+        return False
 
     async def _reap_orphaned_host_processes(self) -> int:
         """Kill Host command processes whose launching Core process has ended.
@@ -1583,7 +1663,7 @@ class AutomationRuntimeManager:
         except Exception as exc:
             # diagnostic-expected: orphan cleanup detail is durably returned to reconciliation.
             return f"Core restarted; runtime teardown failed: {str(exc)[:2_000]}"
-        return "Core restarted; detached runtime teardown requested"
+        return ORPHAN_TORN_DOWN
 
     def begin_stopping(self) -> None:
         """Mark Core as stopping before any component starts tearing down.

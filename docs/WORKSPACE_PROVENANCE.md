@@ -65,6 +65,20 @@ If another actor's observation overlaps, matching mutations are marked
 uncertain. Hooks must not treat uncertain, unknown, or unsupported paths as
 owned by the current actor.
 
+An observation is open only while its scope can change files. A tool call
+closes its observation when it completes, fails, is denied, is cancelled, or
+stops to wait for an approval; an approved call is observed again from the
+moment it resumes. When a Core process dies during a tool call, the next
+process that owns the project closes that observation as unsupported with
+`unsupported_reason` `owner_process_ended`, unless the command may still be
+running. An open turn observation stops counting as an overlap once its turn
+has ended or been interrupted.
+
+Paths are always valid text. A name that is not UTF-8 is recorded as Git quotes
+it: in double quotes, with its other bytes as octal escapes, for example
+`"caf\351.txt"`. A valid name that starts with a double quote is quoted the
+same way, so two different names are never recorded alike.
+
 ## Policy boundary
 
 The receipt is evidence for local hook policy, not permission to modify, stage,

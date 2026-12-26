@@ -13,19 +13,27 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import distinct, or_, select, tuple_
+from sqlalchemy import and_, distinct, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .database import (
+    EntityRow,
     WorkspaceProvenanceBlobRow,
     WorkspaceProvenanceIndexRow,
     WorkspaceProvenanceOwnerRow,
 )
-from .domain import WorkspaceProvenanceObservation
+from .domain import ChatTurn, ChatTurnStatus, WorkspaceProvenanceObservation
 from .storage import ConflictError, CorruptRecordError
 
 
 _OWNER_QUERY_BATCH = 200
+# A turn in one of these states runs nothing more until it is resumed.
+_ENDED_TURNS = [
+    ChatTurnStatus.COMPLETE.value,
+    ChatTurnStatus.FAILED.value,
+    ChatTurnStatus.CANCELLED.value,
+    ChatTurnStatus.INTERRUPTED.value,
+]
 
 
 def _canonical(value: Any) -> bytes:
@@ -143,13 +151,28 @@ async def overlapping_scopes(
     workspace = workspace_key(observation.engagement_id, observation.workspace_root)
     statement = (
         select(distinct(WorkspaceProvenanceIndexRow.scope_id))
+        # A Core that dies leaves its turn's observation open. The turn's saved
+        # state shows that it had ended before this observation began. A join,
+        # not EXISTS: a project worker refuses tables it cannot see to scope.
+        .outerjoin(
+            EntityRow,
+            and_(
+                EntityRow.id == WorkspaceProvenanceIndexRow.scope_id,
+                EntityRow.kind == ChatTurn.entity_kind,
+                EntityRow.chat_turn_status.in_(_ENDED_TURNS),
+                EntityRow.updated_at < observation.started_at,
+            ),
+        )
         .where(
             WorkspaceProvenanceIndexRow.workspace_key == workspace,
             WorkspaceProvenanceIndexRow.observation_id != observation.id,
             WorkspaceProvenanceIndexRow.actor_id != observation.actor_id,
             WorkspaceProvenanceIndexRow.started_at <= completed_at,
             or_(
-                WorkspaceProvenanceIndexRow.completed_at.is_(None),
+                and_(
+                    WorkspaceProvenanceIndexRow.completed_at.is_(None),
+                    EntityRow.id.is_(None),
+                ),
                 WorkspaceProvenanceIndexRow.completed_at >= observation.started_at,
             ),
         )
