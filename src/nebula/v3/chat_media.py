@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import math
 import struct
+import threading
+from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from PIL import ExifTags, Image, UnidentifiedImageError
 
@@ -18,6 +24,27 @@ ALLOWED_CHAT_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp"}
 # Bedrock, and itself scales one down to 2576 pixels on its long edge.
 MAX_MODEL_IMAGE_EDGE = 2_576
 MAX_MODEL_IMAGE_BYTES = 3_700_000
+
+# A long screenshot scaled to that edge can become too narrow to read. It goes
+# to the model in full-width parts instead, when its short side would end up
+# below MIN_READABLE_EDGE.
+MIN_READABLE_EDGE = 700
+MAX_IMAGE_PART_EDGE = 2_400
+IMAGE_PART_OVERLAP = 80
+MAX_IMAGE_PARTS = 4
+TOO_LONG_IMAGE_NOTICE = (
+    "This image is too {shape} to read in full. Crop it or attach it in parts."
+)
+# Claude counts one token for each 28-pixel square and at most this many for an
+# image; other routes with parts count fewer for a part.
+_IMAGE_TOKEN_EDGE = 28
+_MAX_IMAGE_TOKENS = 4_784
+# Routes known to take many images in a request. Others may refuse more than a
+# few (some local servers more than one), so they get one scaled image.
+_PART_MODELS = ("claude", "gpt-", "chatgpt", "gemini")
+_DEFAULT_PART_WINDOW = 200_000
+# Cut parts of the images used last, so each turn does not cut them again.
+_PART_CACHE_BYTES = 32 * 1024 * 1024
 
 
 _UPRIGHT = {
@@ -90,6 +117,160 @@ def _model_encoding(image: Image.Image) -> tuple[bytes, str]:
     return data, "image/jpeg"
 
 
+Box = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class ImagePlan:
+    """How a long image is sent: its parts, or scaled when ``boxes`` is empty."""
+
+    width: int
+    height: int
+    boxes: tuple[Box, ...] = ()
+
+    def label(self, index: int) -> str:
+        order = "top to bottom" if self.height > self.width else "left to right"
+        return f"Part {index + 1} of {len(self.boxes)}, {order}"
+
+    @property
+    def scaled_note(self) -> str:
+        return (
+            f"The next image is scaled down from {self.width} x {self.height} "
+            "pixels. Small text in it cannot be read reliably."
+        )
+
+    def sizes(self) -> list[tuple[int, int]]:
+        return [(right - left, low - top) for left, top, right, low in self.boxes]
+
+
+def _long_image(width: int, height: int) -> bool:
+    long, short = max(width, height), min(width, height)
+    return (
+        long > MAX_MODEL_IMAGE_EDGE
+        and short * MAX_MODEL_IMAGE_EDGE < MIN_READABLE_EDGE * long
+    )
+
+
+def _part_boxes(width: int, height: int) -> tuple[Box, ...]:
+    """Overlapping parts of about equal length, or none when it needs too many."""
+
+    long = max(width, height)
+    count = math.ceil(
+        (long - IMAGE_PART_OVERLAP) / (MAX_IMAGE_PART_EDGE - IMAGE_PART_OVERLAP)
+    )
+    if count > MAX_IMAGE_PARTS:
+        return ()
+    length = math.ceil((long + IMAGE_PART_OVERLAP * (count - 1)) / count)
+    spans = [
+        (start, min(long, start + length))
+        for start in range(0, long - IMAGE_PART_OVERLAP, length - IMAGE_PART_OVERLAP)
+    ]
+    if height > width:
+        return tuple((0, start, width, end) for start, end in spans)
+    return tuple((start, 0, end, height) for start, end in spans)
+
+
+def too_long_image_notice(width: int, height: int) -> str | None:
+    """What the operator is told about an image no model reads in full."""
+
+    if not _long_image(width, height) or _part_boxes(width, height):
+        return None
+    return TOO_LONG_IMAGE_NOTICE.format(shape="tall" if height > width else "wide")
+
+
+def image_tokens(width: int, height: int) -> int:
+    """About what one image of this size counts for, at most."""
+
+    return min(
+        _MAX_IMAGE_TOKENS,
+        math.ceil(width / _IMAGE_TOKEN_EDGE) * math.ceil(height / _IMAGE_TOKEN_EDGE),
+    )
+
+
+def image_part_allowance(model: str | None, context_window: int | None = None) -> int:
+    """How many tokens the image parts of one message may take on this model.
+
+    A quarter of the window, so a message with long images still fits where it
+    fitted scaled. Zero sends every image as one.
+    """
+
+    name = (model or "").lower()
+    if not any(family in name for family in _PART_MODELS):
+        return 0
+    return (context_window or _DEFAULT_PART_WINDOW) // 4
+
+
+def plan_message_images(
+    sizes: Sequence[tuple[Any, Any]], allowance: int
+) -> list[ImagePlan | None]:
+    """How each of a message's images is sent; ``None`` as every other image.
+
+    It depends on the message and the model alone, so a resent message is the
+    same each time and an estimate matches what is sent.
+    """
+
+    plans: list[ImagePlan | None] = []
+    for width, height in sizes:
+        if (
+            not isinstance(width, int)
+            or not isinstance(height, int)
+            or min(width, height) <= 0
+            or not _long_image(width, height)
+        ):
+            plans.append(None)
+            continue
+        plan = ImagePlan(width, height, _part_boxes(width, height))
+        cost = sum(image_tokens(*size) for size in plan.sizes())
+        if cost > allowance:
+            plan = ImagePlan(width, height)
+        else:
+            allowance -= cost
+        plans.append(plan)
+    return plans
+
+
+class _PartCache:
+    def __init__(self) -> None:
+        self._parts: OrderedDict[str, list[tuple[bytes, str]]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> list[tuple[bytes, str]] | None:
+        with self._lock:
+            if key in self._parts:
+                self._parts.move_to_end(key)
+            return self._parts.get(key)
+
+    def put(self, key: str, parts: list[tuple[bytes, str]]) -> None:
+        with self._lock:
+            self._parts[key] = parts
+            while (
+                sum(len(data) for kept in self._parts.values() for data, _ in kept)
+                > _PART_CACHE_BYTES
+            ):
+                self._parts.popitem(last=False)
+
+
+_part_cache = _PartCache()
+
+
+def cached_image_parts(sha256: str) -> list[tuple[bytes, str]] | None:
+    return _part_cache.get(sha256)
+
+
+def cut_model_image(data: bytes, plan: ImagePlan) -> list[tuple[bytes, str]]:
+    """The planned parts of a stored original, upright and without metadata.
+
+    The same bytes always give the same parts.
+    """
+
+    image = _decoded_image(data)
+    if image.size != (plan.width, plan.height):
+        raise ChatImageError("image size does not match its record")
+    parts = [_model_encoding(image.crop(box)) for box in plan.boxes]
+    _part_cache.put(hashlib.sha256(data).hexdigest(), parts)
+    return parts
+
+
 def fit_model_image(data: bytes, media_type: str) -> tuple[bytes, str]:
     """A stored image as it can be sent; unchanged when it already fits.
 
@@ -120,11 +301,9 @@ def fit_model_image(data: bytes, media_type: str) -> tuple[bytes, str]:
         return data, media_type
 
 
-def validate_chat_image(data: bytes, declared_media_type: str) -> ValidatedChatImage:
-    if not data or len(data) > MAX_CHAT_IMAGE_BYTES:
-        raise ChatImageError("image must contain between 1 byte and 20 MiB")
-    if declared_media_type not in ALLOWED_CHAT_IMAGE_TYPES:
-        raise ChatImageError("image must be PNG, JPEG, or WebP")
+def _decoded_image(data: bytes, declared_media_type: str | None = None) -> Image.Image:
+    """The upright pixels of an uploaded image, refused when it is not safe."""
+
     try:
         with Image.open(io.BytesIO(data)) as source:
             # The header carries the size; refuse oversized images before the
@@ -137,7 +316,7 @@ def validate_chat_image(data: bytes, declared_media_type: str) -> ValidatedChatI
                 # Phones save portrait and burst photos as multi-picture JPEGs
                 # (MPO). They are JPEG files and browsers declare them as such.
                 detected = "image/jpeg"
-            if detected != declared_media_type:
+            if declared_media_type is not None and detected != declared_media_type:
                 raise ChatImageError("declared image type does not match its bytes")
             source.load()
             image = source.copy()
@@ -157,12 +336,21 @@ def validate_chat_image(data: bytes, declared_media_type: str) -> ValidatedChatI
     if transpose is not None:
         # The preview carries no EXIF, so its pixels must already be upright.
         image = image.transpose(transpose)
-        width, height = image.size
     # Pillow writes a source's comment into a JPEG unless it is removed.
     image.info.pop("comment", None)
     if image.mode.startswith("I;16") and "transparency" not in image.info:
         # Pillow clips 16-bit samples at 255 instead of scaling them.
         image = image.point(lambda sample: sample * (1 / 256)).convert("L")
+    return image
+
+
+def validate_chat_image(data: bytes, declared_media_type: str) -> ValidatedChatImage:
+    if not data or len(data) > MAX_CHAT_IMAGE_BYTES:
+        raise ChatImageError("image must contain between 1 byte and 20 MiB")
+    if declared_media_type not in ALLOWED_CHAT_IMAGE_TYPES:
+        raise ChatImageError("image must be PNG, JPEG, or WebP")
+    image = _decoded_image(data, declared_media_type)
+    width, height = image.size
     preview, preview_type = _model_encoding(image)
     return ValidatedChatImage(
         original=data,

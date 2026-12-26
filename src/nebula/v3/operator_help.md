@@ -200,7 +200,7 @@ ports, policy reason, and approval state.
 
 ## provider-model | Assistant provider or model is not ready
 
-Keywords: provider unhealthy, model unavailable, api key, vllm health, ollama, model allowlist, exact model verification, tool calling unavailable, assistant needs model, context window
+Keywords: provider unhealthy, model unavailable, api key, vllm health, ollama, model allowlist, exact model verification, tool calling unavailable, assistant needs model, context window, tall screenshot
 
 Sources: docs/NEBULA3.md#vllm, src/nebula/v3/providers.py, src/nebula/v3/provider_verification.py, src/nebula/v3/chat.py:ChatService
 
@@ -218,6 +218,11 @@ analysis-only; Nebula does not extract executable commands from prose. A disable
 profile, a model outside its allowlist, or a session switched to another provider or
 model must be corrected in configuration or by starting the appropriate new chat,
 not bypassed.
+
+A very tall or wide screenshot attached to a chat reaches Claude, GPT and Gemini
+models in up to four readable parts. When the composer says "This image is too tall
+to read in full", the model gets it scaled down: crop it or attach it in parts. Other
+models always get one scaled image.
 
 Cloud transfer of engagement knowledge or command results also requires the profile
 privacy permission and explicit confirmation for that turn. Local-only engagement

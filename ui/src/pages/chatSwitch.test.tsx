@@ -161,6 +161,14 @@ it("keeps an unsent image with the chat it was attached in", async () => {
   expect(screen.queryByRole("list", { name: "Image attachments" })).toBeNull();
 }, 30_000);
 
+it("says when an attached image is too tall to read in full", async () => {
+  replies["POST chat/images"] = () => ({ ...imageReply(), notice: "This image is too tall to read in full. Crop it or attach it in parts." });
+  await open();
+  attach();
+  await screen.findByAltText("alpha.png");
+  expect(screen.getByText(/alpha\.png: This image is too tall to read in full\. Crop it or attach it in parts\./)).toBeVisible();
+}, 30_000);
+
 it("attaches an image that finishes uploading after a switch to its own chat, without holding the open one", async () => {
   const finish = hold("POST chat/images", imageReply);
   await open();

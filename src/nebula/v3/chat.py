@@ -80,7 +80,7 @@ from pydantic import (
     model_validator,
 )
 
-from .artifacts import ArtifactStore
+from .artifacts import ArtifactStore, ArtifactStoreError
 from .chat_snapshot_parts import (
     REASONING_PARTS_KEY,
     load_snapshot_part,
@@ -91,7 +91,15 @@ from .chat_snapshot_parts import (
     split_skill_snapshots,
     stage_snapshot_parts,
 )
-from .chat_media import fit_model_image
+from .chat_media import (
+    ChatImageError,
+    ImagePlan,
+    cached_image_parts,
+    cut_model_image,
+    fit_model_image,
+    image_part_allowance,
+    plan_message_images,
+)
 from .chat_planning import (
     ChatPlanService,
     DISCOVERY_TOOL_NAMES,
@@ -744,6 +752,32 @@ def _omitted_image_text(content: str, images: list[ChatContentBlock]) -> str:
     return content + "\n\n" + "\n".join(notes)
 
 
+def _stored_image_parts(
+    artifact_store: ArtifactStore, original: Artifact, plan: ImagePlan
+) -> list[tuple[bytes, str]] | None:
+    """The parts of a stored original, or None when it cannot be read."""
+
+    cut = cached_image_parts(original.sha256)
+    if cut is not None:
+        return cut
+    try:
+        data = artifact_store.read(original)
+        if hashlib.sha256(data).hexdigest() != original.sha256:
+            raise ChatImageError("stored image does not match its record")
+        return cut_model_image(data, plan)
+    except (ArtifactStoreError, ChatImageError, OSError) as exc:
+        # Its preview is still whole, so the image is sent scaled.
+        record_caught_exception(
+            "chat",
+            "chat.image.not_cut",
+            "A long image could not be cut into readable parts; it was sent "
+            "scaled down.",
+            exc,
+            stage="chat",
+        )
+        return None
+
+
 async def resolve_chat_model_content(
     store: NebulaStore,
     artifact_store: ArtifactStore | None,
@@ -751,7 +785,14 @@ async def resolve_chat_model_content(
     engagement_id: str | None,
     *,
     images_supported: bool = True,
+    part_tokens: int = 0,
 ) -> str | list[dict[str, Any]]:
+    """What a model receives of a message.
+
+    ``part_tokens`` is what the parts of its long images may take
+    (``image_part_allowance``); without it each image is sent as one.
+    """
+
     images = [block for block in message.content_blocks if block.type == "image"]
     if not images:
         return message.content
@@ -764,6 +805,7 @@ async def resolve_chat_model_content(
     if artifact_store is None or not engagement_id:
         raise ChatConfigurationError("image messages require durable artifact storage")
     parts: list[dict[str, Any]] = [{"type": "text", "text": message.content}]
+    resolved: list[tuple[ChatContentBlock, Artifact, Artifact]] = []
     for block in images:
         assert block.artifact_id is not None
         artifact = await store.get(Artifact, block.artifact_id)
@@ -801,6 +843,34 @@ async def resolve_chat_model_content(
             raise ChatConfigurationError(
                 "validated metadata-stripped chat image preview is unavailable"
             )
+        resolved.append((block, artifact, preview))
+    plans = plan_message_images(
+        [
+            (preview.metadata.get("width"), preview.metadata.get("height"))
+            for _block, _artifact, preview in resolved
+        ],
+        part_tokens,
+    )
+    for (block, artifact, preview), plan in zip(resolved, plans, strict=True):
+        if plan is not None and plan.boxes:
+            cut = await asyncio.to_thread(
+                _stored_image_parts, artifact_store, artifact, plan
+            )
+            if cut is not None:
+                for index, (part, part_type) in enumerate(cut):
+                    parts += (
+                        {"type": "text", "text": plan.label(index)},
+                        {
+                            "type": "image",
+                            "media_type": part_type,
+                            "data": base64.b64encode(part).decode("ascii"),
+                            "alt": block.alt,
+                            "size": list(plan.sizes()[index]),
+                        },
+                    )
+                continue
+        if plan is not None:
+            parts.append({"type": "text", "text": plan.scaled_note})
         data = artifact_store.read(preview)
         if (
             len(data) != preview.size
@@ -1026,7 +1096,9 @@ class _ContextReads:
     base_instructions: str | None = None
     # Per-message estimate forms and the history's token count, by whether
     # images are sent to the model.
-    histories: dict[bool, tuple[dict[str, Any], int]] = field(default_factory=dict)
+    histories: dict[tuple[bool, int], tuple[dict[str, Any], int]] = field(
+        default_factory=dict
+    )
 
 
 class ChatRuntimeSwitchPreflight(NebulaModel):
@@ -1666,6 +1738,7 @@ def _estimation_message(
     blocks: list[ChatContentBlock],
     *,
     images_supported: bool,
+    part_tokens: int = 0,
 ) -> ModelMessage:
     """A byte-free stand-in for a message's model content, for token estimates.
 
@@ -1678,15 +1751,50 @@ def _estimation_message(
         return ModelMessage(role=role.value, content=text)
     if not images_supported:
         return ModelMessage(role=role.value, content=_omitted_image_text(text, images))
-    return ModelMessage(
-        role=role.value,
-        content=[
-            {"type": "text", "text": text},
-            *(
-                {"type": "image", "media_type": block.media_type, "alt": block.alt}
-                for block in images
-            ),
+    content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    plans = plan_message_images(
+        [
+            (block.metadata.get("width"), block.metadata.get("height"))
+            for block in images
         ],
+        part_tokens,
+    )
+    for block, plan in zip(images, plans, strict=True):
+        image = {"type": "image", "media_type": block.media_type, "alt": block.alt}
+        if plan is not None and plan.boxes:
+            for index, size in enumerate(plan.sizes()):
+                content += (
+                    {"type": "text", "text": plan.label(index)},
+                    {**image, "size": list(size)},
+                )
+            continue
+        if plan is not None:
+            content.append({"type": "text", "text": plan.scaled_note})
+        content.append(image)
+    return ModelMessage(role=role.value, content=content)
+
+
+# Images and base64 characters a request with image parts may carry: below the
+# 100 images of Claude's smaller models and Bedrock's 20 MB request.
+_MAX_REQUEST_IMAGES = 90
+_MAX_REQUEST_IMAGE_CHARACTERS = 16_000_000
+
+
+def _has_image_parts(content: str | list[dict[str, Any]]) -> bool:
+    return isinstance(content, list) and any("size" in part for part in content)
+
+
+def _images_fit(contents: Sequence[str | list[dict[str, Any]]]) -> bool:
+    images = [
+        len(part["data"])
+        for content in contents
+        if isinstance(content, list)
+        for part in content
+        if part["type"] == "image"
+    ]
+    return (
+        len(images) <= _MAX_REQUEST_IMAGES
+        and sum(images) <= _MAX_REQUEST_IMAGE_CHARACTERS
     )
 
 
@@ -8278,6 +8386,7 @@ class ChatService:
         engagement_id: str | None,
         *,
         images_supported: bool,
+        part_tokens: int = 0,
     ) -> str | list[dict[str, Any]]:
         return await resolve_chat_model_content(
             self.store,
@@ -8285,6 +8394,51 @@ class ChatService:
             message,
             engagement_id,
             images_supported=images_supported,
+            part_tokens=part_tokens,
+        )
+
+    async def _model_messages(
+        self,
+        messages: Sequence[ChatRequestMessage],
+        engagement_id: str | None,
+        *,
+        profile: ProviderProfile,
+        model: str,
+        context_window: int,
+    ) -> list[ModelMessage]:
+        """The conversation as one request carries it."""
+
+        part_tokens = image_part_allowance(model, context_window)
+        contents = [
+            await self._model_content(
+                message,
+                engagement_id,
+                images_supported=profile.capabilities.vision,
+                part_tokens=part_tokens,
+            )
+            for message in messages
+        ]
+        # Parts never bring a request to a route's limit on images or bytes.
+        # The newest message with parts keeps them if that suffices: a cut
+        # then moves only when another long image arrives, so the cached
+        # beginning of the conversation stays the same between turns.
+        with_parts = [
+            index for index, content in enumerate(contents) if _has_image_parts(content)
+        ]
+        for chosen in (with_parts[:-1], with_parts[-1:]):
+            if not chosen or _images_fit(contents):
+                continue
+            for index in chosen:
+                contents[index] = await self._model_content(
+                    messages[index],
+                    engagement_id,
+                    images_supported=profile.capabilities.vision,
+                )
+        return join_consecutive_assistant_messages(
+            [
+                ModelMessage(role=message.role.value, content=content)
+                for message, content in zip(messages, contents, strict=True)
+            ]
         )
 
     async def prepare_owned(self, request: ChatCompletionRequest) -> PreparedChat:
@@ -9627,20 +9781,12 @@ class ChatService:
             model_request = ModelRequest(
                 model=selected_model,
                 instructions=instructions,
-                messages=join_consecutive_assistant_messages(
-                    [
-                        ModelMessage(
-                            role=message.role.value,
-                            content=(
-                                await self._model_content(
-                                    message,
-                                    engagement_id,
-                                    images_supported=profile.capabilities.vision,
-                                )
-                            ),
-                        )
-                        for message in model_messages
-                    ]
+                messages=await self._model_messages(
+                    model_messages,
+                    engagement_id,
+                    profile=profile,
+                    model=selected_model,
+                    context_window=request_limits.context_window,
                 ),
                 max_output_tokens=request_limits.max_output_tokens,
                 temperature=request.temperature,
@@ -10952,20 +11098,12 @@ class ChatService:
             prepared.model_request, instructions
         ).model_copy(
             update={
-                "messages": join_consecutive_assistant_messages(
-                    [
-                        ModelMessage(
-                            role=item.role.value,
-                            content=(
-                                await self._model_content(
-                                    item,
-                                    prepared.engagement_id,
-                                    images_supported=refreshed.capabilities.vision,
-                                )
-                            ),
-                        )
-                        for item in model_messages
-                    ]
+                "messages": await self._model_messages(
+                    model_messages,
+                    prepared.engagement_id,
+                    profile=refreshed,
+                    model=prepared.resolved_model,
+                    context_window=limits.context_window,
                 ),
                 "max_output_tokens": limits.max_output_tokens,
                 "metadata": metadata,
@@ -11214,20 +11352,12 @@ class ChatService:
                 raise ChatConfigurationError(
                     "goal token budget was exhausted during context compaction"
                 )
-        rebuilt = join_consecutive_assistant_messages(
-            [
-                ModelMessage(
-                    role=item.role.value,
-                    content=(
-                        await self._model_content(
-                            item,
-                            prepared.engagement_id,
-                            images_supported=prepared.provider_profile.capabilities.vision,
-                        )
-                    ),
-                )
-                for item in model_messages
-            ]
+        rebuilt = await self._model_messages(
+            model_messages,
+            prepared.engagement_id,
+            profile=prepared.provider_profile,
+            model=prepared.resolved_model,
+            context_window=limits.context_window,
         )
         if notes_block:
             rebuilt = _with_trailing_block(rebuilt, notes_block)
@@ -19926,6 +20056,8 @@ class ChatService:
             )
         base_instructions = reads.base_instructions
 
+        part_tokens = image_part_allowance(model, limits.context_window)
+
         def estimate_history() -> tuple[dict[str, Any], int]:
             forms = {
                 message.id: _estimation_message(
@@ -19933,17 +20065,19 @@ class ChatService:
                     _stored_model_text(message),
                     message.content_blocks,
                     images_supported=images_supported,
+                    part_tokens=part_tokens,
                 )
                 for message in messages
             }
             return forms, estimate_messages(forms.values(), base_instructions)
 
         # Seconds of work for a conversation of hundreds of thousands of messages.
-        if images_supported not in reads.histories:
-            reads.histories[images_supported] = await off_loop(
+        history_key = (images_supported, part_tokens)
+        if history_key not in reads.histories:
+            reads.histories[history_key] = await off_loop(
                 len(messages), estimate_history
             )
-        estimated_forms, history_tokens = reads.histories[images_supported]
+        estimated_forms, history_tokens = reads.histories[history_key]
         estimated = calibrated_estimate(history_tokens + reserved, calibration)
         active_estimated = estimated
         latest = (
@@ -19989,6 +20123,7 @@ class ChatService:
                             ),
                             first.content_blocks if first else [],
                             images_supported=images_supported,
+                            part_tokens=part_tokens,
                         ),
                         *(estimated_forms[message.id] for message in uncompacted[1:]),
                     ]
@@ -20523,6 +20658,7 @@ class ChatService:
             # it compacts at a fixed size rather than at a share of the window.
             limits = goal_context_limits(limits)
         images_supported = profile.capabilities.vision
+        part_tokens = image_part_allowance(model, limits.context_window)
         # Estimates stay raw byte counts: the limits are converted once into
         # what they allow of them, net of what the request adds beside the
         # conversation.
@@ -20545,6 +20681,7 @@ class ChatService:
                 message.content,
                 message.content_blocks,
                 images_supported=images_supported,
+                part_tokens=part_tokens,
             )
 
         def estimate(assembled: Sequence[ChatRequestMessage]) -> int:
@@ -21118,19 +21255,21 @@ class ChatService:
             # Sized as the goal's next request sends them.
             for index in _earlier_goal_answers([item.role for item in messages]):
                 texts[index] = _trimmed_earlier_answer(texts[index])
+        limits = resolve_context_limits(profile, model=model)
+        part_tokens = image_part_allowance(model, limits.context_window)
         forms = [
             _estimation_message(
                 message.role,
                 text,
                 message.content_blocks,
                 images_supported=images_supported,
+                part_tokens=part_tokens,
             )
             for message, text in zip(messages, texts, strict=True)
         ]
         instructions = await self._estimated_base_instructions(session.engagement_id)
         calibration = _context_calibration(session.metadata, profile_id, model)
         reserved = _context_reserve(session.metadata)
-        limits = resolve_context_limits(profile, model=model)
         if goal_id is not None:
             # Prepare the snapshot the goal's own target will ask for.
             limits = goal_context_limits(limits)
@@ -21187,6 +21326,7 @@ class ChatService:
                     ),
                     first.content_blocks if first else [],
                     images_supported=images_supported,
+                    part_tokens=part_tokens,
                 )
                 if (
                     estimate_messages([led, *forms[start + 1 :]], instructions)
@@ -22291,8 +22431,7 @@ class ChatService:
         )
         turn = turn.model_copy(update={"request_snapshot": compact_snapshot})
         admit = (
-            prepared.source_request is None
-            or not prepared.source_request._owner_admits
+            prepared.source_request is None or not prepared.source_request._owner_admits
         )
         if prepared.pending_session is not None:
             session = prepared.pending_session.model_copy(update={"metadata": metadata})

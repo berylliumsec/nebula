@@ -237,7 +237,12 @@ from .chat_subagents import (
     core_resumes_interrupted_turn,
     is_subagent_session,
 )
-from .chat_media import MAX_CHAT_IMAGE_BYTES, ChatImageError, validate_chat_image
+from .chat_media import (
+    MAX_CHAT_IMAGE_BYTES,
+    ChatImageError,
+    too_long_image_notice,
+    validate_chat_image,
+)
 from .live_voice import create_live_session
 from .chat_schedules import ChatScheduleService, ScheduleCreate, ScheduleWrite
 from .conditional_reads import (
@@ -1279,6 +1284,8 @@ class ChatImageUploadResponse(NebulaModel):
     media_type: str
     width: int
     height: int
+    # What the operator should know about how models will see the image.
+    notice: str | None = None
 
 
 class PairingCreateRequest(NebulaModel):
@@ -11250,6 +11257,7 @@ def create_execution_kernel(
             media_type=image.media_type,
             width=image.width,
             height=image.height,
+            notice=too_long_image_notice(image.width, image.height),
         )
 
     @app.get(

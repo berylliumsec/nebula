@@ -5809,6 +5809,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
     setChatError(undefined);
     try {
       const acceptedFiles = files.slice(0, remaining);
+      const notices: string[] = [];
       const uploaded = await Promise.all(acceptedFiles.map(async (file) => {
         if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
           throw new Error(`${file.name} is not a PNG, JPEG, or WebP image.`);
@@ -5826,6 +5827,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           mediaType: file.type as "image/png" | "image/jpeg" | "image/webp",
           contentBase64: dataUrl.slice(dataUrl.indexOf(",") + 1),
         });
+        if (result.notice) notices.push(`${file.name}: ${result.notice}`);
         return {
           filename: file.name,
           previewUrl: URL.createObjectURL(file),
@@ -5843,9 +5845,10 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         };
       }));
       imageDrafts.finishUpload(upload, uploaded);
-      if (files.length > acceptedFiles.length && chatIsOpen()) {
-        setChatError(`Attached ${acceptedFiles.length} image${acceptedFiles.length === 1 ? "" : "s"}; a message can contain up to four.`);
+      if (files.length > acceptedFiles.length) {
+        notices.unshift(`Attached ${acceptedFiles.length} image${acceptedFiles.length === 1 ? "" : "s"}; a message can contain up to four.`);
       }
+      if (notices.length && chatIsOpen()) setChatError(notices.join(" "));
     } catch (error) {
       logCaughtDiagnostic("interface.chat.image_upload_failed", "A chat image could not be attached.", error, "chat-media");
       imageDrafts.finishUpload(upload);

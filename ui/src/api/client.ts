@@ -10628,6 +10628,7 @@ export class ApiClient {
     mediaType: string;
     width: number;
     height: number;
+    notice?: string;
   }> {
     return this.request<{
       artifact_id: string;
@@ -10635,6 +10636,7 @@ export class ApiClient {
       media_type: string;
       width: number;
       height: number;
+      notice?: string | null;
     }>("chat/images", {
       method: "POST",
       body: JSON.stringify({
@@ -10649,6 +10651,7 @@ export class ApiClient {
       mediaType: value.media_type,
       width: value.width,
       height: value.height,
+      ...(value.notice ? { notice: value.notice } : {}),
     }));
   }
 
