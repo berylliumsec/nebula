@@ -9,7 +9,9 @@ import json
 import sqlite3
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -37,7 +39,7 @@ from nebula.v3.chat import (
     PreparedChat,
 )
 from nebula.v3.chat_turn_ledger import ChatTurnLedger
-from nebula.v3.database import ChatTurnStepEventRow
+from nebula.v3.database import ChatTurnStepEventRow, ProviderTurnQueueRow
 from nebula.v3.domain import (
     Approval,
     ApprovalStatus,
@@ -48,6 +50,8 @@ from nebula.v3.domain import (
     ChatMessage,
     ChatRole,
     ChatSession,
+    ChatSubagent,
+    ChatSubagentStatus,
     ChatTurn,
     ChatTurnStatus,
     CommandExecution,
@@ -62,7 +66,7 @@ from nebula.v3.domain import (
     utc_now,
 )
 from nebula.v3.providers import ModelMessage, ModelRequest, ModelResponse, ToolCall
-from nebula.v3.storage import ConflictError, NebulaStore
+from nebula.v3.storage import ConflictError, NebulaStore, revise_latest
 from nebula.v3.tool_results import (
     MAX_EXCERPT_BYTES,
     ToolArtifactRef,
@@ -751,19 +755,15 @@ async def test_a_posted_result_can_carry_a_recoverable_refusal(tmp_path):
     await chat.shutdown()
 
 
-@pytest.mark.parametrize("waits_for", ["approval", "command", "operator resume"])
-async def test_scope_edit_ends_a_paused_response_instead_of_stranding_the_chat(
-    tmp_path, monkeypatch, waits_for: str
-):
-    """The paused scope revision never returns, so the response can only end."""
+async def _scope_edit_chat(tmp_path, monkeypatch, *, approves: bool):
+    """A real chat service whose first turn parks on a background command."""
 
-    command = waits_for == "command"
     manager, store, _, _, provider, _ = await _approved_background_command_chat(
         tmp_path,
         approval_policy=(
-            AutomationApprovalPolicy.NEVER
-            if command
-            else AutomationApprovalPolicy.ALWAYS
+            AutomationApprovalPolicy.ALWAYS
+            if approves
+            else AutomationApprovalPolicy.NEVER
         ),
         defer_turn_creation=True,
     )
@@ -811,6 +811,31 @@ async def test_scope_edit_ends_a_paused_response_instead_of_stranding_the_chat(
             stream=True,
         )
 
+    return manager, store, chat, session, message
+
+
+async def _edit_scope(store, engagement_id: str) -> None:
+    project = await store.get(Engagement, engagement_id)
+    scope = await store.get(ScopePolicy, project.scope_policy_id)
+    await store.update(
+        ScopePolicy,
+        scope.id,
+        {"allowed_domains": ["new.example"]},
+        expected_revision=scope.revision,
+    )
+
+
+@pytest.mark.parametrize("waits_for", ["approval", "command", "operator resume"])
+async def test_scope_edit_ends_a_paused_response_instead_of_stranding_the_chat(
+    tmp_path, monkeypatch, waits_for: str
+):
+    """The paused scope revision never returns, so the response can only end."""
+
+    command = waits_for == "command"
+    manager, store, chat, session, message = await _scope_edit_chat(
+        tmp_path, monkeypatch, approves=not command
+    )
+
     turn_id = await chat.start_provider_turn(await chat.prepare_async(message("scan")))
     async for _ in chat.follow_provider_turn(turn_id):
         pass
@@ -823,14 +848,7 @@ async def test_scope_edit_ends_a_paused_response_instead_of_stranding_the_chat(
             status=ChatGoalStatus.RUNNING,
         )
     )
-    project = await store.get(Engagement, session.engagement_id)
-    scope = await store.get(ScopePolicy, project.scope_policy_id)
-    await store.update(
-        ScopePolicy,
-        scope.id,
-        {"allowed_domains": ["new.example"]},
-        expected_revision=scope.revision,
-    )
+    await _edit_scope(store, session.engagement_id)
 
     if command:
         paused = await store.get(ChatTurn, turn_id)
@@ -863,6 +881,138 @@ async def test_scope_edit_ends_a_paused_response_instead_of_stranding_the_chat(
     assert "scope or tool settings changed" in (goal.blocked_reason or "")
     # The conversation takes the next message again.
     await chat.prepare_async(message("continue"))
+    await chat.shutdown()
+
+
+@pytest.mark.parametrize("ends", ["command", "approval", "restart"])
+async def test_scope_edit_ends_a_waiting_subagent_and_tells_its_parent_once(
+    tmp_path, monkeypatch, ends: str
+):
+    command = ends == "command"
+    manager, store, chat, session, message = await _scope_edit_chat(
+        tmp_path, monkeypatch, approves=not command
+    )
+    turn_id = await chat.start_provider_turn(await chat.prepare_async(message("scan")))
+    async for _ in chat.follow_provider_turn(turn_id):
+        pass
+    common = {
+        "engagement_id": session.engagement_id,
+        "provider_profile_id": session.provider_profile_id,
+        "model": "model-a",
+    }
+    parent = await store.create(ChatSession(title="Parent", **common))
+    parent_turn = await store.create(
+        ChatTurn(session_id=parent.id, status=ChatTurnStatus.COMPLETE, **common)
+    )
+    record = await store.create(
+        ChatSubagent(
+            parent_session_id=parent.id,
+            parent_turn_id=parent_turn.id,
+            child_session_id=session.id,
+            child_turn_id=turn_id,
+            name="Scanner",
+            task="Scan",
+            **common,
+        )
+    )
+    await revise_latest(
+        store,
+        ChatSession,
+        session.id,
+        lambda latest: {"metadata": {**latest.metadata, "subagent_id": record.id}},
+    )
+    await _edit_scope(store, session.engagement_id)
+    if command:
+        process_id = (await chat._turn_history(await store.get(ChatTurn, turn_id)))[-1][
+            "process_id"
+        ]
+        await manager.accept_results(
+            process_id,
+            _results_key(manager, process_id),
+            ProcessResultsRequest(status="complete", summary="ports enumerated"),
+        )
+    else:
+        await _approve_pending(store, turn_id)
+    if ends == "restart":
+        # Core stops after it saved the turn's end, before the subagent's.
+        monkeypatch.setattr(chat, "_release_settled_turn", AsyncMock())
+    await chat.recovery_tick()
+
+    if ends != "restart":
+        async with asyncio.timeout(10):
+            while not (await store.get(ChatSubagent, record.id)).result_message_id:
+                await asyncio.sleep(0.02)
+    await chat.shutdown()
+    # A later start finds it settled, or settles it now; the parent hears once.
+    restarted = ChatService(
+        store,
+        provider_factory=chat.provider_factory,
+        worker_id="restarted",
+        workspace_resolver=chat.workspace_resolver,
+    )
+    for _ in range(2):
+        await restarted.subagents.reconcile_after_restart()
+
+    ended = await store.get(ChatSubagent, record.id)
+    assert ended.status == ChatSubagentStatus.STOPPED
+    assert "scope or tool settings changed" in (ended.error or "")
+    reports = [
+        item
+        for item in await store.list_entities(ChatMessage)
+        if item.session_id == parent.id
+    ]
+    assert [item.id for item in reports] == [ended.result_message_id]
+    assert "scope or tool settings changed" in reports[0].content
+    await restarted.shutdown()
+
+
+@pytest.mark.parametrize("path", ["restart", "handoff"])
+async def test_scope_edit_ends_a_queued_turn_and_the_next_one_still_starts(
+    tmp_path, monkeypatch, path: str
+):
+    _, store, chat, session, message = await _scope_edit_chat(
+        tmp_path, monkeypatch, approves=False
+    )
+    changed = (await chat.prepare_async(message("before the edit"))).turn
+    await chat.provider_scheduler.enqueue(changed)
+    await _edit_scope(store, session.engagement_id)
+    other = await store.create(
+        ChatSession(
+            title="Other",
+            engagement_id=session.engagement_id,
+            provider_profile_id=session.provider_profile_id,
+            model="model-a",
+        )
+    )
+    healthy = (
+        await chat.prepare_async(
+            message("after the edit").model_copy(update={"session_id": other.id})
+        )
+    ).turn
+    await chat.provider_scheduler.enqueue(healthy)
+    started = []
+
+    async def start(prepared, **_):
+        started.append(prepared.turn.id)
+
+    monkeypatch.setattr(chat, "start_provider_turn", start)
+    if path == "restart":
+        await chat._restore_queued_turns()
+    else:
+        for turn in (changed, healthy):
+            chat._active_provider_turns[turn.id] = SimpleNamespace(
+                handoff_parked=True, done=True, task=None
+            )
+        await chat.restore_locally_parked_turns()
+        chat._active_provider_turns.clear()
+
+    assert started == [healthy.id]
+    ended = await store.get(ChatTurn, changed.id)
+    assert ended.status == ChatTurnStatus.CANCELLED
+    assert "scope or tool settings changed" in (ended.error or "")
+    async with store.database.session() as database:
+        row = await database.get(ProviderTurnQueueRow, changed.id)
+        assert row is not None and row.state != "queued"
     await chat.shutdown()
 
 

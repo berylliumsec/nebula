@@ -14,12 +14,15 @@ from nebula.v3.domain import (
     ChatSession,
     ChatTurn,
     ChatTurnStatus,
+    Engagement,
     NativeHookExecution,
     ProviderProfile,
+    ScopePolicy,
     utc_now,
 )
 from nebula.v3.execution_scope import execution_context
-from nebula.v3.recovery_markers import PROJECT_RUNTIME_STOPPED
+from nebula.v3.project_hold_gate import HOLD_MARKER
+from nebula.v3.recovery_markers import OPERATOR_RECOVERY_PAUSE, PROJECT_RUNTIME_STOPPED
 from nebula.v3.storage import StoreTransaction
 from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
@@ -202,6 +205,57 @@ async def test_turn_recovers_when_core_stops_while_resuming_it(
     assert hook.id in resumed[0].model_request.instructions
     assert await store.count(NativeHookExecution) == 1
     await restarted.shutdown()
+
+
+@pytest.mark.parametrize("owner", [None, "operator", "hold", "time budget"])
+async def test_goal_says_why_a_changed_turn_did_not_resume(
+    tmp_path, monkeypatch, owner
+):
+    store, goals, chat, prepared = await _goal_turn(tmp_path, monkeypatch)
+    turn_id = prepared.turn.id
+    await _interrupt(store, chat, turn_id)
+    goal = await goals.get("session")
+    promise = goal.blocked_reason
+    assert "resume it automatically" in promise
+    if owner == "time budget":
+        await store.update(
+            ChatGoal,
+            goal.id,
+            {"time_budget_seconds": 60, "elapsed_seconds": 60},
+            expected_revision=goal.revision,
+        )
+        await chat.recovery_tick()
+        expected = "time budget is spent"
+    else:
+        project = await store.get(Engagement, "project")
+        scope = await store.create(
+            ScopePolicy(engagement_id=project.id, allowed_domains=["new.example"])
+        )
+        await store.update(
+            Engagement,
+            project.id,
+            {"scope_policy_id": scope.id},
+            expected_revision=project.revision,
+        )
+        if owner is not None:
+            key = OPERATOR_RECOVERY_PAUSE if owner == "operator" else HOLD_MARKER
+            await store.update(
+                ChatGoal,
+                goal.id,
+                {"metadata": {**goal.metadata, key: "kept"}},
+                expected_revision=goal.revision,
+            )
+            await chat._settle_changed_turn(turn_id)
+            expected = promise
+        else:
+            await chat.recovery_tick()
+            expected = "scope or tool settings changed"
+    assert (await store.get(ChatTurn, turn_id)).status == ChatTurnStatus.CANCELLED
+    goal = await goals.get("session")
+    assert goal.status == ChatGoalStatus.PAUSED
+    assert expected in goal.blocked_reason
+    assert ("resume it automatically" in goal.blocked_reason) is (expected == promise)
+    await chat.shutdown()
 
 
 @pytest.mark.parametrize("operator_paused", [False, True])

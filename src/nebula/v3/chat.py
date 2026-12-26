@@ -4323,7 +4323,14 @@ class ChatService:
                     or self.has_active_provider_turn(turn_id)
                 ):
                     continue
-                (await self.start_provider_turn((await self.prepare_resume(turn_id))))
+                try:
+                    prepared = await self.prepare_resume(turn_id)
+                except (
+                    PausedRuntimeChanged
+                ):  # diagnostic-expected: no later start can resume it either
+                    await self._settle_changed_turn(turn_id)
+                    continue
+                await self.start_provider_turn(prepared)
             except Exception as exc:
                 record_caught_exception(
                     "chat",
@@ -5137,6 +5144,9 @@ class ChatService:
                 # No later pass resumes it either, and the operator
                 # cannot resume the goal past it: settle the turn so
                 # the conversation takes the next message.
+                await self._restate_recovery_pause(
+                    goal, reason, interruption=pending.error
+                )
                 (await self._settle_unresumed_turn(pending.id, reason))
             return False
         latest = await self.store.update(
@@ -5223,31 +5233,27 @@ class ChatService:
         operator or a project hold) keeps its own reason.
         """
 
-        current = goal.blocked_reason or ""
-        owned = bool(current) and (
-            (interruption is not None and current == interruption)
-            or any(promise in current for promise in _AUTOMATIC_RESUME_PROMISES)
-        )
-        if (
-            goal.status != ChatGoalStatus.PAUSED
-            or not owned
-            or current == reason
-            or OPERATOR_RECOVERY_PAUSE in goal.metadata
-            or goal.metadata.get(HOLD_MARKER) is not None
-        ):
-            return
-        try:
-            (
-                await self.store.update(
-                    ChatGoal,
-                    goal.id,
-                    {"blocked_reason": reason},
-                    expected_revision=goal.revision,
-                )
+        def plan(latest: ChatGoal) -> dict[str, Any] | None:
+            current = latest.blocked_reason or ""
+            owned = bool(current) and (
+                (interruption is not None and current == interruption)
+                or any(promise in current for promise in _AUTOMATIC_RESUME_PROMISES)
             )
+            if (
+                latest.status != ChatGoalStatus.PAUSED
+                or not owned
+                or current == reason
+                or OPERATOR_RECOVERY_PAUSE in latest.metadata
+                or latest.metadata.get(HOLD_MARKER) is not None
+            ):
+                return None
+            return {"blocked_reason": reason}
+
+        try:
+            await revise_latest(self.store, ChatGoal, goal.id, plan)
         except ConflictError as exc:
-            # diagnostic-expected: the goal moved meanwhile (resumed, charged
-            # or paused again); the next failed pass restates it.
+            # diagnostic-expected: the goal kept moving meanwhile (resumed,
+            # charged or paused again).
             record_caught_exception(
                 "chat",
                 "chat.restart_recovery.pause_reason_changed",
@@ -5355,10 +5361,13 @@ class ChatService:
         if turn.status == ChatTurnStatus.WAITING_APPROVAL:
             reason += " and the action waiting for approval did not run"
         reason += ". Send a message to continue with the current settings"
-        await self._pause_running_session_goal(
-            turn.session_id,
-            f"{reason[0].upper()}{reason[1:]}, or resume the goal.",
-        )
+        goal_reason = f"{reason[0].upper()}{reason[1:]}, or resume the goal."
+        goal = await self._pause_running_session_goal(turn.session_id, goal_reason)
+        if goal is not None:
+            # The interruption may have paused it with a promise to resume.
+            await self._restate_recovery_pause(
+                goal, goal_reason, interruption=turn.error
+            )
         await self._settle_unresumed_turn(turn_id, reason)
 
     async def _settle_unresumed_turn(self, turn_id: str, reason: str) -> None:
@@ -5388,11 +5397,9 @@ class ChatService:
         )
 
     async def _release_settled_turn(self, turn_id: str) -> None:
-        # The same cleanup an operator stop does once the turn is cancelled.
-        await self.subagents.stop_for_parent_turn(turn_id)
-        await self.subagents.deliver_pending(
-            (await self.store.get(ChatTurn, turn_id)).session_id
-        )
+        # No producer ran, so nothing else reports the end: a subagent's own
+        # record settles and tells its parent, and what the turn started stops.
+        await self.subagents.turn_settled(turn_id)
 
     async def _auto_reconcile_restart_uncertainty(
         self, turn_id: str, *, retry_pending: bool = False
@@ -6326,11 +6333,28 @@ class ChatService:
                 queue = await session.get(ProviderTurnQueueRow, turn_id)
                 if queue is None or queue.state != "queued":
                     continue
-            parked = await self.store.get(ChatTurn, turn_id)
-            if await is_held(self.store, parked.engagement_id, parked.session_id):
-                # Parked turns stay parked while the project or chat is held.
-                continue
-            await self.start_provider_turn(await self.prepare_resume(turn_id))
+            try:
+                parked = await self.store.get(ChatTurn, turn_id)
+                if await is_held(self.store, parked.engagement_id, parked.session_id):
+                    # Parked turns stay parked while the project or chat is held.
+                    continue
+                try:
+                    prepared = await self.prepare_resume(turn_id)
+                except (
+                    PausedRuntimeChanged
+                ):  # diagnostic-expected: no later pass can resume it either
+                    await self._settle_changed_turn(turn_id)
+                    continue
+                await self.start_provider_turn(prepared)
+            except Exception as exc:
+                # The other parked turns still start; this one stays parked.
+                record_caught_exception(
+                    "chat",
+                    "chat.provider_queue.unpark_failed",
+                    "A parked provider turn could not start again; the next pass retries.",
+                    exc,
+                    stage="project-handoff",
+                )
 
     async def _run_provider_turn(
         self,
