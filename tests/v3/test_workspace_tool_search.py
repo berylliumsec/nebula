@@ -1,9 +1,15 @@
+import json
 import os
 from pathlib import Path
 
 import pytest
 
-from nebula.v3.tool_results import WorkspaceOutputService, ToolOutputAccessError
+from nebula.v3 import tool_results
+from nebula.v3.tool_results import (
+    ToolOutputAccessError,
+    ToolOutputQueryError,
+    WorkspaceOutputService,
+)
 
 
 def test_literal_regex_file_directory_and_sparse_large_workspace(tmp_path):
@@ -104,3 +110,43 @@ def test_read_reports_permission_denied_without_the_host_path(tmp_path, monkeypa
     with pytest.raises(ToolOutputAccessError, match="inaccessible") as caught:
         service.read(path="private.txt")
     assert str(tmp_path) not in str(caught.value)
+
+
+def test_text_deep_inside_a_long_line_is_found_and_can_be_read(tmp_path):
+    body = "x" * 100_000 + " needle=ß " + "y" * 60_000
+    (tmp_path / "app.min.js").write_text("first\n" + body + "\nlast\n")
+    service = WorkspaceOutputService(tmp_path)
+
+    for query, mode, sensitive in (
+        ("needle", "literal", True),
+        ("NEEDLE", "literal", False),
+        (r"needle=\S", "regex", True),
+    ):
+        result = service.search(query=query, mode=mode, case_sensitive=sensitive)
+        assert result["status"] == "complete"
+        [match] = result["matches"]
+        shown = match["context"][-1]
+        assert match["line"] == shown["line"] == 2
+        assert "needle" in shown["text"] and shown["line_truncated"]
+        assert body[shown["line_offset"] :].startswith(shown["text"][:-1])
+
+    pages, position = [], {"starting_line": 2}
+    while position is not None and position["starting_line"] == 2:
+        page = service.read(path="app.min.js", line_count=1, **position)
+        assert len(json.dumps(page, ensure_ascii=False).encode()) <= 8192
+        pages.append(page["lines"][0]["text"])
+        position = page["continuation"]
+    assert "".join(pages) == body
+    assert position == {"starting_line": 3}
+    with pytest.raises(ToolOutputQueryError, match="past the end"):
+        service.read(path="app.min.js", starting_line=1, line_offset=5)
+
+
+def test_a_line_beyond_the_limit_is_not_reported_as_searched(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool_results, "MAX_SEARCH_LINE_BYTES", 1000)
+    (tmp_path / "huge.json").write_text("a" * 2000 + "needle\n")
+
+    result = WorkspaceOutputService(tmp_path).search(query="needle")
+
+    assert result["matches"] == [] and result["incomplete"]
+    assert "line 1 of huge.json" in result["reason"]

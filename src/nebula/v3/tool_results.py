@@ -79,6 +79,10 @@ DEFAULT_REGEX_DEADLINE_SECONDS = 0.25
 DEFAULT_TOOL_OUTPUT_SEARCH_SECONDS = 5.0
 MAX_SEARCH_CONTEXT_LINES = 5
 MAX_SEARCH_MATCH_LIMIT = 100
+# A minified file or a one-line response is one line. Search and
+# workspace.read hold this much of it; what lies beyond is reported.
+MAX_SEARCH_LINE_BYTES = 4 * 1024 * 1024
+SEARCH_EXCERPT_BYTES = 384
 DEFAULT_WORKSPACE_SEARCH_SECONDS = 5.0
 DEFAULT_WORKSPACE_SEARCH_BYTES = 64 * 1024 * 1024
 WORKSPACE_SEARCH_EXCLUDES = frozenset(
@@ -993,6 +997,7 @@ class ToolOutputService:
         match_limit: int,
         start_artifact: str | None,
         start_line: int,
+        cut: list[str],
     ) -> tuple[
         list[dict[str, Any]], list[dict[str, str]], str | None, str | None, bool
     ]:
@@ -1015,6 +1020,7 @@ class ToolOutputService:
             line_floor = start_line if artifact.id == start_artifact else 1
             pretty = self._pretty_json(artifact)
             stream_label = _stream_label(artifact)
+            cut_lines: list[int] = []
             try:
                 with (
                     io.BytesIO(pretty)
@@ -1026,11 +1032,12 @@ class ToolOutputService:
                         matcher=matcher,
                         context_lines=context_lines,
                         line_floor=line_floor,
+                        cut_lines=cut_lines,
                     ):
                         bounded_context = []
                         for line in context:
                             text = str(line["text"])
-                            visible = _utf8_prefix(text, 384)
+                            visible = _utf8_prefix(text, SEARCH_EXCERPT_BYTES)
                             bounded_context.append(
                                 {
                                     **line,
@@ -1075,6 +1082,11 @@ class ToolOutputService:
                 reason = (
                     "search time budget exhausted; continue with continuation_cursor"
                 )
+            cut.extend(
+                f"line {line} of artifact {artifact.id} was searched only in its first "
+                f"{MAX_SEARCH_LINE_BYTES // (1024 * 1024)} MiB; read the rest with tool_output.read"
+                for line in cut_lines[: max(0, 5 - len(cut))]
+            )
             if next_cursor is not None:
                 break
         return matches, skipped, next_cursor, reason, started
@@ -1108,6 +1120,7 @@ class ToolOutputService:
             deadline=deadline,
             regex_seconds=self.regex_deadline_seconds,
         )
+        cut: list[str] = []
         matches, skipped, next_cursor, reason, started = self._scan(
             artifacts,
             matcher=matcher,
@@ -1115,6 +1128,7 @@ class ToolOutputService:
             match_limit=match_limit,
             start_artifact=start_artifact,
             start_line=start_line,
+            cut=cut,
         )
         if not started:
             raise ToolOutputQueryError(
@@ -1149,6 +1163,7 @@ class ToolOutputService:
                 match_limit=match_limit,
                 start_artifact=None,
                 start_line=1,
+                cut=[],
             )
             notes.append(
                 "the literal query contained '|' and matched nothing as written, so it "
@@ -1167,8 +1182,8 @@ class ToolOutputService:
             "continuation_cursor": next_cursor,
             "reason": reason,
         }
-        if notes:
-            result["warnings"] = notes
+        if notes or cut:
+            result["warnings"] = [*notes, *cut]
         if not matches or next_cursor is not None or reason is not None:
             hint = self._view_hint(artifacts)
             if hint:
@@ -1319,7 +1334,7 @@ class ToolOutputService:
                 spec = view.records[compiled.kind]
                 for row in opened.db.execute(compiled.sql, compiled.params):
                     if matcher is not None and not any(
-                        matcher.matches(text) for text in spec.match_text(row)
+                        matcher.find(text) is not None for text in spec.match_text(row)
                     ):
                         last_row = row["id"]
                         continue
@@ -1837,6 +1852,7 @@ class WorkspaceOutputService:
         unreadable: list[str] = []
         unreadable_count = 0
         reason: str | None = None
+        cut: str | None = None
 
         def checkpoint() -> None:
             if monotonic() >= deadline:
@@ -1904,6 +1920,7 @@ class WorkspaceOutputService:
                     raise ToolOutputQueryError("workspace search file budget exhausted")
                 scanned_files += 1
                 line_floor = start_line if relative == start_path else 1
+                cut_lines: list[int] = []
                 try:
                     with candidate.open("rb") as stream:
                         prefix = stream.read(
@@ -1918,11 +1935,12 @@ class WorkspaceOutputService:
                             matcher=matcher,
                             context_lines=context_lines,
                             line_floor=line_floor,
+                            cut_lines=cut_lines,
                         ):
                             bounded_context = []
                             for line in context:
                                 text = str(line["text"])
-                                visible = _utf8_prefix(text, 384)
+                                visible = _utf8_prefix(text, SEARCH_EXCERPT_BYTES)
                                 bounded_context.append(
                                     {
                                         **line,
@@ -1960,6 +1978,11 @@ class WorkspaceOutputService:
                 except OSError as exc:
                     # diagnostic-expected: retained in the bounded unreadable list and incomplete status.
                     inaccessible(exc)
+                if cut_lines and cut is None:
+                    cut = (
+                        f"line {cut_lines[0]} of {relative} is longer than "
+                        f"{MAX_SEARCH_LINE_BYTES // (1024 * 1024)} MiB and was searched only to there"
+                    )
                 if next_cursor is not None:
                     break
         except ToolOutputQueryError as exc:
@@ -1967,6 +1990,7 @@ class WorkspaceOutputService:
             reason = str(exc)
         if not started:
             reason = "continuation path is no longer available; restart the search"
+        reason = reason or cut
         incomplete = bool(reason or unreadable_count)
         return {
             "schema": "nebula.workspace.search/v1",
@@ -1993,10 +2017,23 @@ class WorkspaceOutputService:
         }
 
     def read(
-        self, *, path: str, starting_line: int = 1, line_count: int = 100
+        self,
+        *,
+        path: str,
+        starting_line: int = 1,
+        line_count: int = 100,
+        line_offset: int = 0,
     ) -> dict[str, Any]:
-        if starting_line < 1 or not 1 <= line_count <= MAX_READ_LINES:
-            raise ToolOutputQueryError("invalid starting_line or line_count")
+        """Lines from ``starting_line``, that one from character ``line_offset``."""
+
+        if (
+            starting_line < 1
+            or line_offset < 0
+            or not 1 <= line_count <= MAX_READ_LINES
+        ):
+            raise ToolOutputQueryError(
+                "invalid starting_line, line_offset or line_count"
+            )
         candidate = self._safe_path(path, directory=False)
         try:
             stream = candidate.open("rb")
@@ -2017,7 +2054,9 @@ class WorkspaceOutputService:
             lines: list[dict[str, Any]] = []
             encoded_size = 0
             continuation: int | None = None
-            for line_no, raw in _iter_lines(stream):
+            next_offset = 0
+            cut_lines: list[int] = []
+            for line_no, raw in _iter_lines(stream, cut_lines):
                 if line_no < starting_line:
                     continue
                 if len(lines) >= line_count:
@@ -2026,13 +2065,27 @@ class WorkspaceOutputService:
                 text = redacted_display(
                     raw.decode("utf-8", errors="replace").rstrip("\n")
                 )
+                offset = line_offset if line_no == starting_line else 0
+                if offset and offset >= len(text):
+                    raise ToolOutputQueryError(
+                        "line_offset is past the end of the line"
+                    )
+                text = text[offset:]
                 item = {"line": line_no, "text": text}
+                if offset:
+                    item["line_offset"] = offset
                 item_size = len(json.dumps(item, ensure_ascii=False).encode())
                 if lines and encoded_size + item_size > MAX_EXCERPT_BYTES - 768:
                     continuation = line_no
                     break
                 if item_size > MAX_EXCERPT_BYTES - 768:
-                    item["text"] = _utf8_prefix(text, MAX_EXCERPT_BYTES - 1024)
+                    shown = _json_prefix(text, MAX_EXCERPT_BYTES - 1024)
+                    item["text"] = shown
+                    item["line_truncated"] = True
+                    continuation = line_no
+                    next_offset = offset + len(shown)
+                elif cut_lines and cut_lines[-1] == line_no:
+                    # The end of what is held of a line beyond the limit.
                     item["line_truncated"] = True
                     continuation = line_no + 1
                 lines.append(item)
@@ -2046,7 +2099,12 @@ class WorkspaceOutputService:
             "lines": lines,
             "truncated": continuation is not None,
             "continuation": (
-                {"starting_line": continuation} if continuation is not None else None
+                {
+                    "starting_line": continuation,
+                    **({"line_offset": next_offset} if next_offset else {}),
+                }
+                if continuation is not None
+                else None
             ),
         }
 
@@ -2117,14 +2175,16 @@ class _Matcher:
         elif mode != "literal":
             raise ToolOutputQueryError("mode must be literal or regex")
 
-    def matches(self, value: str) -> bool:
+    def find(self, value: str) -> int | None:
+        """The offset of the first match in ``value``."""
+
         remaining = self.deadline - monotonic()
         if remaining <= 0:
             raise _SearchBudgetExhausted()
         if self.pattern is not None:
             granted = min(remaining, self.regex_seconds)
             try:
-                return self.pattern.search(value, timeout=granted) is not None
+                found = self.pattern.search(value, timeout=granted)
             except TimeoutError as exc:
                 if granted < self.regex_seconds:
                     # The search budget cut the regex short; its own guard did not.
@@ -2132,8 +2192,19 @@ class _Matcher:
                 raise ToolOutputQueryError(
                     "regular-expression search timed out"
                 ) from exc
+            return None if found is None else found.start()
         haystack = value if self.case_sensitive else value.casefold()
-        return self.literal in haystack
+        position = haystack.find(self.literal)
+        if position < 0:
+            return None
+        if len(haystack) != len(value):
+            # Case folding can lengthen a character ("ß" becomes "ss").
+            folded = 0
+            for offset, character in enumerate(value):
+                folded += len(character.casefold())
+                if folded > position:
+                    return offset
+        return position
 
 
 class _LineReader(Protocol):
@@ -2141,8 +2212,11 @@ class _LineReader(Protocol):
 
 
 def _iter_lines(
-    stream: _LineReader, *, max_line_bytes: int = 64 * 1024
+    stream: _LineReader, cut_lines: list[int] | None = None
 ) -> Iterator[tuple[int, bytes]]:
+    """Physical lines; one longer than the limit is cut and named in ``cut_lines``."""
+
+    max_line_bytes = MAX_SEARCH_LINE_BYTES
     line_no = 0
     while True:
         raw = stream.readline(max_line_bytes + 1)
@@ -2150,6 +2224,8 @@ def _iter_lines(
             return
         line_no += 1
         if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
+            if cut_lines is not None:
+                cut_lines.append(line_no)
             retained = raw[:max_line_bytes] + b"\n"
             # Drain the rest of the physical line without retaining it.
             while raw and not raw.endswith(b"\n"):
@@ -2159,7 +2235,7 @@ def _iter_lines(
 
 
 def _iter_complete_read_lines(stream: _LineReader) -> Iterator[tuple[int, bytes]]:
-    """Read physical lines without the search iterator's 64 KiB discard."""
+    """Read physical lines without the search iterator's cut."""
 
     line_no = 0
     while raw := stream.readline(MAX_CAPTURE_BYTES + 1):
@@ -2175,10 +2251,11 @@ def _matching_lines(
     matcher: _Matcher,
     context_lines: int,
     line_floor: int,
+    cut_lines: list[int] | None = None,
 ) -> Iterator[tuple[int, list[dict[str, Any]]]]:
     before: deque[tuple[int, str]] = deque(maxlen=context_lines)
     pending: list[dict[str, Any]] = []
-    for line_no, raw in _iter_lines(stream):
+    for line_no, raw in _iter_lines(stream, cut_lines):
         text = redacted_display(raw.decode("utf-8", errors="replace").rstrip("\n"))
         completed: list[dict[str, Any]] = []
         for match in pending:
@@ -2189,19 +2266,19 @@ def _matching_lines(
         for match in completed:
             pending.remove(match)
             yield int(match["line"]), list(match["context"])
-        matched = False
+        matched: int | None = None
         if line_no >= line_floor:
             try:
-                matched = matcher.matches(text)
+                matched = matcher.find(text)
             except _SearchBudgetExhausted as exc:
                 # diagnostic-expected: the interrupted position travels with the error so the caller can resume.
                 exc.resume_line = min(
                     [line_no, *(int(match["line"]) for match in pending)]
                 )
                 raise
-        if matched:
+        if matched is not None:
             context = [{"line": number, "text": value} for number, value in before]
-            context.append({"line": line_no, "text": text})
+            context.append(_match_line(line_no, text, matched))
             if context_lines == 0:
                 yield line_no, context
             else:
@@ -2215,6 +2292,20 @@ def _matching_lines(
         before.append((line_no, text))
     for match in pending:
         yield int(match["line"]), list(match["context"])
+
+
+def _match_line(line_no: int, text: str, position: int) -> dict[str, Any]:
+    """The matching line, from shortly before a match its start would not show."""
+
+    if len(text[: position + 64].encode()) <= SEARCH_EXCERPT_BYTES:
+        return {"line": line_no, "text": text}
+    start = max(0, position - 64)
+    return {
+        "line": line_no,
+        "text": text[start:],
+        "line_offset": start,
+        "line_truncated": True,
+    }
 
 
 def _encode_cursor(value: str, line: int) -> str:
@@ -2381,6 +2472,20 @@ def _utf8_prefix(value: str, maximum_bytes: int) -> str:
     if len(encoded) <= maximum_bytes:
         return value
     return encoded[:maximum_bytes].decode("utf-8", errors="ignore") + "…"
+
+
+def _json_prefix(value: str, maximum_bytes: int) -> str:
+    """The longest start of ``value`` whose JSON fits, at least one character."""
+
+    low, high = 1, min(len(value), maximum_bytes)
+    while low < high:
+        middle = (low + high + 1) // 2
+        size = len(json.dumps(value[:middle], ensure_ascii=False).encode())
+        if size <= maximum_bytes:
+            low = middle
+        else:
+            high = middle - 1
+    return value[:low]
 
 
 def _render_model_result(value: dict[str, Any]) -> str:

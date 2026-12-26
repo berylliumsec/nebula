@@ -616,6 +616,7 @@ _GATEWAY_RETRIEVAL_SCHEMAS: dict[str, dict[str, Any]] = {
         "properties": {
             "path": {"type": "string"},
             "starting_line": {"type": "integer", "minimum": 1},
+            "line_offset": {"type": "integer", "minimum": 0},
             "line_count": {"type": "integer", "minimum": 1, "maximum": 200},
         },
         "required": ["path"],
