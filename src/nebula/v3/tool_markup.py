@@ -157,6 +157,11 @@ _FENCE_RUN = re.compile(r"`{3,}")
 _AFTER_TAG = re.compile(r"[\w\"/]>")
 # A language and nothing else, as in ``Example: ```xml``.
 _FENCE_LANGUAGE = re.compile(r"[\w+-]+[ \t\r]*(?:\n|\Z)")
+# Words after a fence that are a sentence, not the options of a new block.
+_FENCE_PROSE = re.compile(
+    r"[ \t]+(?!\{)[^\s=]+(?:[ \t]+[^\s={}]+)*[ \t]*[.:!?\u2026][ \t\r]*"
+    r"|[ \t]+[A-Z][\w']*(?:[ \t]+[^\s={}]+)+[ \t\r]*"
+)
 _INTEGER = re.compile(r"^-?\d+$")
 _NUMBER = re.compile(r"^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$")
 
@@ -251,17 +256,31 @@ def _glm_start(text: str, streaming: bool, code: CodeSpans) -> int | None:
 
 
 class CodeSpans:
-    """Where code is in one text: fenced blocks and one-line code spans."""
+    """Where code is in one text: fenced blocks and one-line code spans.
 
-    def __init__(self, spans: list[tuple[int, int]], open_from: int | None) -> None:
+    ``strict`` holds the closed blocks a Markdown renderer sees. A model's
+    fences can be read in two ways; what either calls an example must not run.
+    """
+
+    def __init__(
+        self,
+        spans: list[tuple[int, int]],
+        open_from: int | None,
+        *,
+        strict: list[tuple[int, int]] | None = None,
+    ) -> None:
         self._starts = [start for start, _ in spans]
         self._ends = [end for _, end in spans]
         self._open_from = open_from
+        self._strict = strict or []
 
     def inside(self, index: int) -> bool:
-        return self.closed_around(index) or (
+        if self.closed_around(index) or (
             self._open_from is not None and self._open_from <= index
-        )
+        ):
+            return True
+        before = bisect_right(self._strict, (index, index)) - 1
+        return before >= 0 and index < self._strict[before][1]
 
     def closed_around(self, index: int) -> bool:
         """Whether ``index`` is inside code that also ends."""
@@ -284,7 +303,8 @@ class CodeFences:
 
     Three backticks that neither start a line nor pair up on theirs are prose
     or part of an argument. With only a language after them they may open a
-    block (``Example: ```xml``), which is code only if it closes.
+    block (``Example: ```xml``). It stays tentative until it closes: a block
+    that starts a line shows that those backticks were prose.
     """
 
     def __init__(self) -> None:
@@ -302,7 +322,8 @@ class CodeFences:
     def read(self, text: str, *, streaming: bool = False) -> CodeSpans:
         """Read ``text``, which starts a line, and say where its code is.
 
-        A tentative block is code while its end may still arrive.
+        A missed call costs another turn and a false one runs a command, so
+        what could be an example counts as one.
         """
 
         spans: list[tuple[int, int]] = []
@@ -351,7 +372,7 @@ class CodeFences:
                         opened = start
                 elif length < self._open[-1]:
                     continue
-                elif leads and language:
+                elif leads and (language or self._opens(text, end, line_end)):
                     if self._tentative:
                         # The earlier backticks were prose.
                         spans.extend(held)
@@ -372,8 +393,50 @@ class CodeFences:
                         self._tentative = False
         if self._tentative:
             spans.extend(held)
-        unclosed = opened if self._open else None
-        return CodeSpans(spans, None if self._tentative and not streaming else unclosed)
+        return CodeSpans(
+            spans,
+            opened if self._open else None,
+            strict=None if streaming else _rendered_blocks(text),
+        )
+
+    @staticmethod
+    def _opens(text: str, end: int, line_end: int) -> bool:
+        """Whether what follows a fence describes a block (``xml title="x"``)."""
+
+        rest = text[end:line_end]
+        return (
+            any(character.isalnum() for character in rest)
+            and not rest.startswith("<")
+            and _FENCE_PROSE.fullmatch(rest) is None
+        )
+
+
+def _rendered_blocks(text: str) -> list[tuple[int, int]]:
+    """The closed blocks of ``text`` as Markdown defines them.
+
+    Only a bare fence closes a block there, and blocks do not nest.
+    """
+
+    blocks: list[tuple[int, int]] = []
+    opened: tuple[int, int] | None = None
+    position = 0
+    while (run := _FENCE_RUN.search(text, position)) is not None:
+        line_start = text.rfind("\n", 0, run.start()) + 1
+        line_end = text.find("\n", run.end())
+        if line_end < 0:
+            line_end = len(text)
+        position = line_end
+        if _FENCE_LEAD.fullmatch(text, line_start, run.start()) is None:
+            continue
+        rest = text[run.end() : line_end]
+        length = run.end() - run.start()
+        if opened is None:
+            if "`" not in rest:
+                opened = (run.start(), length)
+        elif length >= opened[1] and not rest.strip():
+            blocks.append((opened[0], run.end()))
+            opened = None
+    return blocks
 
 
 def _line_start(text: str, index: int) -> bool:
