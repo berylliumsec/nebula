@@ -439,15 +439,20 @@ async def reconcile_dead_project(
                     raise CoordinationConflict(
                         "The orphaned stream still requires execution reconciliation"
                     )
-                await coordination._append_stream_batch(
-                    session,
-                    expected_owner,
-                    turn_id,
-                    batch_key="stream-end/" + segment,
-                    events=RuntimeChatJournal.end_events(turn_id, segment, failed=True),
-                )
+                if streamed is None:
+                    resource.detail = "The original runtime exited; the response had been deleted with its conversation."
+                else:
+                    await coordination._append_stream_batch(
+                        session,
+                        expected_owner,
+                        turn_id,
+                        batch_key="stream-end/" + segment,
+                        events=RuntimeChatJournal.end_events(
+                            turn_id, segment, failed=True
+                        ),
+                    )
+                    resource.detail = "The original runtime exited; response interruption and stream end are recorded."
                 resource.state = "closed"
-                resource.detail = "The original runtime exited; response interruption and stream end are recorded."
                 resource.updated_at_ms = now
                 closed.append(resource.id)
             admissions = list(

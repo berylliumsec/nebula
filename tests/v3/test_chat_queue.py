@@ -5,9 +5,15 @@ from tests.v3.async_test_support import (
 import asyncio
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError
 from tests.v3.test_chat import FakeProvider, _profile
 from nebula.v3.chat import ChatService, ChatCompletionRequest, ChatRuntimeSwitchRequest
-from nebula.v3.chat_queue import ChatQueueService, QueueWrite, link_queue_turn
+from nebula.v3.chat_queue import (
+    MAX_UNDISPATCHED_RETRIES,
+    ChatQueueService,
+    QueueWrite,
+    link_queue_turn,
+)
 from nebula.v3.domain import (
     Engagement,
     ChatSession,
@@ -1616,3 +1622,71 @@ async def test_failed_monitor_check_does_not_hold_the_operators_next_message(tmp
     assert not queue.paused
     assert queue.items[0]["dispatch_failed"]
     assert queue.items[-1]["status"] == "complete", queue.items
+
+
+def _lost_database():
+    return OperationalError("SELECT 1", {}, ConnectionError("server closed"))
+
+
+async def _until_settled(service):
+    for _ in range(200):
+        try:
+            await service.reconcile()
+        except OperationalError:
+            continue
+        queue = await service.get("s")
+        if queue.paused or queue.items[-1]["status"] == "complete":
+            return queue
+        await asyncio.sleep(0.02)
+    return queue
+
+
+@pytest.mark.parametrize("requeue_fails", [False, True])
+async def test_a_follow_up_survives_a_database_outage_before_its_turn(
+    tmp_path, monkeypatch, requeue_fails
+):
+    store, service, request = await setup_queue(tmp_path)
+    await enqueue(service, request)
+    requeue = service._requeue_claim
+    failures = [_lost_database()]
+    away = [_lost_database()] if requeue_fails else []
+
+    async def prepare(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return await original(*args, **kwargs)
+
+    async def claim(*args):
+        if away:
+            raise away.pop()
+        return await requeue(*args)
+
+    original = service.chat.prepare_async
+    monkeypatch.setattr(service.chat, "prepare_async", prepare)
+    monkeypatch.setattr(service, "_requeue_claim", claim)
+
+    queue = await _until_settled(service)
+
+    assert not failures and not away
+    assert not queue.paused and queue.items[-1]["status"] == "complete", queue.items
+    turns = await store.list_entities(ChatTurn, engagement_id="p")
+    assert len(turns) == 1
+
+
+async def test_a_follow_up_that_never_reaches_the_database_goes_to_review(
+    tmp_path, monkeypatch
+):
+    store, service, request = await setup_queue(tmp_path)
+    await enqueue(service, request)
+    attempts = []
+
+    async def prepare(*args, **kwargs):
+        attempts.append(1)
+        raise _lost_database()
+
+    monkeypatch.setattr(service.chat, "prepare_async", prepare)
+
+    queue = await _until_settled(service)
+
+    assert queue.paused and queue.items[0]["status"] == "needs_review"
+    assert len(attempts) == MAX_UNDISPATCHED_RETRIES + 1

@@ -22,7 +22,7 @@ from .harnesses import (
 )
 from .chat_turn_headers import latest_turn_header, turn_header
 from .conditional_reads import conditional, content_etag, revision_etag
-from .database import EntityRow
+from .database import EntityRow, transient_database_error
 from .domain import (
     ChatAgentMessage,
     ChatAgentMessageStatus,
@@ -59,6 +59,8 @@ SAFETY_POLL_SECONDS = 30.0
 # Lets one burst of writes (a claim, then its linked turn) share one pass.
 WAKE_COALESCE_SECONDS = 0.05
 FAILURE_RETRY_MAX_SECONDS = 5.0
+# A follow-up whose dispatch keeps losing a readable database goes to review.
+MAX_UNDISPATCHED_RETRIES = 5
 # A sent follow-up whose response waits on one of these rests until it changes.
 RESTING_TURNS = {"waiting_approval", "waiting_callback"}
 
@@ -369,6 +371,8 @@ class ChatQueueService:
         # row outside this set has no owner: its failure review lost a revision
         # race, or Core restarted mid-dispatch.
         self._inflight = set()
+        # Item id -> dispatches of it that lost the database before its turn.
+        self._undispatched = {}
         # Queue id -> revision at which ``step`` found nothing to act on.
         self._dormant = {}
         # Queue id -> (revision, session id) whose open work waits only for a
@@ -743,6 +747,20 @@ class ChatQueueService:
             ):  # diagnostic-expected: reread the queue and retry the requeue
                 continue
 
+    async def _requeue_undispatched(self, queue_id, item_id) -> bool:
+        """Queue a claim again whose dispatch lost the database.
+
+        The turn and its link are one transaction, so an item that is still
+        claiming has no response. False leaves the item to the caller.
+        """
+        if self._undispatched.get(item_id, 0) > MAX_UNDISPATCHED_RETRIES:
+            return False
+        await self._requeue_claim(queue_id, item_id)
+        current = await self.store.get(ChatQueue, queue_id)
+        return any(
+            row["id"] == item_id and row["status"] in EDITABLE for row in current.items
+        )
+
     async def _session_busy(self, session_id, seen):
         """True when a response the drainer did not start now occupies the session."""
         current = await self.latest_turn(session_id)
@@ -785,7 +803,15 @@ class ChatQueueService:
             "A queued follow-up could not be dispatched",
             exc,
             stage="queue",
+            operation_failed=True,
         )
+        if transient_database_error(exc):
+            # While the database is still away this raises; ``step`` then
+            # returns the claim to the queue once it can be read again.
+            self._undispatched[item_id] = self._undispatched.get(item_id, 0) + 1
+            if await self._requeue_undispatched(queue_id, item_id):
+                return
+        self._undispatched.pop(item_id, None)
         current = await self.store.get(ChatQueue, queue_id)
         # Harness errors are written for the operator; others stay in diagnostics.
         reason = str(exc).strip().rstrip(".")[:500]
@@ -871,6 +897,12 @@ class ChatQueueService:
         if sending:
             if sending["status"] == "claiming":
                 if sending["id"] not in self._inflight:
+                    if sending[
+                        "id"
+                    ] in self._undispatched and await self._requeue_undispatched(
+                        queue.id, sending["id"]
+                    ):
+                        return
                     (
                         await self.review(
                             queue,
@@ -881,6 +913,7 @@ class ChatQueueService:
                         )
                     )
                 return
+            self._undispatched.pop(sending["id"], None)
             turn = await self.turn(queue.session_id, sending["turn_id"])
             if turn.status in TERMINAL:
                 if turn.status not in {"complete", "cancelled"}:

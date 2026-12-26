@@ -1147,6 +1147,23 @@ async def test_missing_death_or_expiry_proof_never_mutates_work(orphan, proof):
         assert (await sql.get(ProviderTurnQueueRow, value.turn.id)).state == "running"
 
 
+async def test_a_stream_of_a_deleted_response_does_not_hold_recovery(orphan):
+    value = orphan
+    await value.store.delete(ChatTurn, value.turn.id)
+    await value.expire()
+
+    await value.reconcile()
+
+    async with value.coordinator.database.session() as sql:
+        streams = list(await sql.scalars(select(RuntimeResourceRow)))
+        assert streams and {row.state for row in streams} == {"closed"}
+        assert await sql.scalar(
+            select(DeploymentReceiptRow.id).where(
+                DeploymentReceiptRow.action == "project.orphans_reconciled"
+            )
+        )
+
+
 async def test_invalid_stream_identity_rolls_back_interruption_and_receipt(orphan):
     value = orphan
     await value.expire()

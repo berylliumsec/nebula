@@ -20,6 +20,7 @@ from nebula.v3.database import (
     SchemaVersionRow,
 )
 from nebula.v3.domain import (
+    ChatGoal,
     AgentRun,
     Asset,
     BrowserAutomationLease,
@@ -1000,3 +1001,25 @@ async def test_list_entities_can_page_newest_first(store):
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+async def test_an_archived_project_with_a_running_goal_is_not_deleted(tmp_path, status):
+    store = NebulaStore(tmp_path / "goal.db")
+    project = await store.create(Engagement(id="p", name="Project", status="archived"))
+    await store.create(
+        ChatGoal(
+            engagement_id="p",
+            session_id="s",
+            objective="Keep going",
+            completion_criteria=["Done"],
+            status=status,
+        )
+    )
+    if status == "running":
+        with pytest.raises(ConflictError, match="unfinished chat goals"):
+            await store.delete_archived_engagement(
+                "p", expected_revision=project.revision
+            )
+    else:
+        await store.delete_archived_engagement("p", expected_revision=project.revision)
