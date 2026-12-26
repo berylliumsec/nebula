@@ -4479,12 +4479,15 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
       setHasOlderHistory(recent.hasOlder);
       const replacedHistory = recent.replaced;
       const activeHistory = recent.active;
-      const savedMessages = activeHistory.map(persistedMessage);
-      const recoveredHistory = savedMessages.some(message => message.role === "user" && message.harnessTurnId)
-        ? await recoverHarnessHistory(savedMessages, turnId => api.getHarnessTurn(turnId, loadController.signal))
-        : savedMessages;
+      const readable = async (history: PersistedChatMessage[]) => {
+        const savedMessages = history.map(persistedMessage);
+        return savedMessages.some(message => message.role === "user" && message.harnessTurnId)
+          ? recoverHarnessHistory(savedMessages, turnId => api.getHarnessTurn(turnId, loadController.signal))
+          : savedMessages;
+      };
+      const recoveredHistory = await readable(activeHistory);
       if (!selectionIsCurrent()) return;
-      const restoredToolCards: ToolLifecycleCard[] = activeHistory.flatMap((message) => message.role === "assistant"
+      const savedToolCards = (history: PersistedChatMessage[]): ToolLifecycleCard[] => history.flatMap((message) => message.role === "assistant"
         ? (message.toolResults ?? []).map((result) => ({
             assistantId: message.id,
             toolCallId: result.toolCallId,
@@ -4498,6 +4501,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
             receipt: result.receipt,
           }))
         : []);
+      const restoredToolCards = savedToolCards(activeHistory);
       if (measureSwitch) {
         chatSwitchMeasuresRef.current.push({
           generation: selectionGeneration,
@@ -4529,6 +4533,28 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         throw pendingResult.error;
       }
       const pendingTurn = pendingResult.turn;
+      // A turn that settled between the two reads is in neither: the history
+      // still ends with its question, and no pending turn is left to follow.
+      // Read once more and add its answer.
+      const question = activeHistory.at(-1);
+      if (!pendingTurn && question?.role === "user") {
+        const settled = (await readRecentChatHistory(api, id, loadController.signal)).active;
+        if (!selectionIsCurrent()) return;
+        const later = settled.slice(settled.findIndex((message) => message.id === question.id) + 1);
+        const nextQuestion = later.findIndex((message) => message.role === "user");
+        const saved = nextQuestion < 0 ? later : later.slice(0, nextQuestion);
+        if (saved.length && later.length < settled.length) {
+          const answer = await readable(saved);
+          if (!selectionIsCurrent()) return;
+          // Anything sent during this read stays, below the answer.
+          setMessages((current) => {
+            const at = current.findIndex((message) => message.id === question.id);
+            const added = answer.filter((message) => !current.some((item) => item.id === message.id));
+            return at < 0 || !added.length ? current : [...current.slice(0, at + 1), ...added, ...current.slice(at + 1)];
+          });
+          setToolCards((current) => [...savedToolCards(saved), ...current]);
+        }
+      }
       // Restore the exact durable request, independently of the workspace catalog cache.
       // useSessionState owns the authoritative snapshot. Avoid issuing a second
       // state read here; the durable turn already carries the approval identity

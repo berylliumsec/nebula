@@ -768,3 +768,24 @@ it("a side chat neither shows nor uses up the main chat's context pack", async (
   expect(sent("POST chat/completions")[0].body).toMatchObject({ session_id: "s4" });
   expect(document.querySelectorAll(".chat-context-pack")).toHaveLength(1);
 }, 30_000);
+
+it("shows an answer saved between the history read and an empty pending turn", async () => {
+  let reads = 0;
+  replies["GET chat/sessions/s2/messages"] = () => ++reads === 1 ? [saved("s2")]
+    : [saved("s2"), { ...saved("s2", "assistant", "Answer saved in between"), id: "a-s2", sequence: 2 }];
+  await open();
+  await pick("Beta");
+  expect(await screen.findByText("Answer saved in between")).toBeVisible();
+  expect(transcript().match(/Saved in s2/g)).toHaveLength(1);
+  await settle(300);
+  expect(reads).toBe(2);
+});
+
+it("reads the history once when it already ends with an answer", async () => {
+  replies["GET chat/sessions/s2/messages"] = () => [saved("s2"), { ...saved("s2", "assistant", "Answer already saved"), id: "a-s2", sequence: 2 }];
+  await open();
+  await pick("Beta");
+  await settle(300);
+  expect(transcript()).toContain("Answer already saved");
+  expect(sent("GET chat/sessions/s2/messages")).toHaveLength(1);
+});
