@@ -2404,7 +2404,7 @@ def host_status_snapshot(
 
 
 class DeadOwnerRecoveryPending(RuntimeError):
-    """The exact accepted dead owner has moved but recovery is not verified yet."""
+    """A project moved past an owner whose recovery Core has not verified yet."""
 
 
 def _exact_uuid(value: Any) -> bool:
@@ -2627,22 +2627,38 @@ def require_preserved_workers(
     verified are accepted; anything else is refused.
     """
     # Core starts workers only on its execution target. It is still the old
-    # release here: the target moves to the new one after the host swap.
-    admitting = {admitted_version, after.get("target_execution_version")} - {None}
+    # release here: the target moves to the new one after the host swap. A
+    # journal written before the target was recorded has nothing to compare.
+    target = after.get("target_execution_version")
+    admitting = {admitted_version} - {None}
+    if target is not None and target == before.get("target_execution_version", target):
+        admitting.add(target)
     kept_owner_versions: set[str | None] = set()
 
     def admitted_or_retired(
         project_id: str, before_fence: int, current: dict[str, Any]
     ) -> bool:
-        """Whether a project nobody owned at ``before_fence`` got here by itself."""
+        """Whether a project nobody owned at ``before_fence`` got here by itself.
+
+        Every claim raises the fence by one, so each fence in between was an
+        owner of its own that must have retired while idle.
+        """
+        fence = current["fencing_token"]
         if current["runtime_id"] is None:
-            return current["fencing_token"] == before_fence or (
-                current["fencing_token"] > before_fence
-                and recorded_idle_retirement(project_id, current["fencing_token"])
+            return fence >= before_fence and all(
+                recorded_idle_retirement(project_id, passed)
+                for passed in range(fence, before_fence, -1)
             )
-        return (
-            current["fencing_token"] > before_fence
-            and current["runtime_version"] in admitting
+        if fence <= before_fence or current["runtime_version"] not in admitting:
+            return False
+        if all(
+            recorded_idle_retirement(project_id, passed)
+            for passed in range(fence - 1, before_fence, -1)
+        ) or verified_core_recovery(project_id, current):
+            return True
+        # An owner in between died. Core may still be verifying its recovery.
+        raise DeadOwnerRecoveryPending(
+            f"Recovery of an owner lost during the host restart is not verified for project {project_id}"
         )
 
     previous_projects = before["projects"]
@@ -2691,13 +2707,11 @@ def require_preserved_workers(
                 # already resident (or the admitted) version and verified it.
                 kept_owner_versions.add(previous["runtime_version"])
                 continue
-            if admitted_or_retired(
-                project_id, previous["fencing_token"], current
-            ) and recorded_idle_retirement(
+            if recorded_idle_retirement(
                 project_id,
                 previous["fencing_token"],
                 runtime_id=previous["runtime_id"],
-            ):
+            ) and admitted_or_retired(project_id, previous["fencing_token"], current):
                 # The recorded owner retired while idle. The project is now
                 # unowned, or was opened again on Core's execution target.
                 continue

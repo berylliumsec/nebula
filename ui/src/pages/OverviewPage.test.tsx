@@ -108,6 +108,10 @@ describe("project overview mission activity", () => {
       expect(steps()).toEqual(["complete", "failed", "complete", "running", "queued"]);
       recorded.status = "complete";
       expect(steps()).toEqual(["complete", "failed", "complete", "complete", "complete"]);
+      for (const status of ["failed", "cancelled"]) {
+        recorded.status = status;
+        expect(steps()).toEqual(["complete", "failed", "complete", "stopped", "stopped"]);
+      }
     } finally { recorded.kinds = undefined; recorded.status = "complete"; }
   });
 

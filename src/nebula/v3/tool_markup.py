@@ -55,9 +55,10 @@ A string value is kept exactly as written; an integer, number, boolean,
 array or object only where the schema declares that type. A parameter the
 schema does not declare makes the call unreadable unless the schema allows
 additional properties. Prose may mention these tags, so a frame counts only
-outside a fenced code block, when it names an offered tool and, for bare
-parameters and elements, carries at least one argument the tool's schema
-declares. Such a frame whose arguments do not fit the schema becomes a call
+outside a fenced code block (for bare parameters and elements also outside
+``~~~`` blocks, inline code, ``<pre>``, ``<code>`` and HTML comments), when it
+names an offered tool and, for bare parameters and elements, carries at least
+one argument the tool's schema declares. Such a frame whose arguments do not fit the schema becomes a call
 with ``invalid_reason`` and no arguments: it never runs, and the model is told
 why and re-issues it. Without the request's tools, :func:`frame_start` still
 finds the first two shapes, so a frame Core could not read is quarantined;
@@ -162,6 +163,17 @@ _FENCE_PROSE = re.compile(
     r"[ \t]+(?!\{)[^\s=]+(?:[ \t]+[^\s={}]+)*[ \t]*[.:!?\u2026][ \t\r]*"
     r"|[ \t]+[A-Z][\w']*(?:[ \t]+[^\s={}]+)+[ \t\r]*"
 )
+# What opens or closes a quotation other than a backtick block, and the blank
+# lines that end a paragraph.
+_QUOTE_TOKEN = re.compile(
+    rf"^{_FENCE_LEAD.pattern}(?P<tilde>~{{3,}})(?P<info>[^\n]*)"
+    r"|(?P<ticks>`+)"
+    r"|(?P<comment><!--)|(?P<uncomment>-->)"
+    r"|<(?P<close>/?)(?P<tag>pre|code)(?:\s[^<>\n]{0,200})?>"
+    r"|(?P<blank>^[ \t\r]*\n)",
+    re.MULTILINE | re.IGNORECASE,
+)
+_LINE_END = re.compile(r"[ \t\r]*(?:\n|\Z)")
 _INTEGER = re.compile(r"^-?\d+$")
 _NUMBER = re.compile(r"^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$")
 
@@ -260,6 +272,7 @@ class CodeSpans:
 
     ``strict`` holds the closed blocks a Markdown renderer sees. A model's
     fences can be read in two ways; what either calls an example must not run.
+    ``quoted`` holds what is shown as text in any other way.
     """
 
     def __init__(
@@ -268,19 +281,25 @@ class CodeSpans:
         open_from: int | None,
         *,
         strict: list[tuple[int, int]] | None = None,
+        quoted: list[tuple[int, int]] | None = None,
     ) -> None:
         self._starts = [start for start, _ in spans]
         self._ends = [end for _, end in spans]
         self._open_from = open_from
         self._strict = strict or []
+        self._quoted = quoted or []
 
     def inside(self, index: int) -> bool:
         if self.closed_around(index) or (
             self._open_from is not None and self._open_from <= index
         ):
             return True
-        before = bisect_right(self._strict, (index, index)) - 1
-        return before >= 0 and index < self._strict[before][1]
+        return _within(self._strict, index)
+
+    def shown(self, index: int) -> bool:
+        """Whether ``index`` is inside code or quoted in another way."""
+
+        return self.inside(index) or _within(self._quoted, index)
 
     def closed_around(self, index: int) -> bool:
         """Whether ``index`` is inside code that also ends."""
@@ -298,6 +317,14 @@ class CodeSpans:
         return self.inside(index) if streaming else self.closed_around(index)
 
 
+def _within(spans: list[tuple[int, int]], index: int) -> bool:
+    before = bisect_right(spans, (index, index)) - 1
+    # A span that starts here is sorted after ``(index, index)``.
+    if before + 1 < len(spans) and spans[before + 1][0] == index:
+        before += 1
+    return before >= 0 and spans[before][0] <= index < spans[before][1]
+
+
 class CodeFences:
     """The code blocks still open after the lines read so far.
 
@@ -312,18 +339,25 @@ class CodeFences:
         # can hold blocks whose fences are as long as its own.
         self._open: list[int] = []
         self._tentative = False
+        # What else is open: "~", "`" (with its length), "pre", "code", "<!--".
+        self._quote = ""
+        self._quote_length = 0
 
     def copy(self) -> CodeFences:
         copied = CodeFences()
         copied._open = list(self._open)
         copied._tentative = self._tentative
+        copied._quote, copied._quote_length = self._quote, self._quote_length
         return copied
 
-    def read(self, text: str, *, streaming: bool = False) -> CodeSpans:
+    def read(
+        self, text: str, *, streaming: bool = False, quotes: bool = True
+    ) -> CodeSpans:
         """Read ``text``, which starts a line, and say where its code is.
 
-        A missed call costs another turn and a false one runs a command, so
-        what could be an example counts as one.
+        What could be an example counts as one. A missed call stays in the
+        answer, where the operator sees that it did not run; a false one runs
+        a command nobody asked for.
         """
 
         spans: list[tuple[int, int]] = []
@@ -374,8 +408,10 @@ class CodeFences:
                     continue
                 elif leads and (language or self._opens(text, end, line_end)):
                     if self._tentative:
-                        # The earlier backticks were prose.
-                        spans.extend(held)
+                        # The earlier backticks were prose, or a block whose
+                        # end had words after it: what follows them may be an
+                        # example.
+                        spans.append((opened, start))
                         held = []
                         self._open = []
                         self._tentative = False
@@ -393,11 +429,76 @@ class CodeFences:
                         self._tentative = False
         if self._tentative:
             spans.extend(held)
+        open_from = opened if self._open else None
         return CodeSpans(
             spans,
-            opened if self._open else None,
+            open_from,
             strict=None if streaming else _rendered_blocks(text),
+            quoted=self._quotes(text, CodeSpans(spans, open_from)) if quotes else None,
         )
+
+    def _quotes(self, text: str, code: CodeSpans) -> list[tuple[int, int]]:
+        """What ``text`` shows as text outside backtick blocks.
+
+        Only what comes before a place decides about it, so an answer reads
+        the same while it streams: an inline code span that never closes
+        lasts until its paragraph ends.
+        """
+
+        quoted: list[tuple[int, int]] = []
+        opened = 0
+        for token in _QUOTE_TOKEN.finditer(text):
+            start = token.start("tilde") if token["tilde"] else token.start()
+            if code.inside(start):
+                # A block ends the paragraph before it.
+                closes = self._quote in {"`", "code"}
+            elif self._quote == "~":
+                closes = (
+                    token["tilde"] is not None
+                    and len(token["tilde"]) >= self._quote_length
+                    and not token["info"].strip()
+                )
+            elif self._quote == "<!--":
+                closes = token["uncomment"] is not None
+            elif self._quote == "pre":
+                closes = bool(token["close"]) and token["tag"].lower() == "pre"
+            elif self._quote:
+                closes = (
+                    token["blank"] is not None
+                    or token["tilde"] is not None
+                    or (
+                        len(token["ticks"] or "") == self._quote_length
+                        if self._quote == "`"
+                        else bool(token["close"]) and token["tag"].lower() == "code"
+                    )
+                )
+            else:
+                closes = False
+            if closes:
+                quoted.append((opened, start))
+                closed, self._quote = self._quote, ""
+                # A ``~~~`` line ends a paragraph and opens a block of its own.
+                if token["tilde"] is None or closed == "~":
+                    continue
+            if self._quote or code.inside(start):
+                continue
+            if token["tilde"]:
+                self._quote, self._quote_length = "~", len(token["tilde"])
+            elif token["ticks"]:
+                length = len(token["ticks"])
+                if text[start - 1 : start] == "\\":
+                    length -= 1
+                # Three or more open a span only as in "Write: ```".
+                if length in {1, 2} or (length and _LINE_END.match(text, token.end())):
+                    self._quote, self._quote_length = "`", length
+            elif token["comment"]:
+                self._quote = "<!--"
+            elif token["tag"] and not token["close"]:
+                self._quote = token["tag"].lower()
+            opened = token.end()
+        if self._quote:
+            quoted.append((opened, len(text) + 1))
+        return quoted
 
     @staticmethod
     def _opens(text: str, end: int, line_end: int) -> bool:
@@ -454,7 +555,7 @@ def _parameter_start(text: str, code: CodeSpans) -> int | None:
         return None
     for match in _PARAMETER_TAG.finditer(text):
         start = match.start()
-        if code.inside(start):
+        if code.shown(start):
             continue
         if match.group("key") == _PARAMETER_TOOL_NAME or _line_start(text, start):
             return start
@@ -934,18 +1035,26 @@ def _recover_frames(
     frames: re.Pattern[str],
     parse: Callable[[re.Match[str], bool], list[MarkupCall] | None],
     budget: int,
+    *,
+    tag: bool,
 ) -> tuple[list[MarkupCall], str, int]:
-    """Read each frame, given whether it is inside code once calls are taken out."""
+    """Read each frame, given whether it is an example once calls are taken out.
+
+    For a protocol ``tag`` only a fenced block shows one.
+    """
 
     calls: list[MarkupCall] = []
     pieces: list[str] = []
     unparsed = 0
     cursor = 0
     removed = 0
-    code = CodeFences().read(text)
+    code = CodeFences().read(text, quotes=not tag)
     for frame in frames.finditer(text):
         parsed = (
-            parse(frame, code.inside(frame.start() - removed))
+            parse(
+                frame,
+                (code.inside if tag else code.shown)(frame.start() - removed),
+            )
             if len(frame.group(0)) <= dsml.MAX_FRAME_CHARACTERS
             else None
         )
@@ -961,7 +1070,7 @@ def _recover_frames(
         cursor = frame.end()
         # Backticks in a call's arguments are not the reply's own.
         removed += len(frame.group(0))
-        code = CodeFences().read("".join([*pieces, text[cursor:]]))
+        code = CodeFences().read("".join([*pieces, text[cursor:]]), quotes=not tag)
     pieces.append(text[cursor:])
     return calls, "".join(pieces), unparsed
 
@@ -1017,7 +1126,11 @@ def _recover(
         if marker not in remaining:
             continue
         recovered, rest, missed = _recover_frames(
-            remaining, frames, parse, dsml.MAX_CALLS_PER_MESSAGE - len(calls)
+            remaining,
+            frames,
+            parse,
+            dsml.MAX_CALLS_PER_MESSAGE - len(calls),
+            tag=marker not in {"<parameter", "<"},
         )
         calls.extend(recovered)
         unparsed += missed

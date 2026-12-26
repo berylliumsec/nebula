@@ -27,8 +27,8 @@ type EventStepState = "complete" | "running" | "waiting" | "failed" | "stopped" 
 
 const noRunnableLanguages = new Set<ExecutionLanguage>();
 
-/** The step an event reports; `ended` is true once its mission has finished, when no step is still under way. */
-function eventStepState(event: RunEvent, ended: boolean): EventStepState {
+/** The step an event reports. Once its mission has ended no step is still under way: `ended` says how those count. */
+function eventStepState(event: RunEvent, ended: "complete" | "stopped" | undefined): EventStepState {
   const raw = missionEventStatus(event.kind, event.payload);
   if (raw === "blocked") return "failed";
   if (event.kind === "run.stop_requested") return "stopped";
@@ -36,9 +36,9 @@ function eventStepState(event: RunEvent, ended: boolean): EventStepState {
     case "complete": return "complete";
     case "failed": return "failed";
     case "cancelled": return "stopped";
-    case "attention": return ended ? "complete" : "waiting";
-    case "queued": return ended ? "complete" : "queued";
-    default: return ended ? "complete" : "running";
+    case "attention": return ended ?? "waiting";
+    case "queued": return ended ?? "queued";
+    default: return ended ?? "running";
   }
 }
 
@@ -93,7 +93,7 @@ export function OverviewPage() {
   const completedTasks = run?.completedTasks ?? 0;
   const totalTasks = run?.totalTasks ?? 0;
   const progress = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
-  const missionEnded = ["complete", "failed", "cancelled"].includes(run?.status ?? "");
+  const missionEnded = run?.status === "complete" ? "complete" : run?.status === "failed" || run?.status === "cancelled" ? "stopped" : undefined;
   const missionTitle = run?.title;
   const missionStatus = run?.status.replace("_", " ");
   const priorityFinding = findings.find((finding) => finding.severity === "critical") ?? findings[0];
