@@ -11,7 +11,7 @@ from datetime import timedelta
 
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 
-from nebula.v3 import butler_oversight
+from nebula.v3 import butler_authority, butler_oversight
 from nebula.v3.butler_authority import AuthorityWrite, ButlerAuthorityService
 from nebula.v3.butler_oversight import (
     GoalAttentionReport,
@@ -27,6 +27,7 @@ from nebula.v3.chat_goals import ChatGoalService, GoalCreate, GoalUpdate, GoalWr
 from nebula.v3.domain import (
     ButlerAction,
     ButlerAuthorityPolicy,
+    ButlerDecision,
     ButlerProjectState,
     ChatGoal,
     ChatGoalStatus,
@@ -39,7 +40,7 @@ from nebula.v3.domain import (
     ProviderProfile,
     utc_now,
 )
-from nebula.v3.storage import NebulaStore
+from nebula.v3.storage import ConflictError, NebulaStore
 from tests.v3.test_control_assistant_work import _app
 
 
@@ -931,6 +932,97 @@ async def test_oversight_worker_delivers_granted_steer_plan_reassessment_to_pare
     assert len(delivered) == 1
     assert delivered[0][1]["session_id"] == main.id
     assert "compare the current plan" in delivered[0][1]["text"]
+
+
+@pytest.mark.parametrize("cause", ["deleted_chat", "mismatched_source"])
+async def test_unusable_decision_does_not_stop_the_projects_oversight(
+    tmp_path, monkeypatch, cause
+):
+    store, app, project, main, goal, _, worker = await _setup(tmp_path)
+    authority = app.state.butler_authority
+    await authority.write(
+        project.id, AuthorityWrite(authority="steer", expected_revision=0)
+    )
+    await _plan_change(store, goal)
+    decision = await _review(store, project, worker, "steer", why_now=STEER_REASON)
+    skipped = []
+    monkeypatch.setattr(
+        butler_authority,
+        "record_caught_exception",
+        lambda _feature, event_code, *_args, **_kwargs: skipped.append(event_code),
+        raising=False,
+    )
+    if cause == "deleted_chat":
+        deleted = await TestClient(app).delete(
+            f"/api/v1/chat-sessions/{main.id}",
+            headers={"Authorization": "Bearer test-token"},
+        )
+        assert deleted.status_code in {200, 204}, deleted.text
+        assert await worker.replay_project(project.id)
+    else:
+        await store.update(
+            ButlerDecision,
+            decision.id,
+            {"source_event_id": "another-event"},
+            expected_revision=decision.revision,
+        )
+
+    await authority.process_project(project.id, worker.worker_id)
+
+    state = await store.find_entity(ButlerProjectState, "engagement_id", project.id)
+    [event] = await store.replay_operation_events(
+        project_stream_id(project.id),
+        after_sequence=0,
+        event_types=["butler.decision_recorded"],
+        limit=10,
+    )
+    assert state.last_action_event_sequence == event.sequence
+    assert skipped == ["butler.authority.decision_skipped"]
+    assert await store.count(ButlerAction) == 0
+
+
+@pytest.mark.parametrize("error", ["database", "conflict"])
+async def test_temporary_failure_retries_the_decision_and_not_the_later_steps(
+    tmp_path, monkeypatch, error
+):
+    from sqlalchemy.exc import OperationalError
+
+    store, app, project, _, goal, _, worker = await _setup(tmp_path)
+    _capture_immediate_guidance(app)
+    authority = app.state.butler_authority
+    await authority.write(
+        project.id, AuthorityWrite(authority="steer", expected_revision=0)
+    )
+    await _plan_change(store, goal)
+    await _review(store, project, worker, "steer", why_now=STEER_REASON)
+    propose = authority._proposal
+    recovered = asyncio.Event()
+
+    async def unavailable(*_args):
+        if error == "conflict":
+            raise ConflictError("the project worker is closing")
+        raise OperationalError("SELECT 1", {}, Exception("connection closed"))
+
+    async def recover(*_args):
+        recovered.set()
+
+    monkeypatch.setattr(authority, "_proposal", unavailable)
+    monkeypatch.setattr(worker.recovery_service, "process_project", recover)
+    monkeypatch.setattr(worker, "_schedule_review", lambda _project_id: None)
+    monkeypatch.setattr(worker, "_schedule_improvements", lambda _project_id: None)
+    worker._signals[project.id] = asyncio.Event()
+    loop = asyncio.create_task(worker._run_project(project.id))
+    try:
+        await asyncio.wait_for(recovered.wait(), timeout=10)
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+    assert await store.count(ButlerAction) == 0
+
+    monkeypatch.setattr(authority, "_proposal", propose)
+    await authority.process_project(project.id, worker.worker_id)
+    [action] = await store.list_entities(ButlerAction)
+    assert action.status == "dispatched"
 
 
 pytestmark = pytest.mark.anyio

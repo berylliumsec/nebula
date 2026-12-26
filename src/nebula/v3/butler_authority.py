@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import Field, model_validator
 
 from .stored_entities import decode_stored
+from .diagnostics import record_caught_exception
 from .butler_oversight import (
     ButlerEventPayload,
     ButlerEvidenceRef,
@@ -59,6 +60,14 @@ SUPPORTED_ACTIONS = (
     "force_one_task_plan",
     "investigate_and_repair",
 )
+
+
+class UnusableDecision(ConflictError):
+    """A saved decision or its event can never authorize an action.
+
+    Both are written once, so a mismatch between them is permanent, unlike a
+    revision conflict or a closing worker.
+    """
 
 
 def policy_id(project_id: str) -> str:
@@ -272,13 +281,13 @@ class ButlerAuthorityService:
             limit=1,
         )
         if len(events) != 1 or events[0].id != decision.source_event_id:
-            raise ConflictError("Butler decision source event is unavailable")
+            raise UnusableDecision("Butler decision source event is unavailable")
         event = events[0]
         if (
             event.engagement_id != project_id
             or event.event_type != decision.source_event_type
         ):
-            raise ConflictError(
+            raise UnusableDecision(
                 "Butler decision source event does not match its project"
             )
         payload = ButlerEventPayload.model_validate(event.payload)
@@ -289,7 +298,7 @@ class ButlerAuthorityService:
             or payload.actor_role != decision.actor_role
             or payload.verification_state != decision.source_verification_state
         ):
-            raise ConflictError("Butler decision source does not match its goal")
+            raise UnusableDecision("Butler decision source does not match its goal")
         return event
 
     async def _proposal(
@@ -424,6 +433,22 @@ class ButlerAuthorityService:
             ),
         )
 
+    async def _event_decision(
+        self, project_id: str, event: OperationEvent
+    ) -> ButlerDecision:
+        payload = ButlerEventPayload.model_validate(event.payload)
+        refs = [ref for ref in payload.evidence_refs if ref.kind == "decision"]
+        if (
+            event.engagement_id != project_id
+            or payload.project_id != project_id
+            or len(refs) != 1
+        ):
+            raise UnusableDecision("invalid Butler decision event")
+        decision = await self.store.get(ButlerDecision, refs[0].id)
+        if decision.engagement_id != project_id:
+            raise UnusableDecision("Butler decision belongs to another project")
+        return decision
+
     async def plan_next(self, project_id: str, worker_id: str) -> bool:
         state = await self.store.find_entity(
             ButlerProjectState, "engagement_id", project_id
@@ -444,21 +469,24 @@ class ButlerAuthorityService:
         if not events:
             return False
         event = events[0]
-        payload = ButlerEventPayload.model_validate(event.payload)
-        refs = [ref for ref in payload.evidence_refs if ref.kind == "decision"]
-        if (
-            event.engagement_id != project_id
-            or payload.project_id != project_id
-            or len(refs) != 1
-        ):
-            raise ConflictError("invalid Butler decision event")
-        decision = await self.store.get(ButlerDecision, refs[0].id)
-        if decision.engagement_id != project_id:
-            raise ConflictError("Butler decision belongs to another project")
         policy = await self.store.find_entity(
             ButlerAuthorityPolicy, "engagement_id", project_id
         )
-        proposal = await self._proposal(project_id, decision, policy)
+        try:
+            decision = await self._event_decision(project_id, event)
+            proposal = await self._proposal(project_id, decision, policy)
+        except (NotFoundError, UnusableDecision) as exc:
+            # Its goal, chat or decision was deleted, or it never matched. No
+            # later pass can use it, so the cursor moves past it.
+            record_caught_exception(
+                "butler",
+                "butler.authority.decision_skipped",
+                "A Butler decision can no longer be acted on and was skipped.",
+                exc,
+                stage="authority",
+                metadata={"event_id": event.id},
+            )
+            proposal = None
         async with self.store.transaction(immediate=True) as transaction:
             current = await _entity(
                 transaction, ButlerProjectState, project_state_id(project_id)

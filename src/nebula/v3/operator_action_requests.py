@@ -53,7 +53,7 @@ from pydantic import Field, field_validator, model_validator
 from sqlalchemy import and_, func, select
 from sqlalchemy.orm import aliased
 
-from .database import EntityRow
+from .database import DatabaseBusyError, EntityRow, transient_database_error
 from .diagnostics import record_caught_exception
 from .domain import (
     ButlerIncident,
@@ -101,6 +101,9 @@ GLOBAL_CHECK_SIGNAL = "butler.global_periodic_check"
 INCIDENT_SOURCE = "operator_action"
 WORK_ACTOR = "butler"
 DESCRIPTION_LIMIT = 20_000
+# Room a new request's block leaves for what closing it adds: who closed it,
+# when, and the resume outcome.
+CLOSING_RESERVE = 1_000
 BOARD_LIMIT = 100
 
 OperatorAction = Literal[
@@ -405,11 +408,43 @@ def request_title(record: OperatorActionRecord) -> str:
     ]
 
 
+def _payload_block(record: OperatorActionRecord) -> str:
+    # Unescaped: ``\u`` escapes make non-Latin text six times longer.
+    payload = json.dumps(
+        record.model_dump(mode="json"), indent=1, sort_keys=True, ensure_ascii=False
+    )
+    return f"```{PAYLOAD_FENCE}\n{payload}\n```"
+
+
+def _fitting_block(record: OperatorActionRecord) -> str:
+    """The whole block, without its later evidence when that does not fit.
+
+    The Work item's updates keep the closing evidence. A cut block would no
+    longer parse, and the request would lose its goal.
+    """
+
+    shorter: tuple[dict[str, Any], ...] = (
+        {},
+        {"last_check": None},
+        {"last_check": None, "closing_evidence": []},
+    )
+    for changes in shorter:
+        block = _payload_block(record.model_copy(update=changes))
+        if len(block) <= DESCRIPTION_LIMIT:
+            return block
+    raise ValueError(_TOO_LONG)
+
+
+_TOO_LONG = (
+    "the request is too long to save; shorten its reason, evidence, "
+    "verification or check params"
+)
+
+
 def render_description(record: OperatorActionRecord) -> str:
     """The readable summary plus the authoritative JSON block."""
 
-    payload = json.dumps(record.model_dump(mode="json"), indent=1, sort_keys=True)
-    block = f"```{PAYLOAD_FENCE}\n{payload}\n```"
+    block = _fitting_block(record)
     head = [
         record.reason,
         "",
@@ -452,7 +487,8 @@ def render_description(record: OperatorActionRecord) -> str:
     if len(full) <= DESCRIPTION_LIMIT:
         return full
     # The JSON block is authoritative; the readable part gives way.
-    return f"{record.reason}\n\n{block}"[:DESCRIPTION_LIMIT]
+    room = DESCRIPTION_LIMIT - len(block) - 2
+    return f"{record.reason[:room]}\n\n{block}" if room > 0 else block
 
 
 def parse_record(description: str) -> OperatorActionRecord | None:
@@ -1224,6 +1260,20 @@ def _is_conflict(exc: Exception) -> bool:
     )
 
 
+def _is_temporary(exc: Exception) -> bool:
+    """Whether the resume failed on Core or its database, not on the request.
+
+    The goal may already have been resumed when this is raised. Trying again
+    is safe: a resume clears the goal's wait on the request, and
+    ``resume_waiting_goal`` acts only on a goal that still waits on it.
+    """
+
+    status = getattr(exc, "core_status_code", None)
+    if status is not None:
+        return status >= 500
+    return isinstance(exc, DatabaseBusyError) or transient_database_error(exc)
+
+
 async def _finish_resume(
     store: NebulaStore,
     service: WorkService,
@@ -1234,8 +1284,9 @@ async def _finish_resume(
 ) -> str | None:
     """Resume the waiting goal and record the outcome once.
 
-    A conflict (a project hold, a revision that moved, a spent budget) is not
-    an outcome: the request stays unresumed and the next sweep tries again.
+    A conflict (a project hold, a revision that moved, a spent budget) or a
+    temporary Core failure is not an outcome: the request stays unresumed and
+    the next sweep tries again.
     A goal that ended, moved on or was handed off gets its final outcome.
     """
 
@@ -1256,6 +1307,8 @@ async def _finish_resume(
             exc,
             stage="operator-action-resume",
         )
+        if _is_temporary(exc):
+            return RESUME_PENDING
         outcome = f"resume_failed: {type(exc).__name__}"
     if outcome == "resume_unavailable":
         # Left for a sweep that has Butler's Work gateway.
@@ -1489,6 +1542,8 @@ async def create_request(
             "approval": bool(arguments.get("approval", False)),
         }
     )
+    if len(_payload_block(record)) > DESCRIPTION_LIMIT - CLOSING_RESERVE:
+        raise ValueError(_TOO_LONG)
     async with _CREATE_LOCK:
         existing = await find_duplicate(store, record)
         if existing is not None:
