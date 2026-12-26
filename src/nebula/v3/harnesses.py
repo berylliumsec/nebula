@@ -15185,7 +15185,12 @@ class HarnessRuntimeService:
     async def start_chat_turn(self, turn_id: str) -> asyncio.Task[None]:
         """Start a chat harness producer that survives viewer disconnections."""
 
-        turn = await self.store.get(HarnessTurn, turn_id)
+        try:
+            turn = await self.store.get(HarnessTurn, turn_id)
+        except Exception:  # diagnostic-expected: re-raised once the turn is closed
+            if turn_id in self._unstarted_turns:
+                await self._start_failed(turn_id)
+            raise
         if turn.origin != HarnessTurnOrigin.CHAT:
             raise HarnessStateError("only chat harness turns use detached producers")
         existing = self._chat_turn_tasks.get(turn.id)
@@ -15964,31 +15969,27 @@ class HarnessRuntimeService:
                     "harness_cyber_access_program"
                 ],
             )
-            if automatic_capacity_retry_of is not None:
-                harness_turn = await revise_latest(
-                    self.store,
-                    HarnessTurn,
-                    harness_turn.id,
-                    lambda latest: {
-                        "metadata": {
-                            **latest.metadata,
-                            "retry_of_turn_id": automatic_capacity_retry_of,
-                            "automatic_capacity_retry_attempt": 1,
-                        }
-                    },
-                )
-            if failover_of is not None:
-                harness_turn = await self._mark_failover_turn(harness_turn, failover_of)
             try:
+                if automatic_capacity_retry_of is not None:
+                    harness_turn = await revise_latest(
+                        self.store,
+                        HarnessTurn,
+                        harness_turn.id,
+                        lambda latest: {
+                            "metadata": {
+                                **latest.metadata,
+                                "retry_of_turn_id": automatic_capacity_retry_of,
+                                "automatic_capacity_retry_attempt": 1,
+                            }
+                        },
+                    )
+                if failover_of is not None:
+                    harness_turn = await self._mark_failover_turn(
+                        harness_turn, failover_of
+                    )
                 (await self.start_chat_turn(harness_turn.id))
             except Exception:
-                (
-                    await self._fail_turn(
-                        harness_turn.id,
-                        HarnessTurnStatus.INTERRUPTED,
-                        "The harness goal turn could not start.",
-                    )
-                )
+                await self._start_failed(harness_turn.id)
                 raise
             return turn.id
         except (
@@ -23944,6 +23945,7 @@ class HarnessRuntimeService:
                     interaction_id, action="expire", response={}
                 )
             except (
+                ConflictError,
                 HarnessStateError,
                 NotFoundError,
             ):  # diagnostic-expected: the operator answered first; the harness no longer reads it
@@ -23961,7 +23963,7 @@ class HarnessRuntimeService:
         ):  # diagnostic-expected: a removed request has no card to retire
             approval = None
         if approval is not None and approval.status == ApprovalStatus.PENDING:
-            (
+            try:
                 await self.store.update(
                     Approval,
                     approval.id,
@@ -23973,7 +23975,10 @@ class HarnessRuntimeService:
                     },
                     expected_revision=approval.revision,
                 )
-            )
+            except (
+                ConflictError
+            ):  # diagnostic-expected: the operator decided first; that decision stays
+                pass
             if approval.tool_call_id:
                 call = await self.store.get(ToolCall, approval.tool_call_id)
                 if call.status == ToolCallStatus.WAITING_APPROVAL:

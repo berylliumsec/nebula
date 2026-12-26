@@ -1349,14 +1349,17 @@ class MissionService:
             elif latest.status not in _TERMINAL_RUN_STATUSES:
                 (await self._finalize_failed(queued.id, self._safe_error(exc)))
         finally:
-            await self._discard_finished_checkpoints([queued.id])
-            async with self._lock:
-                current_task = asyncio.current_task()
-                if self._tasks.get(queued.id) is current_task:
-                    self._tasks.pop(queued.id, None)
-                self._scheduled_tasks.pop(queued.id, None)
-                self._cancel_reasons.pop(queued.id, None)
-            await self._settle_finished_run(queued.id)
+            # Settled while this task is still owned, so a shutdown waits for it.
+            try:
+                await self._discard_finished_checkpoints([queued.id])
+                await finish_cleanup(self._settle_finished_run(queued.id))
+            finally:
+                async with self._lock:
+                    current_task = asyncio.current_task()
+                    if self._tasks.get(queued.id) is current_task:
+                        self._tasks.pop(queued.id, None)
+                    self._scheduled_tasks.pop(queued.id, None)
+                    self._cancel_reasons.pop(queued.id, None)
         await self._resume_if_decided(queued.id, paused_on)
 
     async def _claim_start(self, run_id: str) -> AgentRun | None:
@@ -1631,13 +1634,15 @@ class MissionService:
             elif latest.status not in _TERMINAL_RUN_STATUSES:
                 (await self._finalize_failed(run.id, self._safe_error(exc)))
         finally:
-            await self._discard_finished_checkpoints([run.id])
-            async with self._lock:
-                current_task = asyncio.current_task()
-                if self._tasks.get(run.id) is current_task:
-                    self._tasks.pop(run.id, None)
-                self._cancel_reasons.pop(run.id, None)
-            await self._settle_finished_run(run.id)
+            try:
+                await self._discard_finished_checkpoints([run.id])
+                await finish_cleanup(self._settle_finished_run(run.id))
+            finally:
+                async with self._lock:
+                    current_task = asyncio.current_task()
+                    if self._tasks.get(run.id) is current_task:
+                        self._tasks.pop(run.id, None)
+                    self._cancel_reasons.pop(run.id, None)
         await self._resume_if_decided(run.id, paused_on)
 
     async def _components(
@@ -1936,15 +1941,17 @@ class MissionService:
                 await finish_cleanup(self._finalize_stopped(run_id))
             raise
         finally:
-            await self._discard_finished_checkpoints([run_id])
-            async with self._lock:
-                self._scheduled_tasks.pop(run_id, None)
-                if (
-                    moved_to_active
-                    and self._tasks.get(run_id) is asyncio.current_task()
-                ):
-                    self._tasks.pop(run_id, None)
-            await self._settle_finished_run(run_id)
+            try:
+                await self._discard_finished_checkpoints([run_id])
+                await finish_cleanup(self._settle_finished_run(run_id))
+            finally:
+                async with self._lock:
+                    self._scheduled_tasks.pop(run_id, None)
+                    if (
+                        moved_to_active
+                        and self._tasks.get(run_id) is asyncio.current_task()
+                    ):
+                        self._tasks.pop(run_id, None)
         await self._resume_if_decided(run_id, paused_on)
 
     async def _finalize_stopped(self, run_id: str) -> None:

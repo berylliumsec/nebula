@@ -14,6 +14,10 @@ from nebula.v3.chat import ChatCompletionRequest
 from nebula.v3.chat_queue import ChatQueueService, QueueWrite
 from nebula.v3.domain import (
     AgentRun,
+    Approval,
+    ApprovalStatus,
+    ChatGoal,
+    ChatGoalStatus,
     ChatTurn,
     ChatTurnStatus,
     HarnessInteraction,
@@ -21,11 +25,17 @@ from nebula.v3.domain import (
     HarnessSession,
     HarnessTurn,
     HarnessTurnStatus,
+    RiskClass,
     RunBudget,
     RunStatus,
     utc_now,
 )
-from nebula.v3.harnesses import HarnessInteractionRequest, HarnessRuntimeService
+from nebula.v3.harnesses import (
+    HarnessEvent,
+    HarnessInteractionRequest,
+    HarnessRuntimeService,
+)
+from nebula.v3.storage import RevisionConflict
 from nebula.v3.credentials import CredentialStore
 from tests.v3.test_approval_continuation import fixture as approval_fixture
 from tests.v3.async_test_support import (
@@ -219,6 +229,105 @@ async def test_a_follow_up_that_cannot_start_frees_its_conversation(
     (item,) = (await service.get(chat.id)).items
     assert item["status"] == "needs_review"
     await _closed(store, runtime, item["harness_turn_id"])
+    await runtime.shutdown()
+
+
+async def test_a_first_read_that_fails_closes_the_turn(tmp_path, monkeypatch):
+    """The follow-up worker catches the failure and lives on."""
+
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    chat, _, turn = await _prepare(runtime, project, profile)
+    get = store.get
+    failed = []
+
+    async def away_once(model, identity, *args, **kwargs):
+        if model is HarnessTurn and not failed:
+            failed.append(identity)
+            raise OSError("the database is away")
+        return await get(model, identity, *args, **kwargs)
+
+    monkeypatch.setattr(store, "get", away_once)
+    with pytest.raises(OSError):
+        await runtime.start_chat_turn(turn.id)
+    await _closed(store, runtime, turn.id)
+    assert not await runtime.handoff_blockers(project.id)
+    await runtime.shutdown()
+
+
+async def test_a_goal_turn_that_cannot_be_marked_is_closed(tmp_path, monkeypatch):
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    chat, _, first = await _prepare(runtime, project, profile)
+    await (await runtime.start_chat_turn(first.id))
+    await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=chat.id,
+            objective="Check the service",
+            completion_criteria=["Checked"],
+            status=ChatGoalStatus.RUNNING,
+            started_at=utc_now(),
+            active_since=utc_now(),
+        )
+    )
+
+    async def unavailable(*_args):
+        raise OSError("the database is away")
+
+    monkeypatch.setattr(runtime, "_mark_failover_turn", unavailable)
+    await runtime.dispatch_running_goal(
+        chat.id, "Continue", failover_of=first.chat_turn_id
+    )
+    (turn,) = [
+        item for item in await store.list_entities(HarnessTurn) if item.id != first.id
+    ]
+    await _closed(store, runtime, turn.id)
+    assert not await runtime.handoff_blockers(project.id)
+    await runtime.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["interaction", "approval"])
+async def test_an_answer_that_meets_the_withdrawal_keeps_the_turn(
+    tmp_path, monkeypatch, kind
+):
+    """The operator's answer is saved while the vendor withdraws its request."""
+
+    store, project, _, _, _, runtime = await _runtime(tmp_path)
+    approval = await store.create(
+        Approval(
+            engagement_id=project.id,
+            run_id="run",
+            exact_request={},
+            risk_class=RiskClass.LOCAL_READ,
+            policy_rationale="Asked by the harness",
+            requested_by="harness",
+        )
+    )
+    update = store.update
+
+    async def answered_first(model, identity, *args, **kwargs):
+        if model is Approval:
+            await update(
+                Approval,
+                identity,
+                {"status": ApprovalStatus.APPROVED, "decided_by": "operator"},
+            )
+        return await update(model, identity, *args, **kwargs)
+
+    async def conflict(*_args, **_kwargs):
+        raise RevisionConflict("revision conflict on harness_interactions")
+
+    monkeypatch.setattr(store, "update", answered_first)
+    monkeypatch.setattr(runtime, "resolve_interaction", conflict)
+    await runtime._retire_withdrawn_request(
+        HarnessEvent(
+            type=kind,
+            approval_id=approval.id if kind == "approval" else None,
+            payload={"withdrawn": True, "interaction_id": "question"},
+        )
+    )
+    if kind == "approval":
+        saved = await store.get(Approval, approval.id)
+        assert saved.status == ApprovalStatus.APPROVED
     await runtime.shutdown()
 
 
