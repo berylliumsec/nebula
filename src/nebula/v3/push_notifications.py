@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -84,6 +85,12 @@ CONFIG_REASONS = {
     "TopicDisallowed",
     "BadCertificateEnvironment",
 }
+
+
+# Failures that prove Apple never received the request. After any other one,
+# such as a lost answer, the phone may already show the alert.
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+Outcome = Literal["sent", "refused", "unavailable"]
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +303,8 @@ def grouped_alert(incidents: list[ButlerIncident], names: dict[str, str]) -> Ale
         body=f"In {shown}. Open Oversight to review them.",
         path=path,
         thread="butler-summary",
+        # A repeat after a lost answer replaces the alert instead of adding one.
+        collapse_id="butler-summary",
     )
 
 
@@ -333,9 +342,6 @@ class PassResult:
     sent: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
-    # Sends that failed for a reason that passes: no network, or Apple's own
-    # outage. They do not use up an alert's attempts.
-    unavailable: int = 0
 
 
 class ButlerPushDispatcher:
@@ -357,6 +363,9 @@ class ButlerPushDispatcher:
         self._sender: Any = None
         self._sender_key: tuple[str, str, str, int] | None = None
         self._stop = asyncio.Event()
+        # Attempts used per incident and phone, so that a phone Apple refuses
+        # is given up while another one still waits for an outage to end.
+        self._used: Counter[tuple[str, str]] = Counter()
 
     def stop(self) -> None:
         self._stop.set()
@@ -457,15 +466,15 @@ class ButlerPushDispatcher:
 
     async def _send(
         self, sender: Any, device: PushDevice, alert: Alert, result: PassResult
-    ) -> bool:
+    ) -> Outcome:
         now = utc_now()
         changes: dict[str, Any] = {"last_attempt_at": now}
-        ok = False
+        outcome: Outcome = "refused"
         try:
             await sender.send(device, alert)
             changes.update(last_sent_at=now, last_error=None)
             result.sent += 1
-            ok = True
+            outcome = "sent"
         except ApnsError as error:
             # diagnostic-expected: Apple's refusal is the phone's recorded
             # last_error, shown in Butler settings, and decides retry or retire.
@@ -473,7 +482,7 @@ class ButlerPushDispatcher:
             result.errors.append(error.reason)
             changes["last_error"] = f"Apple refused the alert: {error.reason}"[:500]
             if error.status_code == 429 or error.status_code >= 500:
-                result.unavailable += 1
+                outcome = "unavailable"
             if error.reason in DEAD_TOKEN_REASONS or error.status_code == 410:
                 changes["unregistered_at"] = now
             if error.reason == "ExpiredProviderToken" and isinstance(
@@ -489,16 +498,45 @@ class ButlerPushDispatcher:
                 stage="push-send",
             )
             result.failed += 1
-            result.errors.append("Apple's push service could not be reached.")
-            result.unavailable += 1
-            changes["last_error"] = "Apple's push service could not be reached."
+            if isinstance(error, NOT_SENT):
+                outcome = "unavailable"
+                message = "Apple's push service could not be reached."
+            else:
+                message = "Apple's push service did not confirm the alert."
+            result.errors.append(message)
+            changes["last_error"] = message
         try:
             await self.store.update(PushDevice, device.id, changes)
         except NotFoundError:
             # diagnostic-expected: the phone was removed while its alert was in
             # flight; nothing is left to record against.
             pass
-        return ok
+        return outcome
+
+    async def _send_to_phones(
+        self,
+        sender: Any,
+        devices: list[PushDevice],
+        incidents: list[ButlerIncident],
+        alert: Alert,
+        result: PassResult,
+    ) -> tuple[bool, bool]:
+        """Send one alert; whether a phone got it, and whether to count it.
+
+        A phone whose attempts for these incidents are used up is left out. The
+        alert's own attempts wait while any phone's failure is one that passes.
+        """
+
+        outcomes: set[Outcome] = set()
+        for device in devices:
+            keys = [(incident.id, device.id) for incident in incidents]
+            if all(self._used[key] >= MAX_ATTEMPTS for key in keys):
+                continue
+            outcome = await self._send(sender, device, alert, result)
+            outcomes.add(outcome)
+            if outcome == "refused":
+                self._used.update(keys)
+        return "sent" in outcomes, "unavailable" not in outcomes
 
     async def run_pass(self) -> bool:
         """Send what is due. Returns whether push is configured."""
@@ -515,6 +553,8 @@ class ButlerPushDispatcher:
             ButlerIncident, {"status": "open"}, bulk=True
         )
         open_ids = {item.id for item in open_incidents}
+        for key in [key for key in self._used if key[0] not in open_ids]:
+            del self._used[key]
         deliveries = {
             item.incident_id: item
             for item in await self.store.find_entities(
@@ -575,9 +615,8 @@ class ButlerPushDispatcher:
                     PushDevice, device.id, {"test_requested_at": None}
                 )
             if device.welcomed_at is None and _may_retry(device):
-                if await self._send(
-                    sender, device, welcome_alert(len(open_incidents)), result
-                ):
+                welcome = welcome_alert(len(open_incidents))
+                if await self._send(sender, device, welcome, result) == "sent":
                     await self.store.update(
                         PushDevice, device.id, {"welcomed_at": utc_now()}
                     )
@@ -603,35 +642,31 @@ class ButlerPushDispatcher:
         names = await self._project_names({item.engagement_id for item in due})
         if len(due) > GROUP_THRESHOLD:
             alert = grouped_alert(due, names)
-            delivered = False
-            unavailable = result.unavailable
-            for device in devices:
-                delivered = await self._send(sender, device, alert, result) or delivered
+            delivered, counted = await self._send_to_phones(
+                sender, devices, due, alert, result
+            )
             for incident in due:
                 await self._claim(
                     incident,
                     "summary",
                     notified=delivered,
                     existing=deliveries.get(incident.id),
-                    counted=result.unavailable == unavailable,
+                    counted=counted,
                 )
         else:
             for incident in due:
                 alert = incident_alert(
                     incident, names.get(incident.engagement_id, "A project")
                 )
-                delivered = False
-                unavailable = result.unavailable
-                for device in devices:
-                    delivered = (
-                        await self._send(sender, device, alert, result) or delivered
-                    )
+                delivered, counted = await self._send_to_phones(
+                    sender, devices, [incident], alert, result
+                )
                 await self._claim(
                     incident,
                     "alert",
                     notified=delivered,
                     existing=deliveries.get(incident.id),
-                    counted=result.unavailable == unavailable,
+                    counted=counted,
                 )
         await self._record_setting_error(settings, self._config_error(result))
         return True

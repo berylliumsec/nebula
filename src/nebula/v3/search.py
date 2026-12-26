@@ -418,6 +418,10 @@ def projected_entity_rows() -> ColumnElement[bool]:
     )
 
 
+# How many matches one search ranks and pages through.
+MAX_SEARCH_CANDIDATES = 2_000
+
+
 class SearchCursorError(ValueError):
     """The paging cursor a client sent is not one this search issued."""
 
@@ -685,6 +689,7 @@ class FederatedSearch:
                 statement = statement.where(
                     SearchDocumentRow.resource_kind.in_([kind.value for kind in kinds])
                 )
+            scoped = statement
             for word in words:
                 # SQLite, and PostgreSQL under the C locale, lower only ASCII, and
                 # no database folds as Python does ("ß" to "ss"). Lowering the word
@@ -709,35 +714,47 @@ class FederatedSearch:
                         )
                     )
                 )
-            # The bound must keep the best matches. Without an order the database
-            # returns any 2,000, which can leave out the item with that exact name.
+            # The bound must keep the best matches: names first, then the active
+            # project, then the newest. Sorting every match by all of that reads
+            # each document's text for a common word, so read the groups one by
+            # one. Only names need a full pass; the rest stop at the bound.
             label = func.lower(SearchDocumentRow.label)
-            statement = statement.order_by(
-                case(
-                    (label == func.lower(query), 0),
-                    (
-                        label.like(func.lower(f"{_escape_like(query)}%"), escape="\\"),
-                        1,
-                    ),
-                    (
-                        and_(
-                            true(),
-                            *(
-                                label.like(
-                                    func.lower(f"%{_escape_like(word)}%"), escape="\\"
-                                )
-                                for word in words
-                            ),
-                        ),
-                        2,
-                    ),
-                    else_=3,
+            named = and_(
+                true(),
+                *(
+                    label.like(func.lower(f"%{_escape_like(word)}%"), escape="\\")
+                    for word in words
                 ),
-                case((SearchDocumentRow.project_id == active_project, 0), else_=1),
-                SearchDocumentRow.updated_at.desc(),
-                SearchDocumentRow.id,
-            ).limit(2000)
-            candidates = list((await session.execute(statement)))
+            )
+            active = SearchDocumentRow.project_id == active_project
+            newest = (SearchDocumentRow.updated_at.desc(), SearchDocumentRow.id)
+            best_names = case(
+                (label == func.lower(query), 0),
+                (label.like(func.lower(f"{_escape_like(query)}%"), escape="\\"), 1),
+                else_=2,
+            )
+            groups = [
+                # A name that has every word needs no look at the text.
+                scoped.where(named).order_by(
+                    best_names, case((active, 0), else_=1), *newest
+                )
+            ]
+            others = statement.where(~named)
+            if active_project is not None:
+                groups.append(others.where(active).order_by(*newest))
+                others = others.where(
+                    or_(
+                        SearchDocumentRow.project_id.is_(None),
+                        SearchDocumentRow.project_id != active_project,
+                    )
+                )
+            groups.append(others.order_by(*newest))
+            candidates: list[Row[Any]] = []
+            for group in groups:
+                remaining = MAX_SEARCH_CANDIDATES - len(candidates)
+                if remaining <= 0:
+                    break
+                candidates.extend(await session.execute(group.limit(remaining)))
             project_names = {
                 row.id: _text(row.payload.get("name"), 500)
                 for row in (

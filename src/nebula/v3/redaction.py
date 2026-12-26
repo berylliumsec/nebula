@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # A private key and a JWT are searched in steps (``_private_key_spans``,
 # ``_jwt_spans``). One pattern for either takes quadratic time on text that
@@ -279,20 +279,26 @@ class StatefulRedactor:
     """Redact arbitrary chunks without leaking tokens split at boundaries."""
 
     carry_characters: int = 4096
-    _buffer: str = ""
+    _held: list[str] = field(default_factory=list)
+    _size: int = 0
+    _scan_at: int = 0
 
     def feed(self, value: str) -> str:
-        self._buffer += value
-        if len(self._buffer) <= self.carry_characters:
+        self._held.append(value)
+        self._size += len(value)
+        if self._size <= max(self.carry_characters, self._scan_at):
             return ""
-        cut = _safe_cut(self._buffer, len(self._buffer) - self.carry_characters)
-        prefix = self._buffer[:cut]
-        self._buffer = self._buffer[cut:]
-        return sanitize_display_text(redact_text(prefix))
+        buffer = "".join(self._held)
+        cut = _safe_cut(buffer, len(buffer) - self.carry_characters)
+        self._held, self._size = [buffer[cut:]], len(buffer) - cut
+        # A secret that is still arriving holds everything back. Looking again
+        # only once the text has doubled keeps a very long one linear.
+        self._scan_at = 0 if cut else 2 * self._size
+        return sanitize_display_text(redact_text(buffer[:cut]))
 
     def finish(self) -> str:
-        value = sanitize_display_text(redact_text(self._buffer))
-        self._buffer = ""
+        value = sanitize_display_text(redact_text("".join(self._held)))
+        self._held, self._size, self._scan_at = [], 0, 0
         return value
 
 

@@ -48,11 +48,15 @@ unconfigured or after a failed pass.
    whose pairing is revoked or past its absolute expiry.
 5. It sends queued test alerts (requested within the last 120 s) and the one
    welcome alert per phone (retried after 10 min if it failed).
-6. New incidents are due, and so are `alert` and `summary` rows that Apple
-   refused fewer than 3 times. A send that could not reach Apple, or that met
-   Apple's own outage (429 or 5xx), does not count, so the alert goes out once
-   Apple answers if the incident is still open. More than 3 due incidents become one grouped alert; otherwise each
-   becomes its own alert, collapsed by incident id and threaded by project.
+6. New incidents are due, and so are `alert` and `summary` rows that failed
+   fewer than 3 times. A send that never reached Apple, or that met Apple's own
+   outage (429 or 5xx), does not count, so the alert goes out once Apple
+   answers if the incident is still open. A send whose answer was lost does
+   count, because the phone may already show the alert. Attempts are counted
+   per phone, so a refused phone is given up while another waits for an outage
+   to end. More than 3 due incidents become one grouped alert; otherwise each
+   becomes its own alert, collapsed by incident id and threaded by project. A
+   grouped alert replaces an earlier one on the phone.
 7. It handles Apple's answers:
    - `BadDeviceToken`, `Unregistered`, `DeviceTokenNotForTopic` or HTTP 410
      retire the phone.

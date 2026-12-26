@@ -553,3 +553,84 @@ async def test_alerts_due_during_an_outage_arrive_after_it(tmp_path, incidents, 
     await dispatcher.run_pass()
     await dispatcher.run_pass()
     assert len(sender.sent) == 1
+
+
+@pytest.mark.parametrize("incidents", [1, GROUP_THRESHOLD + 2])
+@pytest.mark.parametrize("lost", [httpx.ReadTimeout, httpx.RemoteProtocolError])
+async def test_alert_apple_may_have_taken_is_not_sent_for_ever(
+    tmp_path, incidents, lost
+):
+    class NoAnswer(RecordingSender):
+        async def send(self, device: PushDevice, alert: Alert) -> None:
+            await super().send(device, alert)
+            raise lost("the answer was lost")
+
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    await _phone(store, await _paired(store))
+    sender = NoAnswer()
+    dispatcher = await _ready(store, sender)
+    for index in range(incidents):
+        await _incident(store, project, f"unanswered-{index}")
+    for _ in range(6):
+        await dispatcher.run_pass()
+    assert len(sender.sent) == 3
+    # The phone shows the repeats as one alert.
+    assert len({alert.collapse_id for _, alert in sender.sent}) == 1
+    assert sender.sent[0][1].collapse_id
+
+
+@pytest.mark.parametrize("incidents", [1, GROUP_THRESHOLD + 2])
+async def test_one_refused_phone_and_one_in_an_outage_are_counted_apart(
+    tmp_path, incidents
+):
+    tried: list[str] = []
+    outage = True
+
+    class PerPhone(RecordingSender):
+        async def send(self, device: PushDevice, alert: Alert) -> None:
+            tried.append(device.token)
+            if device.token == TOKEN:
+                raise ApnsError(400, "BadTopic")
+            if outage:
+                raise ApnsError(503, "ServiceUnavailable")
+            await super().send(device, alert)
+
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    await _phone(store, await _paired(store))
+    await _phone(store, await _paired(store), OTHER_TOKEN)
+    sender = PerPhone()
+    dispatcher = await _ready(store, sender)
+    for index in range(incidents):
+        await _incident(store, project, f"apart-{index}")
+    for _ in range(6):
+        await dispatcher.run_pass()
+    assert (tried.count(TOKEN), tried.count(OTHER_TOKEN)) == (3, 6)
+    outage = False
+    await dispatcher.run_pass()
+    await dispatcher.run_pass()
+    assert [token for token, _ in sender.sent] == [OTHER_TOKEN]
+    assert tried.count(TOKEN) == 3
+
+
+async def test_refused_phone_ends_the_alert_once_the_outage_phone_is_gone(tmp_path):
+    class PerPhone(RecordingSender):
+        async def send(self, device: PushDevice, alert: Alert) -> None:
+            raise ApnsError(
+                *((400, "BadTopic") if device.token == TOKEN else (503, "x"))
+            )
+
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    await _phone(store, await _paired(store))
+    other = await _phone(store, await _paired(store), OTHER_TOKEN)
+    dispatcher = await _ready(store, PerPhone())
+    incident = await _incident(store, project, "ends")
+    for _ in range(4):
+        await dispatcher.run_pass()
+    await store.update(PushDevice, other.id, {"enabled": False})
+    for _ in range(4):
+        await dispatcher.run_pass()
+    saved = await store.get(PushIncidentDelivery, delivery_id(incident.id))
+    assert (saved.attempts, saved.notified_at) == (3, None)

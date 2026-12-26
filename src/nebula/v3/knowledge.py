@@ -567,6 +567,56 @@ _EXTENSION_FORMATS: dict[str, tuple[str, str]] = {
 # Container formats have their own parsers; every other format is decoded text.
 _BINARY_SOURCE_TYPES = frozenset({"pdf", "docx", "xlsx"})
 
+# The character sets web pages may name, with the decoder browsers use for each.
+# Only these are decoded: some of Python's other codecs take minutes on a large
+# document, or do not produce text at all.
+_WEB_CHARSETS = {
+    label: codec
+    for codec, labels in {
+        "cp1252": "windows-1252 cp1252 x-cp1252 iso-8859-1 iso8859-1 iso_8859-1"
+        " iso88591 latin1 l1 us-ascii ascii",
+        "iso8859_2": "iso-8859-2 iso8859-2 iso_8859-2 latin2 l2",
+        "iso8859_3": "iso-8859-3 iso8859-3 latin3",
+        "iso8859_4": "iso-8859-4 iso8859-4 latin4",
+        "iso8859_5": "iso-8859-5 iso8859-5 cyrillic",
+        "iso8859_6": "iso-8859-6 iso8859-6 arabic",
+        "iso8859_7": "iso-8859-7 iso8859-7 greek",
+        "iso8859_8": "iso-8859-8 iso8859-8 iso-8859-8-i hebrew",
+        "iso8859_10": "iso-8859-10 iso8859-10 latin6",
+        "iso8859_13": "iso-8859-13 iso8859-13",
+        "iso8859_14": "iso-8859-14 iso8859-14",
+        "iso8859_15": "iso-8859-15 iso8859-15 latin9 l9",
+        "iso8859_16": "iso-8859-16",
+        "cp866": "ibm866 cp866 866",
+        "koi8_r": "koi8-r koi8 koi8_r",
+        "koi8_u": "koi8-u",
+        "mac_roman": "macintosh mac x-mac-roman",
+        "mac_cyrillic": "x-mac-cyrillic",
+        "cp874": "windows-874 iso-8859-11 iso8859-11 tis-620",
+        "cp1250": "windows-1250 cp1250 x-cp1250",
+        "cp1251": "windows-1251 cp1251 x-cp1251",
+        "cp1253": "windows-1253 cp1253",
+        "cp1254": "windows-1254 cp1254 iso-8859-9 iso8859-9 latin5 l5",
+        "cp1255": "windows-1255 cp1255",
+        "cp1256": "windows-1256 cp1256",
+        "cp1257": "windows-1257 cp1257",
+        "cp1258": "windows-1258 cp1258",
+        # A superset of gbk, which is a superset of gb2312.
+        "gb18030": "gb18030 gbk x-gbk gb2312 gb_2312 gb_2312-80 csgb2312 chinese",
+        "big5hkscs": "big5 big5-hkscs cn-big5 x-x-big5 csbig5",
+        "cp949": "euc-kr ks_c_5601-1987 ks_c_5601-1989 ksc5601 ksc_5601 korean"
+        " windows-949 cseuckr",
+        "cp932": "shift_jis shift-jis sjis x-sjis ms_kanji ms932 windows-31j",
+        "euc_jp": "euc-jp x-euc-jp",
+        "utf_16_le": "utf-16 utf-16le",
+        "utf_16_be": "utf-16be",
+    }.items()
+    for label in labels.split()
+}
+# Control characters no text document uses; escape sequences and backspaces are
+# left out because terminal logs have them.
+_NOT_TEXT = re.compile("[\x00-\x06\x0e-\x19\x1c-\x1f\x7f-\x9f]")
+
 _CHARSET = re.compile(rb"charset\s*=\s*[\"']?\s*([a-zA-Z0-9_.:-]+)", re.IGNORECASE)
 
 _MEDIA_FORMATS: dict[str, tuple[str, str]] = {
@@ -876,7 +926,9 @@ def _as_utf8(data: bytes, media_type: str | None, *, markup: bool = False) -> by
 
     The set comes from the Content-Type header or, for a page, its own
     ``<meta>``. Anything that is already UTF-8, carries a byte-order mark, or
-    names no usable set is returned as it came.
+    names no web character set is returned as it came, so text that is not
+    UTF-8 is refused later. A page that is plainly not in the older set it names
+    is refused here, because it would be saved damaged.
     """
 
     base = (media_type or "").partition(";")[0].strip().lower()
@@ -892,20 +944,46 @@ def _as_utf8(data: bytes, media_type: str | None, *, markup: bool = False) -> by
         # diagnostic-expected: the declared character set decides just below.
         pass
     declared = _CHARSET.search((media_type or "").encode("latin-1", "replace"))
-    if declared is None and markup:
+    inside = declared is None and markup
+    if inside:
         declared = _CHARSET.search(data[:4096])
     if declared is None:
         return data
     charset = declared.group(1).decode("ascii").lower()
-    # Browsers read these labels as the Windows superset, and so do servers.
-    charset = {"iso-8859-1": "cp1252", "latin1": "cp1252", "us-ascii": "cp1252"}.get(
-        charset, charset
-    )
-    try:
-        return data.decode(charset, errors="replace").encode("utf-8")
-    except (LookupError, ValueError):
-        # diagnostic-expected: an unknown set leaves the bytes to the UTF-8 rules.
+    codec = _WEB_CHARSETS.get(charset)
+    if codec is None or (inside and codec.startswith("utf_16")):
+        # A page whose own <meta> could be read is not UTF-16.
         return data
+    if markup:
+        # Like a browser, live with a few damaged characters.
+        text = data.decode(codec, errors="replace")
+        damaged = text.count("\ufffd") + len(_NOT_TEXT.findall(text))
+        if damaged * 100 > len(text):
+            raise InvalidDocumentError(
+                f"the page is not in the character set it names ({charset})"
+            )
+        return text.encode("utf-8")
+    try:
+        text = data.decode(codec)
+    except UnicodeDecodeError:
+        # diagnostic-expected: the UTF-8 rules refuse it.
+        return data
+    return data if _NOT_TEXT.search(text) else text.encode("utf-8")
+
+
+def _same_site(first: str, second: str) -> bool:
+    """Whether two host names belong to one site, such as www and static."""
+
+    def site(host: str) -> str:
+        host = host.lower().rstrip(".")
+        labels = host.split(".")
+        if ":" in host or labels[-1].isdigit():
+            return host  # an address, not a name
+        # "example.co.uk" is registered under a two-part suffix.
+        shared = len(labels) > 2 and len(labels[-1]) == 2 and len(labels[-2]) <= 3
+        return ".".join(labels[-3 if shared else -2 :])
+
+    return site(first) == site(second)
 
 
 def _check_fetch_deadline(deadline: float) -> None:
@@ -1046,6 +1124,7 @@ def _render_html_snapshot(
     else:
         markup = f"{markup[: head.end()]}{base_element}{markup[head.end() :]}"
 
+    page_host = urlsplit(base_url).hostname or ""
     blocked_error: list[KnowledgeIngestionError] = []
     transferred_bytes = 0
 
@@ -1085,9 +1164,15 @@ def _render_html_snapshot(
         except DocumentTooLargeError as exc:  # diagnostic-expected: deferred re-raise
             blocked_error.append(exc)
             route.abort("blockedbyclient")
-        except KnowledgeIngestionError:
-            # diagnostic-expected: a page goes on without a script or style it
-            # cannot load, as in any browser; the resource stays blocked.
+        except KnowledgeIngestionError as exc:
+            # diagnostic-expected: a page goes on without a style or another
+            # site's script, as in any browser; the resource stays blocked.
+            # Without its own script it may show only a placeholder, so that
+            # one fails the capture.
+            if request.resource_type == "script" and _same_site(
+                urlsplit(request.url).hostname or "", page_host
+            ):
+                blocked_error.append(exc)
             route.abort("blockedbyclient")
 
     try:
