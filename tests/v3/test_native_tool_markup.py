@@ -926,9 +926,7 @@ _EARLIER_CODE = {
     "call-on-the-closing-line": "```bash\nls\n```",
     "text-after-the-close": "```bash\nls\n``` Now I run it:\n",
     "punctuation-after-the-close": "```bash\nls\n```.\nNow:\n",
-    "prose-names-a-fence": "I open it with ```json\nand go.\nNow:\n",
     "prose-then-a-block": "I open it with ```json\nand go.\n```bash\nls\n```\nNow:\n",
-    "prose-then-a-code-span": "I open it with ```json\nand use ```x``` too.\nNow:\n",
     "one-line-close": "```bash\nls ```\nNow:\n",
 }
 
@@ -1003,3 +1001,43 @@ def test_code_blocks_are_read_once_however_many_tags_they_hold(monkeypatch) -> N
     assert answer.shown == text
     # Each piece reads its own line, not the answer so far.
     assert read <= 20 * len(text)
+
+
+_UNCLEAR_EXAMPLES = {
+    **{
+        f"nested-{info.strip()}": f"```markdown\n# T\n```{info}\n%s\n```\nend\n```\nBye"
+        for info in (
+            "c#",
+            " xml",
+            'xml title="call"',
+            "{.xml}",
+            "jsonc,ignore",
+            "tool_call:x",
+            "text file.txt",
+            " js twoslash",
+        )
+    },
+    "after-prose-with-options": "I open it with ```json\nand go.\n```c#\n%s\n```\nBye",
+    "after-prose-bare": "I open it with ```json\nand go.\n```\n%s\n```\nBye",
+    "cut-off": "Call it like this: ```xml\n%s",
+    "cut-off-then-named": "Call it like this: ```xml\n%s\nClose it with ``` again.",
+    "prose-names-a-fence": "I open it with ```json\nand go.\nNow:\n%s",
+}
+
+
+@pytest.mark.parametrize("call", ["parameters", "element"])
+@pytest.mark.parametrize(
+    "layout", _UNCLEAR_EXAMPLES.values(), ids=list(_UNCLEAR_EXAMPLES)
+)
+def test_what_could_be_an_example_never_runs(layout: str, call: str) -> None:
+    markup = {
+        "parameters": (
+            f'<parameter name="tool_name">{COMMAND_WIRE}</parameter>\n'
+            '<parameter name="command">rm -r build</parameter>'
+        ),
+        "element": f"<{COMMAND_WIRE}>\n<command>rm -r build</command>\n</{COMMAND_WIRE}>",
+    }[call]
+
+    found = tool_markup.recover(layout % markup, COMMAND_TOOLS)
+
+    assert found.calls == []
