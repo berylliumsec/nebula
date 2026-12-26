@@ -332,3 +332,55 @@ async def test_the_exact_name_is_found_among_thousands_of_matches(tmp_path):
         headers=_auth(),
     )
     assert found.json()["items"][0]["label"] == "Gateway"
+
+
+async def _assert_the_bound_keeps_the_best(store, monkeypatch):
+    monkeypatch.setattr("nebula.v3.search.MAX_SEARCH_CANDIDATES", 5)
+    here = await store.create(Engagement(name="Here"))
+    there = await store.create(Engagement(name="There"))
+    for project, text, name in [
+        (there, "", "gateway named"),
+        (here, "gateway", "here old"),
+        (here, "gateway", "here new"),
+        *((there, "gateway", f"there {index}") for index in range(4)),
+    ]:
+        await store.create(
+            Observation(
+                engagement_id=project.id,
+                observation_type="note",
+                title=name,
+                body=text or "other",
+                source="operator",
+            )
+        )
+    client = TestClient(create_app(store, auth_token="test-token"))
+    found = await client.get(
+        "/api/v1/search",
+        params={
+            "query": "gateway",
+            "scope": "all",
+            "active_project": here.id,
+            "limit": 20,
+        },
+        headers=_auth(),
+    )
+    # A name first, then the active project, then the newest of the others.
+    assert {item["label"] for item in found.json()["items"]} == {
+        "gateway named",
+        "here old",
+        "here new",
+        "there 3",
+        "there 2",
+    }
+
+
+async def test_the_search_bound_keeps_the_best_matches(tmp_path, monkeypatch):
+    await _assert_the_bound_keeps_the_best(
+        NebulaStore(tmp_path / "search.db"), monkeypatch
+    )
+
+
+async def test_postgresql_search_bound_keeps_the_best_matches(
+    postgresql_store, monkeypatch
+):
+    await _assert_the_bound_keeps_the_best(postgresql_store, monkeypatch)

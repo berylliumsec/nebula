@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import socket
+import time
 import zipfile
 from types import SimpleNamespace
 
@@ -20,6 +21,7 @@ from nebula.v3.domain import Artifact, Engagement, KnowledgeSource
 from nebula.v3.knowledge import (
     BrowserRuntimeUnavailableError,
     FetchedUrlDocument,
+    InvalidDocumentError,
     InvalidSourceUrlError,
     SourceFetchError,
     UnsupportedDocumentError,
@@ -959,16 +961,115 @@ def test_a_fetched_page_keeps_its_characters(
     assert text.strip() == expected
 
 
-def test_a_page_is_captured_without_a_script_it_cannot_load(monkeypatch):
+@pytest.mark.parametrize(
+    ("charset", "content", "encoding"),
+    [
+        ("gb2312", "\u9555\u57fa", "gbk"),
+        ("euc-kr", "\ub620\ubc29", "cp949"),
+        ("Shift_JIS", "\u2460\u9ad9", "cp932"),
+        ("windows-1251", "\u041f\u0440\u0438\u0432\u0435\u0442", "cp1251"),
+    ],
+)
+def test_a_character_set_means_what_browsers_mean(
+    monkeypatch, charset, content, encoding
+):
+    text = _fetched_text(
+        monkeypatch,
+        url="https://example.com/a.txt",
+        data=content.encode(encoding),
+        media_type=f"text/plain; charset={charset}",
+    )
+    assert text.strip() == content
+
+
+@pytest.mark.parametrize(
+    ("data", "charset"),
+    [
+        ("Müller café".encode("latin-1"), "utf-8"),
+        (bytes(range(1, 256)) * 4, "iso-8859-1"),
+        (b"\x81\xff\xfe not Japanese", "shift_jis"),
+        ("Müller café".encode("latin-1"), "punycode"),
+    ],
+)
+def test_text_that_is_not_in_its_declared_character_set_is_refused(
+    monkeypatch, data, charset
+):
+    with pytest.raises(InvalidDocumentError):
+        _fetched_text(
+            monkeypatch,
+            url="https://example.com/a.txt",
+            data=data,
+            media_type=f"text/plain; charset={charset}",
+        )
+
+
+def test_a_page_that_is_not_in_its_declared_character_set_is_refused(monkeypatch):
+    with pytest.raises(InvalidDocumentError, match="shift_jis"):
+        _fetched_text(
+            monkeypatch,
+            url="https://example.com/a",
+            data=b"<meta charset='shift_jis'><p>\x81\xff\xfe</p>",
+            media_type="text/html",
+        )
+
+
+def test_a_declared_character_set_cannot_hold_up_a_capture():
+    started = time.monotonic()
+    knowledge_module._as_utf8(b"\xff-" + b"a" * 200_000, "text/plain; charset=punycode")
+    assert time.monotonic() - started < 0.5
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "<script src='https://cdn.tracker.test/x.js'></script>",
+        "<link rel='stylesheet' href='/gone.css'>",
+    ],
+)
+def test_a_page_is_captured_without_a_part_it_cannot_load(monkeypatch, resource):
+    snapshot = _render_without_resources(monkeypatch, resource)
+    assert b"Loading" in snapshot
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["/gone.js", "https://static.example.com/app.js"],
+)
+def test_a_page_whose_own_script_cannot_load_is_not_saved(monkeypatch, source):
+    with pytest.raises(SourceFetchError, match="404"):
+        _render_without_resources(monkeypatch, f"<script src='{source}'></script>")
+
+
+def _render_without_resources(monkeypatch, resource: str) -> bytes:
     def missing(url: str, **_options):
-        if "private" in url:
-            raise InvalidSourceUrlError("not a public address")
         raise SourceFetchError("source URL returned HTTP 404")
 
     monkeypatch.setattr(knowledge_module, "_fetch_url_resource", missing)
-    snapshot = knowledge_module._render_html_snapshot(
-        b"<p>Guide</p><script src='/gone.js'></script>"
-        b"<script src='https://private.example/x.js'></script>",
+    return knowledge_module._render_html_snapshot(
+        f"<p>Loading</p>{resource}".encode(),
         base_url="https://docs.example.com/guide",
     )
-    assert b"Guide" in snapshot
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        ("example.com", "www.example.com", True),
+        ("docs.example.co.uk", "static.example.co.uk", True),
+        ("one.co.uk", "two.co.uk", False),
+        ("example.com", "example.org", False),
+        ("192.0.2.1", "198.51.2.1", False),
+        ("intranet", "intranet", True),
+    ],
+)
+def test_same_site(first, second, same):
+    assert knowledge_module._same_site(first, second) is same
+
+
+def test_a_page_with_one_damaged_byte_is_still_captured():
+    page = ("<p>" + "Привет, мир. " * 40 + "</p>").encode("cp1251")
+    kind = "text/html; charset=windows-1251"
+    text = knowledge_module._as_utf8(page + b"\x98", kind, markup=True).decode()
+    assert "Привет" in text and text.count("\ufffd") == 1
+    with pytest.raises(InvalidDocumentError):
+        knowledge_module._as_utf8(b"\x98" * 40 + page[:200], kind, markup=True)

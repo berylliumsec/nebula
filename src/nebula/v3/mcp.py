@@ -245,6 +245,11 @@ class _McpClient:
 
         del timeout
 
+    async def printed(self) -> str:
+        """What a server that did not answer printed instead, if anything."""
+
+        return ""
+
     async def close(self) -> None:
         return None
 
@@ -316,6 +321,8 @@ class _StdioMcpClient(_McpClient):
                 raise McpProbeError(f"MCP stdio server exited during discovery{detail}")
             if len(line) > self.response_limit:
                 raise McpProbeError("MCP response exceeded its bounded response limit")
+            # Some runtimes start their output with a byte-order mark.
+            line = line.removeprefix(b"\xef\xbb\xbf")
             if not line.lstrip().startswith(b"{"):
                 # Many servers print a start-up banner or log line to stdout.
                 # Protocol messages are objects, so this is not one of them.
@@ -336,6 +343,17 @@ class _StdioMcpClient(_McpClient):
             # A server numbers its own requests, so one can share this ID.
             if _answers(response, message):
                 return response
+
+    async def printed(self) -> str:
+        if self.process.stdout is not None:
+            try:
+                # A prompt for input has no line end, so it was never read.
+                rest = await asyncio.wait_for(self.process.stdout.read(8_000), 0.1)
+                self._skip_output(rest)
+            except TimeoutError:
+                # diagnostic-expected: the server printed nothing more.
+                pass
+        return self.skipped_output.strip()
 
     def _skip_output(self, line: bytes) -> None:
         text = redact_text_strict(line.decode("utf-8", errors="replace"))
@@ -510,7 +528,12 @@ class _HttpMcpClient(_McpClient):
             target.port == current.port
             or (target.port is None and target.scheme != current.scheme)
         )
-        if response.status_code not in {307, 308} or not same_server:
+        # The same address over TLS: asking the configured one again repeats this.
+        needs_tls = (current.scheme, target.scheme) == (
+            "http",
+            "https",
+        ) and target.raw_path == current.raw_path
+        if response.status_code not in {307, 308} or not same_server or needs_tls:
             shown = target.copy_with(query=None, fragment=None, userinfo=b"")
             raise McpProbeError(
                 f"MCP HTTP server redirects to {shown}; if you trust that "
@@ -654,7 +677,8 @@ class McpProbeService:
         client: _McpClient | None = None
         try:
             client = await self._connect(profile, engagement_id)
-            initialize = await asyncio.wait_for(
+            initialize = await self._bounded(
+                client,
                 client.request(
                     "initialize",
                     {
@@ -663,7 +687,8 @@ class McpProbeService:
                         "clientInfo": {"name": "nebula-core", "version": "3"},
                     },
                 ),
-                timeout=profile.startup_timeout_seconds,
+                profile,
+                "initialize",
             )
             if not isinstance(initialize, dict):
                 raise McpProbeError("MCP initialize result must be an object")
@@ -678,6 +703,7 @@ class McpProbeService:
             # runs as project work, and a server that stops answering must not
             # hold that project's later work forever.
             await self._bounded(
+                client,
                 client.notify("notifications/initialized"),
                 profile,
                 "notifications/initialized",
@@ -686,7 +712,7 @@ class McpProbeService:
             # capability still work; resources and prompts are only requested
             # when advertised, as the MCP lifecycle requires.
             tools_result = await self._bounded(
-                self._all_tools(client), profile, "tools/list"
+                client, self._all_tools(client), profile, "tools/list"
             )
             resources_result: dict[str, Any] = {}
             templates_result: dict[str, Any] = {}
@@ -1000,21 +1026,27 @@ class McpProbeService:
             raise McpProbeError(str(exc)) from exc
 
     @staticmethod
-    async def _bounded(awaitable, profile: McpServerProfile, method: str):
+    async def _bounded(
+        client: _McpClient, awaitable, profile: McpServerProfile, method: str
+    ):
         try:
             return await asyncio.wait_for(
                 awaitable, timeout=profile.startup_timeout_seconds
             )
         except TimeoutError as exc:
+            printed = await client.printed()
             raise McpProbeError(
                 f"MCP server did not answer {method} within "
                 f"{profile.startup_timeout_seconds:g} s"
+                + (f"; it printed: {printed}" if printed else "")
             ) from exc
 
     async def _bounded_list(
         self, client: _McpClient, profile: McpServerProfile, method: str
     ) -> dict[str, Any]:
-        return await self._bounded(self._optional_list(client, method), profile, method)
+        return await self._bounded(
+            client, self._optional_list(client, method), profile, method
+        )
 
     @staticmethod
     async def _optional_list(client: _McpClient, method: str) -> dict[str, Any]:

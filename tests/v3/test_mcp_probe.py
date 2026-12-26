@@ -939,6 +939,39 @@ async def test_a_stdio_server_request_with_the_same_id_is_not_the_answer(tmp_pat
     assert report.compatible is True, report.detail
 
 
+async def test_a_byte_order_mark_does_not_hide_a_stdio_answer(tmp_path):
+    source = SERVER.replace(
+        "    print(json.dumps(message), flush=True)",
+        "    print('\\ufeff' + json.dumps(message), flush=True)",
+    )
+    assert source != SERVER
+    store, profile, service, _ = await _stdio_service(
+        tmp_path,
+        {"tools": {}},
+        source="import sys\nsys.stdout.reconfigure(encoding='utf-8')\n" + source,
+    )
+    await store.update(McpServerProfile, profile.id, {"startup_timeout_seconds": 3})
+    report = await service.probe(profile.id, engagement_id="eng")
+    assert report.compatible is True, report.detail
+
+
+@pytest.mark.parametrize(
+    "printed", ["Enter API token: ", "Starting\\nEnter API token: "]
+)
+async def test_a_stdio_server_that_asks_for_input_says_so(tmp_path, printed):
+    store, profile, service, _ = await _stdio_service(
+        tmp_path,
+        {"tools": {}},
+        source=f"import time\nprint('{printed}', end='', flush=True)\ntime.sleep(60)\n",
+    )
+    profile = await store.update(
+        McpServerProfile, profile.id, {"startup_timeout_seconds": 1}
+    )
+    report = await service.probe(profile.id, engagement_id="eng")
+    assert "did not answer initialize within 1 s" in (report.detail or "")
+    assert "Enter API token:" in (report.detail or "")
+
+
 async def test_a_banner_on_stdout_does_not_fail_a_stdio_server(tmp_path):
     script = tmp_path / "server.py"
     script.write_text(
@@ -1010,6 +1043,23 @@ async def test_http_never_sends_credentials_to_a_redirect_elsewhere():
     finally:
         await client.close()
     assert asked == ["mcp.invalid"]
+
+
+async def test_http_names_the_https_address_a_server_insists_on():
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(308, headers={"location": "https://mcp.invalid/mcp"})
+
+    client = mcp._HttpMcpClient("http://mcp.invalid/mcp", {}, 2)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(mcp.McpProbeError, match="https://mcp.invalid/mcp"):
+            await client.request("initialize", {})
+    finally:
+        await client.close()
+    assert asked == ["http://mcp.invalid/mcp"]
 
 
 async def test_http_answer_arrives_while_the_server_holds_the_stream_open():

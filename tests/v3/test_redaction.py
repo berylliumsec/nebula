@@ -386,6 +386,17 @@ def test_hostile_repetitions_are_redacted_in_linear_time():
     assert time.monotonic() - started < 10
 
 
+def test_one_very_long_token_is_streamed_in_linear_time():
+    redactor = StatefulRedactor()
+    started = time.monotonic()
+    shown = [redactor.feed("Bearer " + "a" * 4096)]
+    shown += [redactor.feed("a" * 4096) for _ in range(1000)]
+    shown.append(redactor.feed(" done\n" + "b" * 5000))
+    shown.append(redactor.finish())
+    assert time.monotonic() - started < 2
+    assert "".join(shown) == "Bearer [REDACTED] done\n" + "b" * 5000
+
+
 def test_stepwise_search_finds_what_the_whole_patterns_found():
     jwt = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
     key = re.compile(
