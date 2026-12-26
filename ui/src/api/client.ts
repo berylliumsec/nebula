@@ -1618,6 +1618,7 @@ interface WireMcpServerProfile extends WireEntity {
   tool_overrides?: Record<string, McpServerProfile["defaultApproval"]>;
   capabilities?: {
     checked_at?: string | null;
+    failed_at?: string | null;
     detail?: string | null;
     tools?: Array<{
       name: string;
@@ -4321,6 +4322,7 @@ function mapMcpServer(value: WireMcpServerProfile): McpServerProfile {
       approval: value.tool_overrides?.[tool.name] ?? value.default_approval,
     })),
     checkedAt: value.capabilities?.checked_at ?? undefined,
+    probeFailedAt: value.capabilities?.failed_at ?? undefined,
     detail: value.capabilities?.detail ?? undefined,
     revision: value.revision,
   };

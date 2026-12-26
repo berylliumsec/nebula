@@ -18,7 +18,9 @@ because it runs on the Nebula host outside the automation container; without
 it the program is saved disabled. Nebula probes every server it enables so its
 tools are ready. You can also enable servers later: open **Settings →
 Automation → MCP servers**, tick **I trust this local program** for a stdio
-server (**Edit**), then **Probe** and **Enable** it.
+server (**Edit**), then **Probe** and **Enable** it. A probe that fails is
+shown on the server's card, and the tools an earlier probe found stay available
+unless the URL, command or other connection settings changed since.
 
 Importing a file you imported before updates only what changed; see
 [Preview, conflicts, and re-importing](#preview-conflicts-and-re-importing).

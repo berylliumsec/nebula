@@ -629,6 +629,7 @@ class McpProbeService:
                     else None
                 ),
                 checked_at=utc_now(),
+                connection_sha256=_connection_sha256(profile),
                 detail=(
                     "Tool/resource/prompt schemas validated; list_changed is supported "
                     "by connected harness transports when the server advertises it."
@@ -643,9 +644,18 @@ class McpProbeService:
                 stage="mcp",
             )
             detail = _safe(exc)
-            failed = McpCapabilitySnapshot(checked_at=utc_now(), detail=detail)
             latest = await self.store.get(McpServerProfile, profile.id)
             self._require_probe_scope(latest, engagement_id)
+            # A short outage must not take a working server's tools from every
+            # chat. Tools another connection listed are not this server's.
+            known = latest.capabilities
+            failed = (
+                known.model_copy(update={"failed_at": utc_now(), "detail": detail})
+                if known.connection_sha256 == _connection_sha256(latest)
+                else McpCapabilitySnapshot(
+                    checked_at=utc_now(), failed_at=utc_now(), detail=detail
+                )
+            )
             (
                 await self.store.update(
                     McpServerProfile,
@@ -1095,6 +1105,25 @@ def mcp_tool_runtime_name(profile_id: str, tool_name: str) -> str:
     stem = __import__("re").sub(r"[^a-z0-9_.-]+", "-", tool_name.casefold())
     stem = stem.strip(".-") or "tool"
     return f"mcp.{digest}.{stem[:80]}"
+
+
+def _connection_sha256(profile: McpServerProfile) -> str:
+    """Which server a profile reaches. Rotated credentials reach the same one."""
+
+    return hashlib.sha256(
+        json.dumps(
+            [
+                profile.transport.value,
+                profile.command,
+                profile.arguments,
+                profile.url,
+                profile.environment,
+                profile.cwd_policy.value,
+                profile.cwd,
+            ],
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _mcp_tool_risk(tool: McpToolSnapshot, profile: McpServerProfile) -> RiskClass:

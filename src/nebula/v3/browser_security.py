@@ -45,7 +45,7 @@ from .domain import (
     utc_now,
 )
 from .policy import PolicyEffect, PolicyEngine, PolicyRequest
-from .storage import NebulaStore
+from .storage import ConflictError, NebulaStore
 
 
 MAX_HEADERS = 200
@@ -54,6 +54,10 @@ MAX_HEADER_VALUE = 8_192
 MAX_BROWSER_BODY_ARTIFACT_BYTES = 1_048_576
 ACTION_LIFETIME = timedelta(minutes=10)
 HANDOFF_LIFETIME = timedelta(minutes=5)
+# How long a started action may take to report, and what is saved when it never
+# does. A result that arrives later still replaces it (``result_unknown``).
+ACTION_RESULT_WAIT = timedelta(minutes=10)
+UNKNOWN_ACTION_RESULT = "Result unknown; the action may have taken effect."
 SENSITIVE_HEADER_FRAGMENTS = (
     "authorization",
     "cookie",
@@ -466,6 +470,7 @@ class BrowserSecurityService:
             )
             (await self._create(session, "browser_session.created", "system"))
             sessions = [session]
+        await self._settle_lost_actions(engagement_id)
         return BrowserWorkspace(
             identities=identities,
             sessions=sessions,
@@ -1034,10 +1039,67 @@ class BrowserSecurityService:
         self, action_id: str, request: BrowserActionResultRequest
     ) -> BrowserAction:
         action = await self.store.get(BrowserAction, action_id)
-        if action.status != BrowserActionStatus.EXECUTING:
-            raise BrowserWorkflowError("only executing browser actions can finish")
         for evidence_id in request.evidence_ids:
             (await self._owned(Evidence, evidence_id, action.engagement_id))
+        if action.status == BrowserActionStatus.EXECUTING:
+            try:
+                return await self._save_action_result(
+                    action, request, request.expected_revision
+                )
+            except ConflictError:
+                # diagnostic-expected: the wait for this result may have ended
+                # just now; anything else is raised again.
+                action = await self.store.get(BrowserAction, action_id)
+                if not self._result_unknown(action):
+                    raise
+        if not self._result_unknown(action):
+            raise BrowserWorkflowError("only executing browser actions can finish")
+        if request.result.get("result_unknown") is True:
+            return action
+        # The desktop still holds the revision it started the action with.
+        return await self._save_action_result(action, request, action.revision)
+
+    @staticmethod
+    def _result_unknown(action: BrowserAction) -> bool:
+        return (
+            action.status == BrowserActionStatus.FAILED
+            and action.result.get("result_unknown") is True
+        )
+
+    async def _settle_lost_actions(self, engagement_id: str) -> None:
+        """Fail started actions whose desktop never reported a result.
+
+        The desktop that ran one may have closed its tab or reloaded, so its
+        effect is unknown rather than absent. Nothing else changes an executing
+        action, so its last update is when it started.
+        """
+
+        for action in await self.store.find_entities(
+            BrowserAction,
+            {"status": BrowserActionStatus.EXECUTING.value},
+            engagement_id=engagement_id,
+        ):
+            if utc_now() < action.updated_at + ACTION_RESULT_WAIT:
+                continue
+            try:
+                await self._save_action_result(
+                    action,
+                    BrowserActionResultRequest(
+                        expected_revision=action.revision,
+                        device_id="system",
+                        state="failed",
+                        result={"result_unknown": True},
+                        error=UNKNOWN_ACTION_RESULT,
+                    ),
+                    action.revision,
+                )
+            except ConflictError:
+                # diagnostic-expected: its result was saved meanwhile.
+                continue
+
+    async def _save_action_result(
+        self, action: BrowserAction, request: BrowserActionResultRequest, revision: int
+    ) -> BrowserAction:
         status = (
             BrowserActionStatus.COMPLETE
             if request.state == "complete"
@@ -1054,7 +1116,7 @@ class BrowserSecurityService:
             BrowserAction,
             action.id,
             changes,
-            expected_revision=request.expected_revision,
+            expected_revision=revision,
             operation_id=action.id,
             operation_kind="browser_action",
             engagement_id=action.engagement_id,

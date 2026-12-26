@@ -3092,7 +3092,12 @@ class McpCapabilitySnapshot(NebulaModel):
     resources: bool = False
     prompts: bool = False
     instructions: str | None = Field(default=None, max_length=10_000)
+    # When the tools were last listed; ``connection_sha256`` is the connection
+    # that listed them.
     checked_at: datetime | None = None
+    connection_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # The last probe failed; ``detail`` says why and the tools are older.
+    failed_at: datetime | None = None
     detail: str | None = Field(default=None, max_length=1_000)
 
 
