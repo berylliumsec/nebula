@@ -3153,6 +3153,7 @@ class SubagentService:
                 ),
                 chat_session_id=child.id,
                 harness_session_id=child.harness_session_id,
+                control_assistant=child.metadata.get("control_assistant") is True,
                 mcp_server_ids=None,
                 include_knowledge=bool(flags.get("include_knowledge")),
                 allow_cloud_knowledge=bool(flags.get("allow_cloud_knowledge")),

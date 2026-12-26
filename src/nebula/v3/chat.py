@@ -632,6 +632,10 @@ class ChatHistoryConflict(ChatError):
     """Client history diverged from the durable session transcript."""
 
 
+class PausedRuntimeChanged(ChatHistoryConflict):
+    """A paused response's scope or tools changed; it can never resume."""
+
+
 class ProjectHeld(ChatHistoryConflict):
     """The project is held (``ProjectHold``); no chat turn starts until release.
 
@@ -4382,7 +4386,13 @@ class ChatService:
                 # Prepared first: while the turn cannot resume (its provider is
                 # disabled, say) it stays waiting and the next pass retries it.
                 # A routing turn nobody drives is found by no later pass.
-                prepared = await self.prepare_resume(waiting_turn.id)
+                changed: PausedRuntimeChanged | None = None
+                try:
+                    prepared = await self.prepare_resume(waiting_turn.id)
+                except PausedRuntimeChanged as exc:
+                    # diagnostic-expected: the response ends below, with the
+                    # command's result kept in its record.
+                    changed = exc
                 if self.has_active_provider_turn(waiting_turn.id):
                     continue
                 materialized, _entry, _output = await self._materialize_callback_result(
@@ -4391,6 +4401,9 @@ class ChatService:
                     execution,
                     callback_received=bool(execution.metadata.get("results_received")),
                 )
+                if changed is not None:
+                    await self._settle_changed_turn(waiting_turn.id)
+                    continue
                 resumed.append((await self.start_provider_turn(prepared)))
             except Exception as exc:
                 record_caught_exception(
@@ -5136,7 +5149,13 @@ class ChatService:
             expected_revision=pending.revision,
         )
         try:
-            prepared = await self.prepare_resume(latest.id)
+            try:
+                prepared = await self.prepare_resume(latest.id)
+            except (
+                PausedRuntimeChanged
+            ):  # diagnostic-expected: no later pass can resume it either
+                await self._settle_changed_turn(latest.id)
+                return False
             if recovery_subagent is not None:
                 if prepared.turn is None:
                     raise ChatHistoryConflict(
@@ -5306,6 +5325,36 @@ class ChatService:
             if recorded is not None and key in recorded and key not in restored:
                 restored[key] = recorded[key]
         return restored
+
+    async def prepare_operator_resume(self, turn_id: str) -> PreparedChat:
+        """Prepare a Resume; one that can never succeed also ends the response."""
+
+        try:
+            return await self.prepare_resume(turn_id)
+        except PausedRuntimeChanged:
+            await self._settle_changed_turn(turn_id)
+            raise
+
+    async def _settle_changed_turn(self, turn_id: str) -> None:
+        """End a paused response whose scope or tools changed, saying why.
+
+        Its scope revision never comes back, so waiting would only keep the
+        conversation from taking another message.
+        """
+
+        turn = await self.store.get(ChatTurn, turn_id)
+        reason = (
+            "the project's scope or tool settings changed while this response "
+            "was paused, so it could not continue"
+        )
+        if turn.status == ChatTurnStatus.WAITING_APPROVAL:
+            reason += " and the action waiting for approval did not run"
+        reason += ". Send a message to continue with the current settings"
+        await self._pause_running_session_goal(
+            turn.session_id,
+            f"{reason[0].upper()}{reason[1:]}, or resume the goal.",
+        )
+        await self._settle_unresumed_turn(turn_id, reason)
 
     async def _settle_unresumed_turn(self, turn_id: str, reason: str) -> None:
         """Stop an interrupted turn that restart recovery will not resume."""
@@ -6748,7 +6797,12 @@ class ChatService:
             if await is_held(self.store, turn.engagement_id, turn.session_id):
                 # The decision stays recorded; a pass after release resumes it.
                 return False
-            await self.start_provider_turn(await self.prepare_resume(turn.id))
+            try:
+                prepared = await self.prepare_resume(turn.id)
+            except PausedRuntimeChanged:  # diagnostic-expected: the response ends with the reason and the operator's next message is taken
+                await self._settle_changed_turn(turn.id)
+                return False
+            await self.start_provider_turn(prepared)
             return True
 
     async def reconcile_decided_approvals(self) -> list[str]:
@@ -17468,7 +17522,7 @@ class ChatService:
                 getattr(components, "runtime_digest", None),
             )
         ):
-            raise ChatHistoryConflict(
+            raise PausedRuntimeChanged(
                 "automation runtime or scope changed while the response was paused"
             )
         resolved_model = provider.require(model_request)

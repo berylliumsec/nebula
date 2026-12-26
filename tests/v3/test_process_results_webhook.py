@@ -24,8 +24,18 @@ from nebula.v3.automation_runtime import (
     ProcessResultsRequest,
     RunCommandRequest,
 )
-from nebula.v3.automation_tools import AutomationBroker, AutomationToolComponents
-from nebula.v3.chat import ChatService, PreparedChat
+from nebula.v3.automation_tools import (
+    AutomationBroker,
+    AutomationToolComponents,
+    AutomationToolPlatform,
+)
+from nebula.v3.chat import (
+    ChatCompletionRequest,
+    ChatRequestMessage,
+    ChatService,
+    PausedRuntimeChanged,
+    PreparedChat,
+)
 from nebula.v3.chat_turn_ledger import ChatTurnLedger
 from nebula.v3.database import ChatTurnStepEventRow
 from nebula.v3.domain import (
@@ -33,6 +43,8 @@ from nebula.v3.domain import (
     ApprovalStatus,
     AutomationApprovalPolicy,
     AutomationNetworkMode,
+    ChatGoal,
+    ChatGoalStatus,
     ChatMessage,
     ChatRole,
     ChatSession,
@@ -680,6 +692,121 @@ async def test_approved_background_command_waits_for_its_callback(tmp_path):
         await chat.shutdown()
 
     (await scenario())
+
+
+@pytest.mark.parametrize("waits_for", ["approval", "command", "operator resume"])
+async def test_scope_edit_ends_a_paused_response_instead_of_stranding_the_chat(
+    tmp_path, monkeypatch, waits_for: str
+):
+    """The paused scope revision never returns, so the response can only end."""
+
+    command = waits_for == "command"
+    manager, store, _, _, provider, _ = await _approved_background_command_chat(
+        tmp_path,
+        approval_policy=(
+            AutomationApprovalPolicy.NEVER
+            if command
+            else AutomationApprovalPolicy.ALWAYS
+        ),
+        defer_turn_creation=True,
+    )
+
+    def workspace(engagement_id: str) -> Path:
+        return tmp_path / "workspaces" / engagement_id
+
+    chat = ChatService(
+        store,
+        provider_factory=lambda _: provider,
+        worker_id="worker",
+        artifact_store=manager.artifact_store,
+        automation_tool_platform=AutomationToolPlatform(
+            manager=manager,
+            store=store,
+            artifact_store=manager.artifact_store,
+            workspace_resolver=workspace,
+        ),
+        workspace_resolver=workspace,
+    )
+    monkeypatch.setattr(ProviderProfile, "tools_verified_for", lambda *_: True)
+    profile = await store.get(ProviderProfile, "provider")
+    await store.update(
+        ProviderProfile,
+        profile.id,
+        {
+            "metadata": {
+                **profile.metadata,
+                "options": {"context_window": 200_000, "max_output_tokens": 4_000},
+            }
+        },
+        expected_revision=profile.revision,
+    )
+    session = await store.get(ChatSession, "session-approval")
+
+    def message(content: str) -> ChatCompletionRequest:
+        return ChatCompletionRequest(
+            provider_id=profile.id,
+            engagement_id=session.engagement_id,
+            session_id=session.id,
+            model="model-a",
+            messages=[ChatRequestMessage(role=ChatRole.USER, content=content)],
+            include_knowledge=False,
+            tools_enabled=True,
+            stream=True,
+        )
+
+    turn_id = await chat.start_provider_turn(await chat.prepare_async(message("scan")))
+    async for _ in chat.follow_provider_turn(turn_id):
+        pass
+    goal = await store.create(
+        ChatGoal(
+            engagement_id=session.engagement_id,
+            session_id=session.id,
+            objective="Scan it",
+            completion_criteria=["Ports listed"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    project = await store.get(Engagement, session.engagement_id)
+    scope = await store.get(ScopePolicy, project.scope_policy_id)
+    await store.update(
+        ScopePolicy,
+        scope.id,
+        {"allowed_domains": ["new.example"]},
+        expected_revision=scope.revision,
+    )
+
+    if command:
+        paused = await store.get(ChatTurn, turn_id)
+        assert paused.status == ChatTurnStatus.WAITING_CALLBACK
+        process_id = (await chat._turn_history(paused))[-1]["process_id"]
+        await manager.accept_results(
+            process_id,
+            _results_key(manager, process_id),
+            ProcessResultsRequest(status="complete", summary="ports enumerated"),
+        )
+        await chat.recovery_tick()
+    else:
+        await _approve_pending(store, turn_id)
+        if waits_for == "approval":
+            await chat.recovery_tick()
+        else:
+            with pytest.raises(PausedRuntimeChanged):
+                await chat.prepare_operator_resume(turn_id)
+
+    ended = await store.get(ChatTurn, turn_id)
+    assert ended.status == ChatTurnStatus.CANCELLED
+    assert "scope or tool settings changed" in (ended.error or "")
+    assert ("did not run" in ended.error) is not command
+    if command:
+        entry = (await chat._turn_history(ended))[-1]
+        assert entry["status"] == "complete"
+        assert entry["result_summary"] == "ports enumerated"
+    goal = await store.get(ChatGoal, goal.id)
+    assert goal.status == ChatGoalStatus.PAUSED
+    assert "scope or tool settings changed" in (goal.blocked_reason or "")
+    # The conversation takes the next message again.
+    await chat.prepare_async(message("continue"))
+    await chat.shutdown()
 
 
 async def test_interrupted_turn_returns_to_its_approved_call(tmp_path):

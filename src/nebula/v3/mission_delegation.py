@@ -22,6 +22,7 @@ from .domain import (
     ApprovalStatus,
     ChatBackend,
     ChatMessage,
+    ChatSession,
     ChatSubagent,
     ChatSubagentStatus,
     ChatTurn,
@@ -728,6 +729,16 @@ class DelegatedMissionService:
                                 # release instead of failing the Mission.
                                 await asyncio.sleep(HELD_RECHECK_SECONDS)
                                 continue
+                            if (
+                                await self.chat.pending_turn(
+                                    str(run.metadata["supervisor_chat_session_id"])
+                                )
+                                is not None
+                            ):
+                                # The operator asked something in this chat;
+                                # the last turn follows that answer.
+                                await asyncio.sleep(0.25)
+                                continue
                             await self._synthesize(
                                 run, calls=calls, artifact_queries=artifact_queries
                             )
@@ -788,14 +799,17 @@ class DelegatedMissionService:
             else max(0, run.budget.max_artifact_queries - artifact_queries)
         )
         session_id = str(run.metadata["supervisor_chat_session_id"])
+        # The operator may have moved this chat to another model or account, which
+        # also gives it another harness session.
+        chat = await self.store.get(ChatSession, session_id)
         prompt = "All delegated work has settled. Review the child reports in this conversation and give the final Mission result with evidence and unresolved issues."
-        if run.backend == RunBackend.NATIVE:
+        if chat.backend == ChatBackend.PROVIDER:
             prepared = await self.chat.prepare_async(
                 ChatCompletionRequest(
                     engagement_id=run.engagement_id,
                     session_id=session_id,
-                    provider_id=run.supervisor_provider_id,
-                    model=run.supervisor_model,
+                    provider_id=chat.provider_profile_id,
+                    model=chat.model,
                     messages=[ChatRequestMessage(role=ChatRole.USER, content=prompt)],
                     mcp_server_ids=run.runtime_snapshot.get("mcp_server_ids", []),
                     tools_enabled=run.runtime_snapshot.get("tools_enabled", False),
@@ -814,11 +828,11 @@ class DelegatedMissionService:
         else:
             session, turn, harness_turn = await self.harness.prepare_chat(
                 engagement_id=run.engagement_id,
-                profile_id=run.harness_profile_id or "",
-                model=run.supervisor_model,
+                profile_id=chat.harness_profile_id or "",
+                model=chat.model,
                 prompt=prompt,
                 chat_session_id=session_id,
-                harness_session_id=run.harness_session_id,
+                harness_session_id=chat.harness_session_id,
                 mcp_server_ids=run.runtime_snapshot.get("mcp_server_ids", []),
                 allow_remote_mcp=run.runtime_snapshot.get(
                     "remote_mcp_confirmed", False
