@@ -6,6 +6,7 @@ from .async_utils import call_async, off_loop
 
 from .async_utils import MaybeAsync
 
+from .chat_media import image_tokens
 from .diagnostics import record_caught_exception
 
 import asyncio
@@ -861,12 +862,14 @@ def estimate_messages(messages: Iterable[ModelMessage], instructions: str = "") 
                 continue
             if block.get("type") == "image":
                 # Raw/base64 bytes do not map to text tokens. Reserve a conservative
-                # image budget and count only textual metadata here.
-                total += 2_048
+                # image budget and count only textual metadata here. A part of a
+                # long image names its size: several of them add up.
+                size = block.get("size")
+                total += image_tokens(*size) if size else 2_048
                 text_metadata = {
                     key: value
                     for key, value in block.items()
-                    if key not in {"data", "image_url", "url"}
+                    if key not in {"data", "image_url", "url", "size"}
                 }
                 total += estimate_tokens(
                     json.dumps(text_metadata, ensure_ascii=False, separators=(",", ":"))

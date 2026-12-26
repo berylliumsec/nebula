@@ -147,6 +147,7 @@ from .recovery_markers import (
     TURN_GOAL_AUTO_RETRY,
     harness_stop_cause,
 )
+from .chat_media import image_part_allowance
 from .chat import (
     ChatError,
     ChatHistoryConflict,
@@ -3669,6 +3670,10 @@ class CodexAppServerConnection(HarnessConnection):
         self.active_turn_id = None
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for image in images or []:
+            if image.get("type") == "text":
+                # What the next image is: a part of a long one, or scaled.
+                turn_input.append({"type": "text", "text": image["text"]})
+                continue
             turn_input.append(
                 {
                     "type": "image",
@@ -16795,11 +16800,11 @@ class HarnessRuntimeService:
                             content_blocks=blocks,
                         ),
                         turn.engagement_id,
+                        part_tokens=image_part_allowance(session.model),
                     )
                     assert isinstance(resolved_content, list)
-                    turn_options["images"] = [
-                        part for part in resolved_content if part["type"] == "image"
-                    ]
+                    # The first part is the prompt, which travels on its own.
+                    turn_options["images"] = resolved_content[1:]
                 if isinstance(
                     connection, (CodexAppServerConnection, GrokAcpConnection)
                 ):

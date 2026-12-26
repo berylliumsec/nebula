@@ -66,6 +66,13 @@ const attach = async (name: string) => {
   await screen.findByRole("button", { name: `Remove ${name}` });
 };
 
+it("says when an attached image is too tall to read in full", async () => {
+  await mount(pending, { uploadChatImage: vi.fn(async () => ({ artifactId: "tall", previewArtifactId: "preview", mediaType: "image/png", width: 900, height: 30_000,
+    notice: "This image is too tall to read in full. Crop it or attach it in parts." })) });
+  await attach("page.png");
+  expect(await screen.findByRole("alert")).toHaveTextContent("page.png: This image is too tall to read in full. Crop it or attach it in parts.");
+});
+
 it("gives a failed message back above the one being typed", async () => {
   let fail!: (error: Error) => void;
   const { box, streamChat } = await mount(() => new Promise((_resolve, reject) => { fail = reject; }));

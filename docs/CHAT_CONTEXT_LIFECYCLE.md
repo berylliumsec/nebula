@@ -81,6 +81,30 @@ trusted to a summary. A pending approval or recovery turn prevents a new user
 turn before retrieval or compaction. A memory summary never grants permission,
 resolves an operator question, or proves that a tool effect completed.
 
+### Attached images
+
+An image is sent within 2,576 pixels on its long side. When that would leave the
+short side of a long screenshot under 700 pixels, its text could not be read, so
+the stored original is cut into two to four parts of its full width (or height),
+up to 2,400 pixels long with 80 pixels of overlap. Each part follows a text such
+as `Part 2 of 4, top to bottom`. The same image always gives the same parts, so
+the cached beginning of a request stays the same. The last cut images are kept
+in memory (32 MB); the others are cut again when a turn needs them.
+
+A long image is sent as one scaled image, and the model is told so, when:
+
+- it needs more than four parts (over 9,360 pixels). The composer then says
+  "This image is too tall to read in full. Crop it or attach it in parts.";
+- the parts of one message would take more than a quarter of the model's window;
+- the request would pass 90 images or 16 MB of image data. The newest message
+  with parts keeps them if that is enough;
+- the model is not a Claude, GPT or Gemini model. Other routes can refuse more
+  than a few images.
+
+A part counts one token for each 28-pixel square, at most 4,784; any other image
+counts 2,048. A 900 x 9,000 page is about 11,000 tokens in parts. Codex chats get
+the same parts. Claude Code and Grok chats take no attached images.
+
 ## Conversation compaction
 
 `resolve_context_limits` sizes the selected provider/model request. Known

@@ -6045,6 +6045,67 @@ async def test_harness_images_validate_ownership_and_persist_references(tmp_path
     (await scenario())
 
 
+async def test_harness_turn_receives_a_long_page_in_labelled_parts(tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    store, engagement, profile, _mcp, adapter, runtime = await _runtime(tmp_path)
+    page = BytesIO()
+    Image.new("RGB", (900, 9000), "white").save(page, format="PNG")
+    size = {"width": 900, "height": 9000}
+    original = await store.create(
+        runtime.artifact_store.put_bytes(
+            page.getvalue(),
+            engagement_id=engagement.id,
+            media_type="image/png",
+            metadata={"chat_image_original": True},
+        )
+    )
+    preview = await store.create(
+        runtime.artifact_store.put_bytes(
+            page.getvalue(),
+            engagement_id=engagement.id,
+            media_type="image/png",
+            parent_artifact_id=original.id,
+            metadata={"chat_image_preview": True, "metadata_stripped": True, **size},
+        )
+    )
+    await store.update(
+        HarnessProfile,
+        profile.id,
+        {
+            "capabilities": HarnessCapabilities(
+                models=["gpt-test"],
+                model_options=[HarnessModelOptions(model="gpt-test", image_input=True)],
+            )
+        },
+        expected_revision=profile.revision,
+    )
+    _, _, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model="gpt-test",
+        prompt="Read this page",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        content_blocks=[
+            ChatContentBlock(
+                type="image",
+                artifact_id=original.id,
+                metadata={"preview_artifact_id": preview.id, **size},
+            )
+        ],
+    )
+    events = [event async for event in runtime.stream_turn(turn.id)]
+    assert any(event.type == "completed" for event in events), events
+    sent = adapter.connections[0].images[0]
+    assert [part["type"] for part in sent] == ["text", "image"] * 4
+    assert sent[0]["text"] == "Part 1 of 4, top to bottom"
+    await runtime.shutdown()
+
+
 async def test_harness_stream_exposes_saved_identity_before_runtime_and_optional_naming(
     tmp_path,
 ):

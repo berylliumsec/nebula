@@ -2160,6 +2160,7 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
     if (remaining <= 0) { setError("Butler can receive up to four images in one message. Remove one to add another."); return; }
     setUploadingImage(true);
     setError("");
+    const notices: string[] = [];
     try {
       for (const file of files.slice(0, remaining)) {
         if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) throw new Error(`${file.name} must be a PNG, JPEG, or WebP image.`);
@@ -2178,12 +2179,14 @@ export function NebulaControlAssistant({ children, onOpenSetting, onNavigate, on
           contentBase64: dataUrl.slice(dataUrl.indexOf(",") + 1),
         });
         if (activeImageProject.current !== projectId) return;
+        if (saved.notice) notices.push(`${file.name}: ${saved.notice}`);
         setPendingImages((current) => [...current, {
           type: "image", artifactId: saved.artifactId, mediaType: saved.mediaType,
           alt: file.name, metadata: {preview_artifact_id: saved.previewArtifactId, width: saved.width, height: saved.height},
         }]);
       }
-      if (activeImageProject.current === projectId && files.length > remaining) setError(`Attached ${remaining} images. Butler can receive up to four in one message.`);
+      if (files.length > remaining) notices.unshift(`Attached ${remaining} images. Butler can receive up to four in one message.`);
+      if (notices.length && activeImageProject.current === projectId) setError(notices.join(" "));
     } catch (caught) {
       if (activeImageProject.current === projectId) {
         void logDiagnostic({level: "error", eventCode: "interface.nebula_assistant.image_upload_failed", message: "A Butler image could not be attached.", outcome: "failure", stage: "chat-media", retryable: true, exception: caught});
