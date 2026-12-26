@@ -12715,6 +12715,8 @@ test("phone shell keeps the terminal in its own tab and the chat edge to edge", 
   await expect(page.locator(".terminal-connection-status")).toHaveAttribute("title", "Connected");
   const terminalBefore = (await terminal.boundingBox())!;
   expect(terminalBefore.width).toBeGreaterThanOrEqual(viewport.width - 2);
+  // Full screen sits beside the title with its whole border on screen.
+  expect((await page.getByRole("button", { name: "Full screen", exact: true }).boundingBox())!.y).toBeGreaterThanOrEqual(0);
 
   // The key row supplies keys a phone keyboard lacks, without leaving the shell.
   const keys = page.getByRole("toolbar", { name: "Terminal keys" });
@@ -12785,7 +12787,7 @@ test("phone shell keeps the terminal in its own tab and the chat edge to edge", 
   expect(accessibility.violations).toEqual([]);
   await more.getByRole("button", { name: "Files", exact: true }).click();
   await expect(page).toHaveURL(/view=workspace/);
-  await expect(page.getByRole("heading", { name: "Files", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Files", exact: true, level: 2 })).toBeVisible();
   expect(await noOverflow()).toBe(true);
 });
 
