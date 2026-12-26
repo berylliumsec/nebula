@@ -606,7 +606,14 @@ async def serve(
         tls_cert=tls_cert,
         tls_key=tls_key,
         allow_insecure_device_pairing=allow_insecure_device_pairing,
-        allow_browser_diagnostics=allow_browser_diagnostics,
+        # The browser workspace a loopback Core serves reports its own failures;
+        # any other binding stays closed to them unless the operator opted in.
+        allow_browser_diagnostics=_browser_diagnostic_ingress_allowed(
+            host,
+            handshake_stdout=handshake_stdout,
+            allow_remote=allow_remote,
+            explicitly_enabled=allow_browser_diagnostics,
+        ),
         open_browser=open_browser,
         print_ready=True,
         diagnostics_level=diagnostics_level,

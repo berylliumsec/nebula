@@ -9,7 +9,7 @@ from tests.v3.async_test_support import (
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 
 from nebula.v3.api import create_app
-from nebula.v3.domain import ChatSession, Engagement
+from nebula.v3.domain import ChatSession, ChatTurn, ChatTurnStatus, Engagement
 from nebula.v3.storage import NebulaStore
 from nebula.v3.work import WorkCheckIn, WorkCreate, WorkService
 
@@ -70,6 +70,73 @@ async def test_recent_work_updates_filter_finds_parent_chat_in_child_project(tmp
             headers=auth,
         )
     ).json() == []
+
+
+async def test_kernel_work_reads_keep_to_the_requested_project(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    service = WorkService(store)
+    items, updates = {}, {}
+    for name in ("First", "Second"):
+        project = await store.create(Engagement(name=name, work_enabled=True))
+        item = await service.create(
+            project.id, WorkCreate(title=name), actor_id="operator"
+        )
+        items[project.id] = item.id
+        updates[project.id] = (
+            await service.check_in(
+                project.id,
+                item.id,
+                WorkCheckIn(summary=name),
+                actor_kind="operator",
+                actor_id="operator",
+            )
+        ).id
+        chat = await store.create(
+            ChatSession(
+                engagement_id=project.id,
+                title=name,
+                model="fixture",
+                provider_profile_id="fixture-provider",
+            )
+        )
+        await store.create(
+            ChatTurn(
+                engagement_id=project.id,
+                session_id=chat.id,
+                model="fixture",
+                provider_profile_id="fixture-provider",
+                status=ChatTurnStatus.ROUTING,
+            )
+        )
+    first, second = items
+    client = TestClient(create_app(store, auth_token="test-token"))
+    auth = {"Authorization": "Bearer test-token"}
+
+    async def rows(path, **params):
+        response = await client.get(f"/api/v1/work/{path}", params=params, headers=auth)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    for project_id in items:
+        assert [row["id"] for row in await rows("items", engagement_id=project_id)] == [
+            items[project_id]
+        ]
+        assert [
+            row["id"] for row in await rows("updates", engagement_id=project_id)
+        ] == [updates[project_id]]
+        assert [
+            row["engagement_id"]
+            for row in await rows("agents", engagement_id=project_id)
+        ] == [project_id]
+    # Without a project the reads still cover every project.
+    for path in ("items", "updates", "agents"):
+        assert {row["engagement_id"] for row in await rows(path)} == {first, second}
+        both = await client.get(
+            f"/api/v1/work/{path}",
+            params=[("engagement_id", first), ("engagement_id", second)],
+            headers=auth,
+        )
+        assert both.status_code == 409
 
 
 pytestmark = pytest.mark.anyio

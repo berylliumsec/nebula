@@ -67,6 +67,46 @@ def test_browser_diagnostic_ingress_is_loopback_only_unless_explicit():
     )
 
 
+@pytest.mark.parametrize(
+    ("arguments", "accepted"),
+    [
+        (["serve"], True),
+        (["serve", "--host", "0.0.0.0", "--allow-remote"], False),
+        (
+            [
+                "serve",
+                "--host",
+                "0.0.0.0",
+                "--allow-remote",
+                "--allow-browser-diagnostics",
+            ],
+            True,
+        ),
+    ],
+)
+def test_serve_accepts_browser_failures_as_its_help_says(
+    tmp_path, monkeypatch, arguments, accepted
+):
+    from nebula.v3 import runtime_launcher, runtime_service
+
+    launched = {}
+
+    async def serve_runtime(**kwargs):
+        launched.update(kwargs)
+
+    monkeypatch.setattr(
+        runtime_launcher,
+        "retain_bundle",
+        lambda *_args, **_kwargs: (tmp_path / "bundle", "0" * 64),
+    )
+    monkeypatch.setattr(runtime_service, "serve_runtime", serve_runtime)
+    result = CliRunner().invoke(
+        app, [*arguments, "--data-dir", str(tmp_path), "--port", "0"]
+    )
+    assert result.exit_code == 0, result.output
+    assert launched["allow_browser_diagnostics"] is accepted
+
+
 def test_ui_no_auth_implies_lan_and_requires_explicit_unsafe_opt_in(
     tmp_path, monkeypatch
 ):
