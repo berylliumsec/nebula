@@ -14,6 +14,11 @@ still changes in the same commit as the change it counts.
 Writers share an advisory lock per project from their first write. A checkpoint
 publication takes it exclusively, so it still waits for a write in progress.
 
+A later migration that writes rows of these tables and then alters one of them
+in the same transaction needs ``SET CONSTRAINTS ALL IMMEDIATE`` in between, or
+PostgreSQL refuses it for pending trigger events. Restore ``DEFERRED`` before
+further writes: an immediate counter trigger runs before the note it reads.
+
 SQLite has one writer at a time and keeps its triggers.
 """
 

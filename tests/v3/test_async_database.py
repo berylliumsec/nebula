@@ -184,6 +184,40 @@ async def test_cancellation_while_a_connection_returns_keeps_its_pool_slot(
 
 
 @pytest.mark.anyio
+async def test_cancellation_at_any_step_keeps_every_pool_slot(tmp_path):
+    """The close that follows a cancelled reset must not meet the cancel too."""
+
+    database = Database(tmp_path / "core.db")
+    await database.initialize()
+
+    async def work() -> None:
+        async with database.session() as session:
+            await session.execute(
+                text("UPDATE bootstrap_state SET status = 'complete'")
+            )
+
+    try:
+        for step in range(400):
+            task = asyncio.create_task(work())
+            if step % 2:
+                await asyncio.sleep(step % 40 / 10_000)
+            else:
+                for _ in range(step % 40):
+                    await asyncio.sleep(0)
+            task.cancel()
+            (ended,) = await asyncio.gather(task, return_exceptions=True)
+            assert ended is None or isinstance(ended, asyncio.CancelledError)
+        assert database.engine.sync_engine.pool.checkedout() == 0
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                while True:
+                    await work()
+        assert database.engine.sync_engine.pool.checkedout() == 0
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.anyio
 async def test_a_cancelled_statement_releases_the_sqlite_write_lock(
     tmp_path, monkeypatch
 ):

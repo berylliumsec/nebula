@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, TypeVar, cast
+from weakref import WeakKeyDictionary
 
 from alembic import command
 from alembic.config import Config
@@ -122,8 +123,36 @@ class _CancelSafeQueue(AsyncAdaptedQueue):
             raise Empty() from err
 
 
+# The cancellation a task met while its connection was on its way to the pool.
+_met_cancellations: WeakKeyDictionary[asyncio.Task[Any], asyncio.CancelledError] = (
+    WeakKeyDictionary()
+)
+
+
 class _CancelSafePool(AsyncAdaptedQueuePool):
     _queue_class = _CancelSafeQueue
+
+    def _do_return_conn(self, record: Any) -> None:
+        try:
+            super()._do_return_conn(record)
+        finally:
+            _deliver_met_cancellation()
+
+
+def _deliver_met_cancellation() -> None:
+    """Cancel the current task again, now that its slot is back in the pool."""
+
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        # diagnostic-expected: garbage collection can return a connection
+        # outside the event loop, where no task was cancelled.
+        return
+    met = _met_cancellations.pop(task, None) if task is not None else None
+    if task is not None and met is not None:
+        # One request in total, or asyncio.timeout would not know its own.
+        task.uncancel()
+        task.cancel(*met.args)
 
 
 def _reset_returned(connection: Any, _record: Any, state: Any) -> None:
@@ -131,8 +160,9 @@ def _reset_returned(connection: Any, _record: Any, state: Any) -> None:
 
     SQLAlchemy closes a connection whose reset is cancelled but never checks
     its slot in, so each such cancellation shrank the pool for good. Only an
-    ordinary failure returns the slot; the cancellation is delivered again at
-    the task's next await.
+    ordinary failure returns the slot. The cancellation waits until then, as it
+    would also stop the await that closes the connection, and is delivered at
+    the task's next await after it.
     """
 
     if state.transaction_was_reset or state.terminate_only or not state.asyncio_safe:
@@ -142,9 +172,7 @@ def _reset_returned(connection: Any, _record: Any, state: Any) -> None:
     except asyncio.CancelledError as cancelled:
         task = asyncio.current_task()
         if task is not None:
-            # One request in total, or asyncio.timeout would not know its own.
-            task.uncancel()
-            task.cancel(*cancelled.args)
+            _met_cancellations[task] = cancelled
         raise DisconnectionError(
             "a cancelled task was returning this connection"
         ) from cancelled
