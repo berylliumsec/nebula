@@ -14,6 +14,7 @@ from tests.v3.async_test_support import AsyncTestClient as TestClient
 
 from nebula.v3.api import create_app
 from nebula.v3.butler_oversight import (
+    ButlerOversightService,
     acknowledge_incident,
     incident_id,
     project_stream_id,
@@ -52,6 +53,7 @@ from nebula.v3.providers import (
     ProviderKind,
 )
 from nebula.v3.storage import NebulaStore
+from tests.v3.test_butler_harness_resources import _one_project_pass
 
 
 MANAGEMENT_REF = "env:NEBULA_MANAGEMENT_TEST_KEY"
@@ -220,6 +222,71 @@ async def test_low_credit_is_guaranteed_at_boundary_and_deduped_across_projects(
     assert reopened.status == "open" and reopened.acknowledged_at is None
     assert (await _events(store, "one")).count("incident.opened") == 1
     assert (await _events(store, "one")).count("incident.reopened") == 1
+
+
+async def _credit_project(store: NebulaStore) -> None:
+    for provider_id, reference in (("a", MANAGEMENT_REF), ("b", "env:OTHER_KEY")):
+        await store.create(
+            ProviderProfile(
+                id=provider_id,
+                name=provider_id,
+                provider_type="openrouter",
+                openrouter_management_secret_ref=reference,
+            )
+        )
+    await _watched_project(store, "one", "a")
+
+
+async def test_unchanged_balance_readings_add_no_project_events(tmp_path):
+    store = NebulaStore(tmp_path / "credits.db")
+    await _credit_project(store)
+
+    async def read(remaining: float) -> None:
+        assert await record_openrouter_credit(
+            store,
+            snapshot=_snapshot("a", remaining),
+            management_ref=MANAGEMENT_REF,
+        )
+
+    for _ in range(4):
+        await read(10.0)
+    first = [
+        "goal.started",
+        "resource.openrouter_balance_observed",
+        "incident.opened",
+    ]
+    assert await _events(store, "one") == first
+    await read(9.0)
+    await read(10.0)
+    assert await _events(store, "one") == [
+        *first,
+        *["resource.openrouter_balance_observed", "incident.updated"] * 2,
+    ]
+
+
+async def test_low_credit_settles_once_no_active_goal_uses_the_account(tmp_path):
+    store = NebulaStore(tmp_path / "credits.db")
+    await _credit_project(store)
+    await record_openrouter_credit(
+        store, snapshot=_snapshot("a", 10.0), management_ref=MANAGEMENT_REF
+    )
+    oversight = ButlerOversightService(store)
+    await _one_project_pass(oversight, "one")
+    [incident] = await store.list_entities(ButlerIncident)
+    assert incident.status == "open"
+
+    # The incident advises choosing another provider.
+    session = await store.get(ChatSession, "session-one")
+    await store.update(
+        ChatSession,
+        session.id,
+        {"provider_profile_id": "b"},
+        expected_revision=session.revision,
+    )
+    await _one_project_pass(oversight, "one")
+    [incident] = await store.list_entities(ButlerIncident)
+    assert incident.status == "resolved" and incident.resolved_at is not None
+    assert (await _events(store, "one"))[-1] == "incident.resolved"
 
 
 async def test_credit_reader_is_coalesced_by_management_ref_and_saved_after_read(

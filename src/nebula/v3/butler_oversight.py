@@ -1099,6 +1099,44 @@ async def _resolve_storage_incident_in_project(
     )
 
 
+async def resolve_unused_incident(
+    transaction: StoreTransaction,
+    incident: ButlerIncident,
+    *,
+    source: Literal["harness", "openrouter_credits_api"],
+    summary: str,
+) -> None:
+    """Resolve an incident about a runtime the project's goals no longer use."""
+
+    now = utc_now()
+    await transaction.update(
+        ButlerIncident,
+        incident.id,
+        {"status": "resolved", "resolved_at": now},
+        expected_revision=incident.revision,
+    )
+    await _append_project_event(
+        transaction,
+        engagement_id=incident.engagement_id,
+        event_type="incident.resolved",
+        payload=ButlerEventPayload(
+            project_id=incident.engagement_id,
+            source=source,
+            actor_role="core",
+            summary=summary,
+            verification_state="core_observed",
+            evidence_refs=[
+                ButlerEvidenceRef(
+                    kind="incident", id=incident.id, project_id=incident.engagement_id
+                )
+            ],
+            incident_key=incident.incident_key,
+        ),
+        idempotency_key=f"incident-unused:{incident.id}:{incident.revision}",
+        now=now,
+    )
+
+
 async def acknowledge_incident(
     store: NebulaStore,
     *,
@@ -1384,6 +1422,22 @@ class ButlerOversightService:
                     expected_revision=state.revision,
                 )
 
+    async def _settle_unused_resources(self, engagement_id: str) -> None:
+        from .butler_harness_resources import settle_unused_harness_incidents
+        from .butler_resources import settle_unused_credit_incidents
+
+        try:
+            await settle_unused_harness_incidents(self.store, engagement_id)
+            await settle_unused_credit_incidents(self.store, engagement_id)
+        except Exception as exc:
+            record_caught_exception(
+                "butler",
+                "butler.resource_settle_failed",
+                "Unused harness and credit incidents will be settled on the next project check.",
+                exc,
+                stage="resource-settle",
+            )
+
     async def _run_improvements(self, engagement_id: str) -> None:
         if self.improvement_service is None:
             return
@@ -1460,6 +1514,7 @@ class ButlerOversightService:
                 if owned and await is_held(self.store, engagement_id):
                     owned = False
                 if owned:
+                    await self._settle_unused_resources(engagement_id)
                     # The semantic review waits on a model, so it runs beside
                     # this loop: authority, recovery and memory work never wait
                     # for it, and each pass here renews the lease it writes under.
