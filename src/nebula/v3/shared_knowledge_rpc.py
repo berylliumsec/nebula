@@ -83,7 +83,7 @@ class SharedKnowledge:
     def interrupt(self):
         """Core is stopping: end index writes at their next batch.
 
-        Each interrupted write is settled as failed, never as ready, and its
+        Each interrupted write is settled as such, never as ready, and its
         worker is told so that it sends the write to the next host.
         """
         interrupt = getattr(self.index, "interrupt", None)
@@ -204,7 +204,13 @@ class SharedKnowledge:
                         "ready",
                         await self.coordination._clock_ms(session),
                     )
-            except BaseException:
+            except BaseException as error:
+                # A worker whose answer was lost reads here that this was a stop.
+                outcome = (
+                    "interrupted"
+                    if isinstance(error, KnowledgeIndexInterrupted)
+                    else "failed"
+                )
 
                 async def failed():
                     # The physical host operation has ended. Close only its
@@ -224,7 +230,7 @@ class SharedKnowledge:
                             request,
                             "indexing",
                         ):
-                            state.state = "failed"
+                            state.state = outcome
                             state.updated_at_ms = await self.coordination._clock_ms(
                                 session
                             )

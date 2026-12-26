@@ -16,8 +16,10 @@ from uuid import uuid4
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 import uvicorn
 
+from nebula.v3 import interrupted_indexes
 from nebula.v3 import knowledge as knowledge_module
 from nebula.v3 import remote_knowledge as remote_module
 from nebula.v3.artifacts import ArtifactStore
@@ -31,6 +33,7 @@ from nebula.v3.knowledge import ingest_document, ingest_library_item, reindex_do
 from nebula.v3.knowledge_index import (
     ChromaKnowledgeIndex,
     KnowledgeIndexError,
+    KnowledgeIndexInterrupted,
     KnowledgeIndexUnconfirmed,
 )
 from nebula.v3.knowledge_rerank import RerankerStatus
@@ -790,7 +793,7 @@ async def test_a_write_its_host_ended_is_sent_to_the_next_host(boundary, monkeyp
         ingest(boundary, data=b"Authentication login requires care. " * 5_000)
     )
     async with asyncio.timeout(10):
-        while await _index_state(boundary) != "failed":
+        while await _index_state(boundary) != "interrupted":
             await asyncio.sleep(0.02)
     # One small batch ran on the stopping host, which still answers calls.
     assert len(batches) == 1 and batches[0] <= 32 and not adding.done()
@@ -1000,3 +1003,136 @@ async def test_resuming_leaves_changed_sources_alone_and_ends_lost_ones(
     assert (await _statuses(boundary))[lost.name] == "error"
     kept = await store.get(KnowledgeSource, reindexed.id)
     assert kept.status == "indexing" and kept.revision == reindexed.revision + 1
+
+
+async def test_a_handoff_keeps_a_waiting_removal(boundary, monkeypatch):
+    removed = await ingest(boundary, data=b"Authentication login, an old document.")
+    store = boundary.stores[0]
+
+    async def saved():
+        pass
+
+    async with _resuming(boundary) as indexes:
+        async with _uploading(boundary, monkeypatch, 1) as uploads:
+            await store.delete(KnowledgeSource, removed.id)
+            with execution_context(boundary.leases[0]):
+                removal = asyncio.create_task(
+                    knowledge_module.remove_from_index(
+                        store,
+                        boundary.remotes[0].delete_source,
+                        removed.id,
+                        on_saved=saved,
+                    )
+                )
+            await asyncio.sleep(0.1)
+            assert not removal.done()
+            indexes.hand_over()
+            uploads.finish.set()
+            await removal
+    left = boundary.index._collection.get(where={"source_id": removed.id})
+    assert not left["ids"]
+
+
+def _database_away():
+    return OperationalError(
+        "x", {}, Exception("connection refused"), connection_invalidated=True
+    )
+
+
+async def test_waiting_documents_outlast_a_database_outage(boundary, monkeypatch):
+    async with _uploading(boundary, monkeypatch) as uploads:
+        for task in uploads.tasks:
+            task.cancel()
+    monkeypatch.setattr(interrupted_indexes, "DATABASE_RETRY_SECONDS", 0.05)
+    store, away, asked = boundary.stores[0], [True], []
+    get = store.get
+
+    async def unreachable(*args, **kwargs):
+        if away:
+            asked.append(1)
+            raise _database_away()
+        return await get(*args, **kwargs)
+
+    async with _resuming(boundary) as indexes:
+        monkeypatch.setattr(store, "get", unreachable)
+        async with asyncio.timeout(5):
+            while len(asked) < 3:
+                await asyncio.sleep(0.01)
+        assert len(indexes.pending) == 3
+        away.clear()
+        await _until(boundary, "ready", 4)
+
+
+async def test_an_outcome_lost_to_a_database_outage_is_saved_later(
+    boundary, monkeypatch
+):
+    store, lost = boundary.stores[0], []
+    update = store.update
+    writes = []
+    upsert = boundary.index.upsert_source
+
+    def count(source, chunks):
+        writes.append(source.id)
+        upsert(source, chunks)
+
+    async def once(model, identifier, changes, **kwargs):
+        if changes.get("status") == "ready" and not lost:
+            lost.append(1)
+            raise _database_away()
+        return await update(model, identifier, changes, **kwargs)
+
+    monkeypatch.setattr(boundary.index, "upsert_source", count)
+    monkeypatch.setattr(store, "update", once)
+    async with _resuming(boundary):
+        assert (await ingest(boundary)).status == "indexing"
+        await _until(boundary, "ready", 1)
+    # The index was complete, so nothing wrote it again.
+    assert lost and len(writes) == 1
+
+
+async def test_a_file_that_ends_core_while_it_is_read_is_given_up(
+    boundary, monkeypatch
+):
+    async with _uploading(boundary, monkeypatch, 2) as uploads:
+        for task in uploads.tasks:
+            task.cancel()
+    reads = []
+
+    def killed(*_args):
+        reads.append(1)
+        raise SystemError("Core ended here")
+
+    monkeypatch.setattr(interrupted_indexes, "_saved_document", killed)
+    for _ in range(5):
+        async with _resuming(boundary) as indexes:
+            async with asyncio.timeout(5):
+                while indexes.pending or indexes.writing:
+                    await asyncio.sleep(0.01)
+    assert len(reads) == 3
+    assert sorted((await _statuses(boundary)).values()) == ["error", "ready"]
+
+
+async def test_a_stop_whose_answer_was_lost_uses_no_attempt(boundary, monkeypatch):
+    upsert, stops = boundary.index.upsert_source, []
+
+    def stopped(source, chunks):
+        if len(stops) < 5:
+            stops.append(1)
+            raise KnowledgeIndexInterrupted("Core is stopping")
+        upsert(source, chunks)
+
+    monkeypatch.setattr(boundary.index, "upsert_source", stopped)
+    remote = boundary.remotes[0]
+    rpc = remote._rpc
+
+    async def unanswered(action, *args, **kwargs):
+        try:
+            return await rpc(action, *args, **kwargs)
+        except KnowledgeIndexInterrupted as error:
+            raise KnowledgeIndexUnconfirmed("The answer was lost") from error
+
+    monkeypatch.setattr(remote, "_rpc", unanswered)
+    async with _resuming(boundary):
+        assert (await ingest(boundary)).status == "indexing"
+        await _until(boundary, "ready", 1)
+    assert len(stops) == 5

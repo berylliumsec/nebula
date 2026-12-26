@@ -31,6 +31,7 @@ import { useConfirmation, useDialogOpen } from "./DialogSystem";
 import { aiRuntimeLabel, aiRuntimeOptions } from "./aiRuntimes";
 import { BrowserResearchSuite, type BrowserResearchToolView, type RepeaterDraftStore } from "./BrowserResearchSuite";
 import { SecurityBrowserWorkspacePanel } from "./SecurityBrowserWorkspacePanel";
+import { indexedMessage } from "../hooks/useIndexingProgress";
 import { waitForBrowserInterceptListener } from "./browserInterceptReadiness";
 import { browserActionRunning, closeBrowserTab, executeBrowserAction, subscribeBrowserActions } from "./browserActionExecutions";
 
@@ -79,7 +80,7 @@ interface WorkbenchBrowserProps {
   projectId: string;
   scope?: EngagementScopePolicy;
   scopeLoading?: boolean;
-  onAddKnowledgeUrl: (url: string) => Promise<{ id: string; name: string }>;
+  onAddKnowledgeUrl: (url: string) => Promise<{ id: string; name: string; status: string }>;
   onAskNebula: (request: NebulaDraftRequest) => void;
   onAttachContext?: (request: NebulaDraftRequest) => void;
   assistantRuntimeLabel?: string;
@@ -1282,7 +1283,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
       const created = await onAddKnowledgeUrl(activeTab.url);
       setNotice({
         kind: "knowledge",
-        message: `${created.name} is ready for cited retrieval.`,
+        message: indexedMessage(created, `${created.name} is ready for cited retrieval.`),
         sourceId: created.id,
       });
     } catch (caught) {
@@ -1424,7 +1425,7 @@ function ProjectBrowser({ active, initialOpenUrl, initialOpenRequest, api, opera
     setAddingKnowledge(true);
     try {
       const created = await onAddKnowledgeUrl(url);
-      setNotice({ kind: "knowledge", message: `${created.name} is ready for cited retrieval.`, sourceId: created.id });
+      setNotice({ kind: "knowledge", message: indexedMessage(created, `${created.name} is ready for cited retrieval.`), sourceId: created.id });
     } catch (caught) {
       void logCaughtDiagnostic("interface.workbench_browser.web_knowledge_ingest_failed", "A browser URL could not be added to Project Sources.", caught, "workbench_browser");
       setError(errorMessage(caught));

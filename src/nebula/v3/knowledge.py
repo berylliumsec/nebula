@@ -41,10 +41,11 @@ from pypdf import PdfReader
 from .artifacts import ArtifactIntegrityError, ArtifactStore
 from .domain import Artifact, Engagement, KnowledgeSource, LibraryItem, utc_now
 from .async_utils import finish_cleanup
-from .database import RuntimeIndexStateRow
+from .database import RuntimeIndexStateRow, database_unavailable
 from .knowledge_index import (
     KnowledgeIndex,
     KnowledgeIndexError,
+    KnowledgeIndexHostAway,
     KnowledgeIndexInterrupted,
     KnowledgeIndexUnconfirmed,
 )
@@ -142,7 +143,8 @@ class _IndexTurns:
 
     def __init__(self) -> None:
         self.busy = False
-        self.waiting: deque[asyncio.Future[None]] = deque()
+        # Each turn, and whether a later owner can take the work over.
+        self.waiting: deque[tuple[asyncio.Future[None], bool]] = deque()
         self.characters = 0
         # Set while this worker's project is being handed over.
         self.leaving = False
@@ -150,17 +152,20 @@ class _IndexTurns:
         self.resume: Callable[[KnowledgeSource | LibraryItem], None] | None = None
 
     def hand_over(self) -> None:
-        """End every waiting index: its source is saved for the next owner."""
+        """End every waiting index: its source is saved for the next owner.
+
+        A waiting removal stays, since its source is gone and nothing repeats it.
+        """
 
         self.leaving = True
-        for turn in self.waiting:
-            if not turn.done():
+        for turn, resumable in self.waiting:
+            if resumable and not turn.done():
                 turn.set_exception(IndexTurnEnded())
-        self.waiting.clear()
+        self.waiting = deque(item for item in self.waiting if not item[1])
 
     def _next(self) -> None:
         while self.waiting:
-            turn = self.waiting.popleft()
+            turn, _resumable = self.waiting.popleft()
             if not turn.done():
                 turn.set_result(None)
                 return
@@ -173,10 +178,10 @@ class _IndexTurns:
         if self.busy:
             turn = asyncio.get_running_loop().create_future()
             if resumable:
-                self.waiting.append(turn)
+                self.waiting.append((turn, True))
             else:
                 # Nothing repeats a removal, so it follows the running write.
-                self.waiting.appendleft(turn)
+                self.waiting.appendleft((turn, False))
             try:
                 await turn
             except asyncio.CancelledError:
@@ -298,17 +303,22 @@ async def remove_from_index(
             raise
 
 
-async def _published(store: NebulaStore, submitted: _IndexSource) -> bool:
-    """Whether the host saved this exact index request as ready."""
+async def _host_state(store: NebulaStore, submitted: _IndexSource) -> str | None:
+    """What the host saved for this exact index request."""
 
     async with store.database.session() as session:
         state = await session.get(RuntimeIndexStateRow, submitted.id)
-        return (
-            state is not None
-            and state.state == "ready"
-            and state.request_id == submitted.metadata.get("runtime_index_request")
-            and state.digest == submitted.metadata.get("runtime_index_digest")
-        )
+        if (
+            state is None
+            or state.request_id != submitted.metadata.get("runtime_index_request")
+            or state.digest != submitted.metadata.get("runtime_index_digest")
+        ):
+            return None
+        return state.state
+
+
+async def _published(store: NebulaStore, submitted: _IndexSource) -> bool:
+    return await _host_state(store, submitted) == "ready"
 
 
 async def _write_index(
@@ -326,7 +336,10 @@ async def _write_index(
         await index_call(upsert, submitted, chunks)
     except KnowledgeIndexUnconfirmed:
         # The host has finished with the write; what it saved is the result.
-        if not await _published(store, submitted):
+        state = await _host_state(store, submitted)
+        if state == "interrupted":
+            raise KnowledgeIndexHostAway("The host stopped during this write") from None
+        if state != "ready":
             raise
 
 
@@ -429,6 +442,17 @@ async def _publish_index(
     except asyncio.CancelledError:
         leave()
         raise
+    except Exception as exc:
+        if _turns().resume is None or not database_unavailable(exc):
+            raise
+        record_caught_exception(
+            "knowledge",
+            "knowledge.index.outcome_unsaved",
+            "The database was away as a document's index ended; Core checks it again.",
+            exc,
+            stage="knowledge",
+        )
+        return leave()
 
 
 async def settle_interrupted_indexes(

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from uuid import uuid4
 
 from .artifacts import ArtifactStore, ArtifactStoreError
 from .async_utils import finish_cleanup
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .diagnostics import record_diagnostic
+from .database import database_unavailable
 from .domain import Artifact, KnowledgeSource, LibraryItem, utc_now
 from .knowledge import (
     GLOBAL_LIBRARY_ARTIFACT_OWNER,
@@ -27,6 +29,7 @@ from .knowledge import (
     _finish_index,
     _finish_write,
     _index_metadata,
+    _published,
     _saved_document,
     _turns,
     _with_resumes,
@@ -43,6 +46,9 @@ from .runtime_coordination import LeaseLost
 from .storage import ConflictError, NebulaStore, NotFoundError
 
 _Record = KnowledgeSource | LibraryItem
+
+# How long to wait before asking a database that was away again.
+DATABASE_RETRY_SECONDS = 1.0
 
 
 def _request(record: _Record) -> Any:
@@ -106,6 +112,7 @@ class InterruptedIndexes:
             self._wake.set()
 
     async def _run(self) -> None:
+        away = False
         while True:
             await self._wake.wait()
             self._wake.clear()
@@ -119,6 +126,7 @@ class InterruptedIndexes:
                             await self._resume(record)
                         finally:
                             self.writing = False
+                    away = False
                 except IndexTurnEnded:
                     # diagnostic-expected: the project is being handed over.
                     break
@@ -136,7 +144,16 @@ class InterruptedIndexes:
                     self._failed(record, exc, "is indexed again")
                 except Exception as exc:
                     # diagnostic-expected: recorded by _failed.
-                    self._failed(record, exc, "waits for the next start")
+                    if not database_unavailable(exc):
+                        self._failed(record, exc, "waits for the next start")
+                        continue
+                    self.pending[record.id] = record
+                    if not away:
+                        self._failed(
+                            record, exc, "is indexed once the database answers"
+                        )
+                    away = True
+                    await asyncio.sleep(DATABASE_RETRY_SECONDS)
 
     def _failed(self, record: _Record, exc: BaseException, then: str) -> None:
         record_caught_exception(
@@ -151,11 +168,14 @@ class InterruptedIndexes:
     async def _resume(self, record: _Record) -> None:
         model = type(record)
         try:
-            attempt = await self._attempt(model, record)
-            if attempt is None:
+            counted = await self._count(model, record)
+            if counted is None:
                 return
-            submitted, chunks = attempt
             try:
+                attempt = await self._read(model, record, counted)
+                if attempt is None:
+                    return
+                submitted, chunks = attempt
                 await _finish_write(
                     self.index,
                     _write_and_finish(self.store, model, self.index, submitted, chunks),
@@ -163,7 +183,7 @@ class InterruptedIndexes:
             except (KnowledgeIndexInterrupted, asyncio.CancelledError):
                 # A planned stop is not the document's doing. If the write did
                 # finish, its outcome is saved and there is nothing to undo.
-                await finish_cleanup(self._refund(model, submitted))
+                await finish_cleanup(self._refund(model, counted))
                 raise
         except (KnowledgeSourceIndexError, LibraryItemIndexError) as exc:
             # diagnostic-expected: recorded by _failed.
@@ -172,26 +192,30 @@ class InterruptedIndexes:
             # diagnostic-expected: the source was deleted or reindexed meanwhile.
             return
 
-    async def _refund(self, model, submitted: _Record) -> None:
+    async def _refund(self, model, counted: _Record) -> None:
         try:
-            current = await self.store.get(model, submitted.id)
+            current = await self.store.get(model, counted.id)
             if current.status == "indexing":
                 await _finish_index(
                     self.store,
                     model,
-                    submitted,
+                    counted,
                     "indexing",
-                    resumes=submitted.metadata[INDEX_RESUMES] - 1,
+                    resumes=counted.metadata[INDEX_RESUMES] - 1,
                 )
         except (ConflictError, NotFoundError):
             # diagnostic-expected: the source was deleted or reindexed meanwhile.
             return
 
-    async def _attempt(self, model, record: _Record):
-        """Record the attempt before its write, or end the source as ``error``."""
+    async def _count(self, model, record: _Record) -> _Record | None:
+        """Save the attempt first: reading the file can end Core as well."""
 
         current = await self.store.get(model, record.id)
         if current.status != "indexing" or _request(current) != _request(record):
+            return None
+        if await _published(self.store, current):
+            # Its write had finished; only the outcome was not saved.
+            await _finish_index(self.store, model, current, "ready")
             return None
         resumes = current.metadata.get(INDEX_RESUMES, 0)
         if resumes >= MAX_INDEX_RESUMES:
@@ -208,14 +232,30 @@ class InterruptedIndexes:
                 metadata={"entity_id": record.id, "kind": record.entity_kind},
             )
             return None
+        metadata = _with_resumes(current.metadata, resumes + 1)
+        # The request keeps its name: an operator's reindex gives it another.
+        metadata["runtime_index_request"] = _request(current) or str(uuid4())
+        return await self.store.update(
+            model,
+            current.id,
+            {"metadata": metadata},
+            expected_revision=current.revision,
+        )
+
+    async def _read(self, model, record: _Record, current: _Record):
+        """Rebuild the chunks, or end the source as ``error``."""
+
         try:
             if current.artifact_id is None:
                 raise ArtifactStoreError("the document has no saved artifact")
             artifact = await self.store.get(Artifact, current.artifact_id)
             library = isinstance(current, LibraryItem)
-            if artifact.engagement_id != (
-                GLOBAL_LIBRARY_ARTIFACT_OWNER if library else current.engagement_id
-            ):
+            owner = (
+                GLOBAL_LIBRARY_ARTIFACT_OWNER
+                if isinstance(current, LibraryItem)
+                else current.engagement_id
+            )
+            if artifact.engagement_id != owner:
                 raise ArtifactStoreError("the artifact belongs to another owner")
             extracted, chunks = await asyncio.to_thread(
                 _saved_document, self.artifacts, artifact, current
@@ -231,7 +271,7 @@ class InterruptedIndexes:
             self._failed(record, exc, "has no usable saved file")
             return None
         metadata = {
-            **_with_resumes(current.metadata, resumes + 1),
+            **current.metadata,
             **_index_metadata(
                 artifact,
                 chunks=None,
@@ -243,10 +283,7 @@ class InterruptedIndexes:
                 ),
             ),
         }
-        # The request keeps its name: an operator's reindex gives it another.
-        metadata["runtime_index_request"] = (
-            _request(current) or metadata["runtime_index_request"]
-        )
+        metadata["runtime_index_request"] = _request(current)
         metadata.pop("chunks", None)
         return (
             await self.store.update(
