@@ -253,7 +253,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     if (!goal || busy) return;
     const approved = await confirm({
       title: "Cancel this goal?",
-      message: "A cancelled goal is final. It cannot be resumed, and the conversation continues without a goal.",
+      message: "Its running response stops. A cancelled goal is final: it cannot be resumed, and the conversation continues without a goal.",
       confirmLabel: "Cancel goal",
       cancelLabel: "Keep goal",
       tone: "danger",
