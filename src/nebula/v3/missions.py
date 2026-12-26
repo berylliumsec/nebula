@@ -22,7 +22,7 @@ import re
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -34,7 +34,9 @@ from .mission_recurrence import (
     active_series_runs,
     clear_recurrence_failure,
     next_occurrence_id,
+    next_occurrence_time,
     record_recurrence_failure,
+    record_series_end,
     recurrence_stalled,
 )
 from .domain import (
@@ -288,6 +290,7 @@ class MissionService:
             owned_run_ids = set(self._tasks)
 
         stalled_series: list[AgentRun] = []
+        failed_series: list[str] = []
         recoveries: list[AgentRun] = []
         # Only readable runs: one unreadable row must not keep Core from
         # starting and recovering the others.
@@ -300,6 +303,9 @@ class MissionService:
                 continue
             if run.metadata.get("origin") == "api" and recurrence_stalled(run):
                 stalled_series.append(run)
+                continue
+            if run.status == RunStatus.FAILED and run.metadata.get(RECURRENCE_PENDING):
+                failed_series.append(run.id)
                 continue
             if (
                 run.metadata.get("origin") == "api"
@@ -336,6 +342,7 @@ class MissionService:
                             f"queued mission could not be restored: {self._safe_error(exc)}",
                         )
                     )
+                    failed_series.append(run.id)
                     continue
             if (
                 run.id in owned_run_ids
@@ -395,6 +402,9 @@ class MissionService:
                             f"automatic restart recovery could not start: {self._safe_error(exc)}",
                         )
                     )
+                    failed_series.append(latest.id)
+        for run_id in failed_series:
+            await self._record_series_end(run_id)
         for run in stalled_series:
             # The previous Core could not schedule the next occurrence (capacity,
             # configuration, or a missing profile), or stopped first. Retry now
@@ -1392,6 +1402,21 @@ class MissionService:
         )
         if run.status == RunStatus.COMPLETE and not self._closed:
             await self._schedule_recurrence(run)
+        elif run.status == RunStatus.FAILED:
+            await self._record_series_end(run.id)
+
+    async def _record_series_end(self, run_id: str) -> None:
+        try:
+            await record_series_end(self.store, run_id)
+        except Exception as exc:
+            # The run's own outcome is saved; the next start says it again.
+            record_caught_exception(
+                "missions",
+                "missions.recurrence.series_end_failed",
+                "The end of a recurring mission series could not be recorded.",
+                exc,
+                stage="recurrence",
+            )
 
     async def _never_started(self, run: AgentRun) -> bool:
         """Whether a queued run is proven never to have started.
@@ -1496,7 +1521,7 @@ class MissionService:
             stages=prior.metadata.get("stages")
             if isinstance(prior.metadata.get("stages"), list)
             else [],
-            scheduled_for=utc_now() + timedelta(seconds=interval),
+            scheduled_for=next_occurrence_time(prior, interval),
             repeat_interval_seconds=interval,
             recurrence_of_run_id=prior.id,
             series_id=str(prior.metadata.get("series_id") or prior.id),

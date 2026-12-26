@@ -222,6 +222,54 @@ async def test_a_recurring_mission_keeps_repeating_after(tmp_path, path):
     await service.shutdown()
 
 
+@pytest.mark.parametrize("at_startup", [False, True])
+async def test_a_failed_occurrence_says_that_its_series_ended(tmp_path, at_startup):
+    store, engagement, profile, provider = await _project(tmp_path)
+
+    async def fails(_run_id):
+        raise RuntimeError("the model is gone")
+
+    service = _service(store, tmp_path, provider, on_run=fails)
+    if at_startup:
+        # The Core that ran it stopped before it could say so.
+        service._record_series_end = lambda _run_id: asyncio.sleep(0)
+    run = await _start(service, engagement, profile, repeat_interval_seconds=DAY)
+    await _until(store, run.id, RunStatus.FAILED)
+    await _settled(store, run.id) if not at_startup else await asyncio.sleep(0.1)
+    await service.shutdown()
+    for _ in range(2):
+        again = _service(store, tmp_path, provider)
+        await again.startup()
+        await again.shutdown()
+
+    failed = await store.get(AgentRun, run.id)
+    assert "the model is gone" in failed.metadata["recurrence_error"]
+    assert RECURRENCE_PENDING not in failed.metadata
+    events = [item.event_type for item in await store.replay_events(run.id)]
+    assert events.count("run.recurrence_failed") == 1
+    assert await _successors(store, run.id) == []
+
+
+@pytest.mark.parametrize("late", [timedelta(minutes=50), timedelta(days=2, hours=1)])
+async def test_a_daily_mission_keeps_its_time_of_day(tmp_path, late):
+    store, engagement, profile, provider = await _project(tmp_path)
+    service = _service(store, tmp_path, provider)
+    due = utc_now() - late
+    run = await _start(
+        service,
+        engagement,
+        profile,
+        scheduled_for=due,
+        repeat_interval_seconds=DAY,
+    )
+    await _until(store, run.id, RunStatus.COMPLETE)
+    await _settled(store, run.id)
+    [successor] = await _successors(store, run.id)
+    expected = due + timedelta(days=late.days + 1)
+    assert successor.metadata["scheduled_for"] == expected.isoformat()
+    await service.shutdown()
+
+
 async def test_two_workers_scheduling_at_once_save_one_occurrence(tmp_path):
     store, engagement, profile, provider = await _project(tmp_path)
     prior = await store.create(

@@ -26,7 +26,7 @@ const { workspace, saved, live } = vi.hoisted(() => {
     onReady: undefined as undefined | (() => void),
   };
   const request = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path.startsWith("work/items?")) {
+    if (path.startsWith("work/items?") || /^engagements\/[^/]+\/work(\?|$)/.test(path) && !init?.method) {
       const query = new URLSearchParams(path.split("?")[1]);
       const offset = Number(query.get("offset") ?? 0);
       const limit = Number(query.get("limit") ?? 500);
@@ -65,7 +65,6 @@ const { workspace, saved, live } = vi.hoisted(() => {
       return update;
     }
     if (path.endsWith("/work/item-1/updates")) return saved.updates;
-    if (path.endsWith("/work")) return saved.items;
     if (path.endsWith("/work-stage-rollup")) return saved.rollup ?? { engagement_id: project.id, stage: null, finished: false, open_items: 0, closed_items: 0, leads: [] };
     return [];
   });
@@ -121,7 +120,7 @@ describe("Work operator journey", () => {
     api.request.mockImplementationOnce(async (path: string) => { throw unavailable(path); });
     try {
       openItem();
-      await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith("engagements/project-1/work", expect.any(Object)));
+      await vi.waitFor(() => expect(api.request).toHaveBeenCalledWith("engagements/project-1/work?offset=0&limit=500", expect.any(Object)));
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(await screen.findByRole("heading", { name: "Build the search page" }, { timeout: 4_000 })).toBeVisible();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -211,7 +210,7 @@ describe("Work operator journey", () => {
     workspace.api.request.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path.endsWith("/item-1/updates") && init?.method === "POST") { await saving; return original(path, init); }
       if (path.endsWith("/item-2/updates")) return [update];
-      if (path === "engagements/project-2/work") return [other];
+      if (path.startsWith("engagements/project-2/work?")) return [other];
       return original(path, init);
     });
     try {
@@ -512,6 +511,15 @@ describe("Work operator journey", () => {
     expect(screen.queryByRole("link", { name: /Sample project 100/ })).not.toBeInTheDocument();
     await user.type(screen.getByRole("searchbox", { name: "Search projects" }), "Sample project 100");
     expect(screen.getByRole("link", { name: /Sample project 100/ })).toBeVisible();
+  });
+
+  it("shows a project's blocked item behind a full page of newer finished ones", async () => {
+    saved.items = [
+      ...Array.from({ length: 500 }, (_, index) => ({ ...saved.item, id: `done-${index}`, title: `Finished ${index}`, status: "done", assignee_session_id: null })),
+      { ...saved.item, status: "blocked" },
+    ];
+    openItem();
+    expect(await screen.findByRole("heading", { name: "Build the search page" })).toBeVisible();
   });
 
   it("marks a project with no active work as idle", async () => {

@@ -114,7 +114,9 @@ from .mission_recurrence import (
     active_series_runs,
     clear_recurrence_failure,
     next_occurrence_id,
+    next_occurrence_time,
     record_recurrence_failure,
+    record_series_end,
     recurrence_stalled,
 )
 from .mission_time import MissionTimeLimit, OpenHarnessWork, stage_seconds
@@ -11146,6 +11148,15 @@ class HarnessRuntimeService:
                 failure_message="A stalled recurring harness Mission could not be retried at startup.",
                 name=f"harness-recurrence-retry-{run.id}",
             )
+        async for run in self.store.iter_readable_entities(
+            AgentRun,
+            {
+                "backend": RunBackend.HARNESS.value,
+                "status": [RunStatus.FAILED.value, RunStatus.INTERRUPTED.value],
+            },
+        ):
+            if run.metadata.get(RECURRENCE_PENDING):
+                await self._record_series_end(run.id)
         async for interaction in self.store.iter_readable_entities(
             HarnessInteraction, {"status": HarnessInteractionStatus.PENDING.value}
         ):
@@ -17727,6 +17738,8 @@ class HarnessRuntimeService:
                 await self._release_browser_control(latest.id)
             if latest.status == RunStatus.COMPLETE and not self._closed:
                 await self._schedule_harness_recurrence(latest)
+            elif not self._closed:
+                await self._record_series_end(latest.id)
 
     async def _mission_seconds_spent(self, run: AgentRun) -> float:
         """Time earlier stages already used, when a restart continues a run."""
@@ -17754,6 +17767,19 @@ class HarnessRuntimeService:
         if limit is not None:
             await limit.update(turn.id, self.open_work(turn.id), recount=recount)
 
+    async def _record_series_end(self, run_id: str) -> None:
+        try:
+            await record_series_end(self.store, run_id)
+        except Exception as exc:
+            # The run's own outcome is saved; the next start says it again.
+            record_caught_exception(
+                "harnesses",
+                "harnesses.recurrence.series_end_failed",
+                "The end of a recurring harness Mission series could not be recorded.",
+                exc,
+                stage="recurrence",
+            )
+
     async def _retry_harness_recurrence(self, prior: AgentRun) -> None:
         try:
             if self.startup_complete is not None:
@@ -17777,7 +17803,7 @@ class HarnessRuntimeService:
                 successor = await self.start_mission(
                     **harness_mission_request(prior),
                     run_id=successor_id,
-                    scheduled_for=utc_now() + timedelta(seconds=interval),
+                    scheduled_for=next_occurrence_time(prior, interval),
                     repeat_interval_seconds=interval,
                     recurrence_of_run_id=prior.id,
                     series_id=str(prior.metadata.get("series_id") or prior.id),

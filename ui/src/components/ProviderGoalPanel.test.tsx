@@ -224,6 +224,34 @@ it.each(["draft", "running"] as const)("edits goal content while %s", async stat
   await waitFor(() => expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument());
 });
 
+it("leaves the plan and criteria as saved when only the objective is edited", async () => {
+  const current = { ...draft, completionCriteria: ["Proof saved\n- with hashes"], plan: ["Map:\n- readers\n\n- writers", "Fuzz"] };
+  const updateChatGoal = vi.fn().mockResolvedValue(current);
+  const panel = (goal: ChatGoal) => <DialogProvider><ProviderGoalPanel api={{ updateChatGoal } as unknown as ApiClient} sessionId="session" goal={goal} onChange={vi.fn()} /></DialogProvider>;
+  const view = render(panel(current));
+  fireEvent.click(screen.getByRole("button", { name: "Edit goal" }));
+  fireEvent.change(screen.getByLabelText("Objective"), { target: { value: "Revised objective" } });
+  // Butler adds a step while the form is open; an untouched plan does not undo it.
+  view.rerender(panel({ ...current, plan: [...current.plan, "Report"], revision: 2 }));
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(updateChatGoal).toHaveBeenCalledWith("session", {
+    expectedRevision: 2,
+    objective: "Revised objective",
+    completionCriteria: current.completionCriteria,
+    plan: [...current.plan, "Report"],
+  }));
+});
+
+it("keeps an untouched step of several lines whole when another step is added", async () => {
+  const current = { ...draft, plan: ["Map:\n- readers\n- writers", "Fuzz"] };
+  const updateChatGoal = vi.fn().mockResolvedValue(current);
+  render(<DialogProvider><ProviderGoalPanel api={{ updateChatGoal } as unknown as ApiClient} sessionId="session" goal={current} onChange={vi.fn()} /></DialogProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "Edit goal" }));
+  fireEvent.change(screen.getByLabelText("Plan"), { target: { value: `Prepare\n${current.plan.join("\n")}` } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(updateChatGoal).toHaveBeenCalledWith("session", expect.objectContaining({ plan: ["Prepare", ...current.plan] })));
+});
+
 it("keeps an edit draft when Core reports a newer goal revision", async () => {
   const conflict = new ApiError("goal changed", 409);
   const latest = { ...draft, objective: "Changed elsewhere", revision: 3 };

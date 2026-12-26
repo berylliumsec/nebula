@@ -1008,6 +1008,14 @@ async def test_provider_mission_supervisor_creates_child_and_records_result(
         tasks = await store.find_entities(Task, {"run_id": run.id})
         assert {task.title for task in tasks} == {"Mission supervisor", "Routes"}
         assert {task.status for task in tasks} == {TaskStatus.COMPLETE}
+        # The last turn has the first one's tools, and the chat its settings.
+        first, last = provider.parent_requests[0], provider.parent_requests[-1]
+        assert {tool.name for tool in last.tools} == {tool.name for tool in first.tools}
+        session = await store.get(
+            ChatSession, run.metadata["supervisor_chat_session_id"]
+        )
+        assert session.metadata["allow_subagents"] is True
+        assert session.metadata["max_active_subagents"] == 2
         await delegated.shutdown()
         await chat.shutdown()
 

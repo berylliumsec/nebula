@@ -7,6 +7,7 @@ not what it was when the block was produced.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from typing import Any
@@ -16,7 +17,22 @@ import pytest
 from botocore.exceptions import ClientError
 
 import nebula.v3.providers as providers
-from nebula.v3.domain import ChatTurn, ChatTurnStatus, ProviderProfile
+from nebula.v3.chat import ChatService, _RetrievedChunk
+from nebula.v3.domain import (
+    AgentRun,
+    ChatCitation,
+    ChatTurn,
+    ChatTurnStatus,
+    Engagement,
+    KnowledgeSource,
+    ProviderCapabilityVerification,
+    ProviderProfile,
+    ProviderVerificationStatus,
+    RunBackend,
+    RunBudget,
+    RunStatus,
+)
+from nebula.v3.mission_delegation import DelegatedMissionService
 from nebula.v3.providers import (
     AnthropicProvider,
     BedrockProvider,
@@ -32,6 +48,7 @@ from nebula.v3.providers import (
     ToolChoice,
     ToolDefinition,
 )
+from nebula.v3.storage import NebulaStore
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
@@ -283,6 +300,113 @@ async def test_a_tool_turn_finishes_with_valid_thinking_only(
         assert last["tool_choice"] == {"type": "none"}
         assert "Tool calling has" in last["messages"][-1]["content"][-1]["text"]
         assert len(fake.signatures(last)) == min(calls, limit or calls)
+
+
+class MissionClaude(Claude):
+    """A Mission supervisor that starts one subagent, and that subagent."""
+
+    started = False
+
+    def answer(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        if self.started or not any(
+            tool["name"] == "start_subagent" for tool in payload.get("tools") or []
+        ):
+            return [THINK, _text("All done.")]
+        self.started = True
+        return [
+            THINK,
+            {
+                "type": "tool_use",
+                "id": "toolu_start",
+                "name": "start_subagent",
+                "input": {
+                    "task": "Inspect routes.",
+                    "name": "Routes",
+                    "context": None,
+                    "capabilities": {"tool_names": []},
+                },
+            },
+        ]
+
+
+async def test_a_cloud_mission_with_project_knowledge_gives_its_final_result(
+    tmp_path, monkeypatch
+):
+    model = "claude-opus-5-6"
+    fake = MissionClaude()
+    provider = _anthropic(fake, monkeypatch, model)
+    store = NebulaStore(tmp_path / "mission.db")
+    project = await store.create(Engagement(name="Routes"))
+    profile = await store.create(
+        ProviderProfile(
+            id="claude",
+            name="Claude",
+            provider_type="anthropic",
+            model_allowlist=[model],
+            privacy={"local_only": False, "permits_sensitive_data": True},
+            capabilities={"streaming": True, "tool_calling": True},
+            capability_verifications={
+                model: ProviderCapabilityVerification(
+                    model=model, status=ProviderVerificationStatus.VERIFIED
+                )
+            },
+        )
+    )
+    source = await store.create(
+        KnowledgeSource(
+            engagement_id=project.id,
+            name="Notes",
+            source_type="text",
+        )
+    )
+    chat = ChatService(store, provider_factory=lambda _: provider)
+
+    async def retrieve(*_args, **_options):
+        return [
+            _RetrievedChunk(
+                citation=ChatCitation(
+                    source_id=source.id,
+                    name="Notes",
+                    chunk_id="chunk",
+                    excerpt="/admin",
+                ),
+                text="The admin route is /admin.",
+                local_only=False,
+                score=1.0,
+                ordinal=0,
+            )
+        ]
+
+    monkeypatch.setattr(chat, "_retrieve", retrieve)
+    missions = DelegatedMissionService(store, chat, None)
+    run = await missions.start(
+        engagement_id=project.id,
+        name="Route review",
+        objective="Review the routes",
+        backend=RunBackend.NATIVE,
+        provider_id=profile.id,
+        harness_profile_id=None,
+        harness_session_id=None,
+        model=model,
+        subagent_provider_id=None,
+        subagent_model=None,
+        mcp_server_ids=[],
+        stages=[],
+        budget=RunBudget(max_concurrency=2),
+        tools_enabled=False,
+        allow_cloud_tool_results=True,
+    )
+    for _ in range(800):
+        final = await store.get(AgentRun, run.id)
+        if final.status != RunStatus.RUNNING:
+            break
+        await asyncio.sleep(0.02)
+    assert final.status == RunStatus.COMPLETE, final.metadata.get("final_summary")
+    assert final.metadata["synthesis_started"] is True
+    assert final.metadata["final_summary"] == "All done."
+    assert fake.mismatched == 0
+    await missions.shutdown()
+    await chat.shutdown()
 
 
 async def test_thinking_goes_back_in_its_place_between_text(monkeypatch):

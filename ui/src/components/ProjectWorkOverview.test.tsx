@@ -28,7 +28,7 @@ beforeEach(() => { vi.clearAllMocks(); live.onChange = undefined; });
 
 it("shows the newest saved active progress and refreshes it when Core signals a check-in", async () => {
   let current = update("The draft is in progress");
-  workspace.api.request.mockImplementation(async (path: string) => path.endsWith("/work")
+  workspace.api.request.mockImplementation(async (path: string) => path.includes("/work?")
     ? [item("done", "done", "2026-10-04T18:00:00Z"), item("active", "in_progress", "2026-10-04T17:11:00Z"), item("unstarted", "ready", null)]
     : [current]);
   render(<MemoryRouter><ProjectWorkOverview projectId="project-1" /></MemoryRouter>);
@@ -58,7 +58,19 @@ it("recovers from a failed read and clears the previous project when switching",
   await user.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText("No current progress yet")).toBeVisible();
   view.rerender(<MemoryRouter><ProjectWorkOverview projectId="project-2" /></MemoryRouter>);
-  await waitFor(() => expect(workspace.api.request).toHaveBeenCalledWith("engagements/project-2/work", expect.any(Object)));
+  await waitFor(() => expect(workspace.api.request).toHaveBeenCalledWith("engagements/project-2/work?offset=0&limit=500", expect.any(Object)));
   expect(await screen.findByText("second")).toBeVisible();
   expect(screen.queryByText("Temporary read failure")).not.toBeInTheDocument();
+});
+
+it("shows active work behind a full page of newer finished items", async () => {
+  const items = [...Array.from({ length: 500 }, (_, index) => item(`done-${index}`, "done", null)), item("active", "blocked", "2026-10-04T17:11:00Z")];
+  workspace.api.request.mockImplementation(async (path: string) => {
+    if (path.endsWith("/updates")) return [update("Still blocked")];
+    const query = new URLSearchParams(path.split("?")[1]);
+    const offset = Number(query.get("offset") ?? 0);
+    return items.slice(offset, offset + Number(query.get("limit") ?? 500));
+  });
+  render(<MemoryRouter><ProjectWorkOverview projectId="project-1" /></MemoryRouter>);
+  expect(await screen.findByText("Still blocked")).toBeVisible();
 });

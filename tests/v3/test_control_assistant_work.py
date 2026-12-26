@@ -55,6 +55,7 @@ from nebula.v3.domain import (
     ScopePolicy,
     WorkItem,
     WorkUpdate,
+    Task,
 )
 from nebula.v3.runtime_platform import RuntimePlatform, _ControlAssistantScopeBroker
 from nebula.v3.artifacts import ArtifactStore
@@ -1821,6 +1822,28 @@ async def test_control_assistant_updates_chat_and_reuses_saved_mission_retry(
     assert len(calls) == 1
     assert calls[0][2] == {"allow_cloud_tool_results": False}
     assert second["result"] == "an existing retry is already saved in Core"
+
+    # A busy project's newer missions do not hide the saved retry.
+    for index in range(101):
+        await store.create(
+            AgentRun(engagement_id=selected.id, objective=f"Newer {index}")
+        )
+    third = await work.retry_mission(selected.id, retry)
+    assert third["run_id"] == first["run_id"] and len(calls) == 1
+
+    assert (await work.mission_detail(selected.id, run.id))["more_tasks"] is False
+    for index in range(31):
+        await store.create(
+            Task(
+                engagement_id=selected.id,
+                run_id=run.id,
+                specialist_role="scope-planning",
+                title=f"Task {index}",
+                instructions="Review",
+            )
+        )
+    detail = await work.mission_detail(selected.id, run.id)
+    assert (len(detail["tasks"]), detail["more_tasks"]) == (30, True)
 
 
 async def test_butler_discovers_pages_and_saves_chat_priority(tmp_path):

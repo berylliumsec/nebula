@@ -8,7 +8,7 @@ from tests.v3.async_test_support import (
 import pytest
 
 from nebula.v3.butler_oversight import GoalProgressReport, ingest_agent_report
-from nebula.v3.chat_goals import GoalCreate, GoalUpdate, GoalWrite
+from nebula.v3.chat_goals import GoalCreate, GoalUpdate, GoalWrite, moved_active_step
 from nebula.v3.storage import ConflictError
 from tests.v3.test_butler_oversight import _setup, _turn
 
@@ -52,6 +52,43 @@ async def test_goal_update_sets_keeps_and_clears_the_active_plan_step(tmp_path):
         "session-project", update(["One", "Two"], active_plan_index=None)
     )
     assert goal.active_plan_index is None
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [
+        (["Zero", "One", "Two", "Three"], 2),  # a step inserted before it
+        (["Two", "Three"], 0),  # an earlier step removed
+        (["Three", "One", "Two"], 2),  # reordered
+        (["One", "Two, reworded", "Three"], 1),
+        (["One", "Three"], None),  # the step itself removed
+        (["One", "Two a", "Two b", "Three"], None),  # split
+    ],
+)
+async def test_the_active_step_follows_its_text_through_a_plan_edit(
+    tmp_path, after, expected
+):
+    _, _, goals = await _setup(tmp_path)
+    fields = {"objective": "Research", "completion_criteria": ["Evidence"]}
+    goal = await goals.create(
+        "session-project", GoalCreate(plan=["One", "Two", "Three"], **fields)
+    )
+    for plan, marker in (
+        (["One", "Two", "Three"], {"active_plan_index": 1}),
+        (after, {}),
+    ):
+        goal = await goals.update(
+            "session-project",
+            GoalUpdate(expected_revision=goal.revision, plan=plan, **fields, **marker),
+        )
+    assert goal.active_plan_index == expected
+
+
+def test_the_active_step_among_equal_steps_keeps_its_place():
+    assert (
+        moved_active_step(["Fuzz", "Fix", "Fuzz"], ["Map", "Fuzz", "Fix", "Fuzz"], 2)
+        == 3
+    )
 
 
 async def test_progress_report_moves_the_active_plan_step(tmp_path):

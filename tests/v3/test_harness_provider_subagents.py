@@ -645,7 +645,7 @@ async def test_harness_mission_supervisor_uses_chat_gateway_and_records_child(tm
             stages=[],
             budget=RunBudget(max_concurrency=2),
             tools_enabled=False,
-            allow_cloud_tool_results=False,
+            allow_cloud_tool_results=True,
         )
         await _until_saved(
             store,
@@ -660,6 +660,9 @@ async def test_harness_mission_supervisor_uses_chat_gateway_and_records_child(tm
         assert {task.status for task in tasks} == {TaskStatus.COMPLETE}
         assert len(tasks) == 2
         assert calls == 2
+        # The operator's consent to share project knowledge covers the last turn.
+        last = await store.get(ChatTurn, final.metadata["supervisor_chat_turn_id"])
+        assert last.request_snapshot["cloud_knowledge_confirmed"] is True
         await service.shutdown()
         await chat.shutdown()
 

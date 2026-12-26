@@ -101,6 +101,21 @@ function ReviewChoice({ checked, onChange }: { checked: boolean; onChange(value:
 /** The most children Core lets one goal start. */
 const MAX_CHILD_BUDGET = 32;
 
+/** One entry per line, except that a saved entry of several lines stays one while its text is unchanged. */
+function linesToEntries(text: string, saved: string[]): string[] {
+  const lines = text.split("\n");
+  const blocks = saved.map(entry => ({ entry, lines: entry.split("\n") }))
+    .filter(block => block.lines.length > 1)
+    .sort((left, right) => right.lines.length - left.lines.length);
+  const entries: string[] = [];
+  for (let at = 0; at < lines.length;) {
+    const block = blocks.find(item => item.lines.every((line, index) => lines[at + index] === line));
+    entries.push(block ? block.entry : lines[at].trim());
+    at += block ? block.lines.length : 1;
+  }
+  return entries.filter(Boolean);
+}
+
 export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstimate, tokenBudgetAvailable = true, settingsBusy = false, showFullGoal = false, onCreate, onClone, onChange, onWorkDispatched }: {
   api: ApiClient;
   sessionId?: string;
@@ -123,6 +138,8 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const [objective, setObjective] = useState("");
   const [criteria, setCriteria] = useState("");
   const [plan, setPlan] = useState("");
+  // The lists the form was filled from: a saved entry may hold several lines.
+  const [filled, setFilled] = useState<{ completionCriteria: string[]; plan: string[] }>({ completionCriteria: [], plan: [] });
   const [resumeInstruction, setResumeInstruction] = useState(DEFAULT_GOAL_RESUME_INSTRUCTION);
   const invalidResumeInstruction = !resumeInstruction.trim() || resumeInstruction.trim().length > 4_000;
   const [tokenBudget, setTokenBudget] = useState("");
@@ -237,12 +254,12 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
 
   // The form's values as a new goal: what Add goal saves and a clone starts.
   const formDraft = (): ProviderGoalDraft | undefined => {
-    const completionCriteria = criteria.split("\n").map(item => item.trim()).filter(Boolean);
+    const completionCriteria = linesToEntries(criteria, filled.completionCriteria);
     if (!objective.trim() || !completionCriteria.length || invalidTimeBudget || invalidChildBudget) return undefined;
     return {
       objective: objective.trim(),
       completionCriteria,
-      plan: plan.split("\n").map(item => item.trim()).filter(Boolean),
+      plan: linesToEntries(plan, filled.plan),
       ...(resumeInstruction.trim() !== DEFAULT_GOAL_RESUME_INSTRUCTION
         ? { resumeInstruction: resumeInstruction.trim() } : {}),
       ...(tokenBudget ? { tokenBudget: Number(tokenBudget) } : {}),
@@ -273,6 +290,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
     setObjective(goal.objective);
     setCriteria(goal.completionCriteria.join("\n"));
     setPlan(goal.plan.join("\n"));
+    setFilled({ completionCriteria: goal.completionCriteria, plan: goal.plan });
     setResumeInstruction(goal.resumeInstruction ?? DEFAULT_GOAL_RESUME_INSTRUCTION);
     setTokenBudget(goal.tokenBudget?.toString() ?? "");
     setTimeBudget(goal.timeBudgetSeconds ? String(goal.timeBudgetSeconds / 60) : "");
@@ -318,14 +336,16 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
 
   const saveGoal = async () => {
     if (!goal || !sessionId || busy) return;
-    const completionCriteria = criteria.split("\n").map(item => item.trim()).filter(Boolean);
+    // A list the operator left alone is sent as the goal has it now.
+    const completionCriteria = criteria === filled.completionCriteria.join("\n") ? goal.completionCriteria : linesToEntries(criteria, filled.completionCriteria);
+    const planEntries = plan === filled.plan.join("\n") ? goal.plan : linesToEntries(plan, filled.plan);
     if (!objective.trim() || !completionCriteria.length || invalidTimeBudget || invalidChildBudget) return;
     if (invalidResumeInstruction) return;
     const body = (revision: number) => ({
       expectedRevision: revision,
       objective: objective.trim(),
       completionCriteria,
-      plan: plan.split("\n").map(item => item.trim()).filter(Boolean),
+      plan: planEntries,
       ...(resumeInstruction.trim() !== (goal.resumeInstruction ?? DEFAULT_GOAL_RESUME_INSTRUCTION)
         ? { resumeInstruction: resumeInstruction.trim() } : {}),
       ...(tokenBudget ? { tokenBudget: Number(tokenBudget) } : {}),

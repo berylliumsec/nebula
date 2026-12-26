@@ -203,6 +203,36 @@ async def test_an_ended_mission_leaves_no_stage_queued(tmp_path, how, status, ev
         await runtime.shutdown()
 
 
+@pytest.mark.parametrize("how", ["failed", "shutdown", "duration"])
+async def test_an_occurrence_that_broke_off_says_that_its_series_ended(tmp_path, how):
+    store, project, profile, _, adapter, runtime = await _runtime(
+        tmp_path, fail=how == "failed"
+    )
+    if how != "failed":
+        runtime.adapter_factory = lambda _: Blocking()
+    budget = RunBudget(max_duration_seconds=1 if how == "duration" else None)
+    run = await _start(
+        runtime, project, profile, budget=budget, repeat_interval_seconds=3_600
+    )
+    task = runtime._mission_tasks[run.id]
+    if how == "shutdown":
+
+        async def running():
+            return (await _turns(store, run))[0].status == HarnessTurnStatus.RUNNING
+
+        await _wait(running)
+        await runtime.shutdown()
+        await (await _restart(store, tmp_path, adapter)).shutdown()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 20)
+    ended = await store.get(AgentRun, run.id)
+    word = "failed" if how == "duration" else "was interrupted"
+    assert ended.metadata["recurrence_error"].startswith(f"this run {word}")
+    assert "recurrence_pending" not in ended.metadata
+    events = [item.event_type for item in await store.replay_events(run.id)]
+    assert events.count("run.recurrence_failed") == 1
+    await runtime.shutdown()
+
+
 async def _import(runtime, project, profile):
     return await runtime.import_external_session(
         engagement_id=project.id,

@@ -1,3 +1,5 @@
+import type { ApiClient } from "./api/client";
+
 export interface ProjectWorkItem {
   id: string;
   engagement_id: string;
@@ -20,6 +22,28 @@ export interface ProjectWorkUpdate {
   created_at: string;
   source_session_id: string | null;
   source_engagement_id: string | null;
+}
+
+/** Core returns at most this many items in one answer, newest first. */
+const workPageSize = 500;
+
+/** Every item of a Work listing, read in pages; an item that moves to the next page meanwhile counts once. */
+async function readWorkItemPages<T extends { id: string }>(api: Pick<ApiClient, "request">, resource: string, signal?: AbortSignal): Promise<T[]> {
+  const items = new Map<string, T>();
+  for (let offset = 0; ; offset += workPageSize) {
+    const page = await api.request<T[]>(`${resource}?offset=${offset}&limit=${workPageSize}`, { signal });
+    for (const item of page) if (!items.has(item.id)) items.set(item.id, item);
+    if (page.length < workPageSize) return [...items.values()];
+  }
+}
+
+export function readProjectWorkItems<T extends { id: string }>(api: Pick<ApiClient, "request">, projectId: string, signal?: AbortSignal): Promise<T[]> {
+  return readWorkItemPages<T>(api, `engagements/${encodeURIComponent(projectId)}/work`, signal);
+}
+
+/** Core's shared listing of every project's items, which wakes no project worker. */
+export function readAllWorkItems<T extends { id: string }>(api: Pick<ApiClient, "request">, signal?: AbortSignal): Promise<T[]> {
+  return readWorkItemPages<T>(api, "work/items", signal);
 }
 
 export function activeProjectWorkItems<T extends ProjectWorkItem>(items: T[]): T[] {
