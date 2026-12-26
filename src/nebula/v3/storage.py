@@ -348,6 +348,25 @@ class CorruptRecordError(StorageError):
 REVISE_ATTEMPTS = 5
 
 
+def _next_updated_at(payload: Mapping[str, Any]) -> datetime:
+    """Now, but never before the record was created.
+
+    A clock set back would otherwise make a record saved just before it
+    impossible to update until the clock caught up.
+    """
+
+    now = utc_now()
+    created = payload.get("created_at")
+    if isinstance(created, str):
+        try:
+            created = datetime.fromisoformat(created)
+        except ValueError:  # diagnostic-expected: validation reports the stored value
+            return now
+    if not isinstance(created, datetime) or created.tzinfo is None:
+        return now
+    return max(now, created)
+
+
 async def revise_latest(
     store: Any,
     model: type[EntityT],
@@ -882,7 +901,7 @@ class StoreTransaction:
         payload = dict(row.payload)
         payload.update(changes)
         payload["id"] = row.id
-        payload["updated_at"] = utc_now()
+        payload["updated_at"] = _next_updated_at(payload)
         payload["revision"] = row.revision + 1
         try:
             updated, _ = validate_update(model, row.payload, payload, changes)
@@ -3343,7 +3362,7 @@ class NebulaStore:
             payload.update(
                 {
                     "id": entity_id,
-                    "updated_at": utc_now(),
+                    "updated_at": _next_updated_at(payload),
                     "revision": expected_revision + 1,
                 }
             )
@@ -3530,7 +3549,7 @@ class NebulaStore:
             payload.update(
                 {
                     "id": entity_id,
-                    "updated_at": utc_now(),
+                    "updated_at": _next_updated_at(payload),
                     "revision": expected_revision + 1,
                 }
             )

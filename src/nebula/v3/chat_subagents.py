@@ -6270,6 +6270,15 @@ class SubagentService:
         """Settle one child the previous Core left running, or leave it to its recovery."""
 
         turn = await self._child_turn(record)
+        if (
+            preserve_graceful
+            and turn is not None
+            and turn.backend == ChatBackend.HARNESS
+        ):
+            # The harness runtime starts after this pass. It settles the turn
+            # and reads what it used from the ledger; the pass after it
+            # records both here.
+            return
         restoring = getattr(self.chat, "restoring_handoff", False)
         if restoring and turn is not None:
             if turn.status in {
@@ -6317,25 +6326,37 @@ class SubagentService:
             return
         (
             await self._close_child_messages(
-                record, "Core restarted before the subagent read it."
+                record, "The subagent was interrupted before reading it."
             )
         )
-        (
-            await self.store.update(
-                ChatSubagent,
-                record.id,
-                {
-                    "status": ChatSubagentStatus.INTERRUPTED,
-                    "finished_at": utc_now(),
-                    "usage": _add_usage(record.usage, turn.usage)
-                    if turn is not None
-                    else record.usage,
-                    "error": "Core restarted while this subagent was running.",
-                },
-                expected_revision=record.revision,
-            )
+        charge = (
+            turn is not None
+            and turn.usage.total_tokens > 0
+            and await self._ancestor_goal_id(record) is not None
+        )
+        record = await self.store.update(
+            ChatSubagent,
+            record.id,
+            {
+                "status": ChatSubagentStatus.INTERRUPTED,
+                "finished_at": utc_now(),
+                "usage": _add_usage(record.usage, turn.usage)
+                if turn is not None
+                else record.usage,
+                # The turn names what stopped: Core, or only the project's
+                # runtime while Core kept running.
+                "error": _bounded(
+                    (turn.error if turn is not None else None)
+                    or "The process running this subagent stopped before it finished.",
+                    1_000,
+                ),
+                "pending_goal_charge_turn_id": turn.id if charge and turn else None,
+            },
+            expected_revision=record.revision,
         )
         self._notify()
+        if charge and turn is not None:
+            await self._settle_goal_charge(record, turn)
         # A parent parked in wait_subagents survives the restart, so deliver
         # the interruption the same way a settled child is: resume a waiting
         # parent, or post the report once the parent is idle.

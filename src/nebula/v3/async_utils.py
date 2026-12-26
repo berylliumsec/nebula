@@ -6,6 +6,7 @@ from builtins import BaseExceptionGroup
 import inspect
 import asyncio
 from contextlib import AsyncExitStack
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, ParamSpec, TypeVar
 
@@ -33,6 +34,22 @@ async def off_loop(
     if size <= OFF_LOOP_ITEMS:
         return function(*args, **kwargs)
     return await asyncio.to_thread(function, *args, **kwargs)
+
+
+# Longest single sleep of ``sleep_until``.
+WALL_CLOCK_SLICE_SECONDS = 15.0
+
+
+async def sleep_until(when: datetime, now: Callable[[], datetime]) -> None:
+    """Wait until the wall clock reads ``when``.
+
+    One long ``asyncio.sleep`` counts monotonic time: it does not run while
+    the host is suspended and ignores a corrected clock, so work due at a
+    given time would start late. The clock is read again after each slice.
+    """
+
+    while (remaining := (when - now()).total_seconds()) > 0:
+        await asyncio.sleep(min(remaining, WALL_CLOCK_SLICE_SECONDS))
 
 
 async def resolve_workspace(resolver: WorkspaceResolver, project_id: str) -> Path:

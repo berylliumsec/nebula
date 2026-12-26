@@ -342,6 +342,18 @@ def _another_wait(old: dict[str, Any], new: dict[str, Any]) -> bool:
     )
 
 
+def _goal_moved(monitor: ButlerMonitor, goal: ChatGoal, through: datetime) -> bool:
+    """Whether a goal was saved since the monitor last looked at it.
+
+    Marks saved before they carried a revision are compared by time.
+    """
+
+    seen = monitor.goal_marks.get(goal.id, {}).get("revision")
+    if isinstance(seen, int):
+        return goal.revision != seen
+    return monitor.seen_through < goal.updated_at <= through
+
+
 def _event_changed(event: str, old: dict[str, Any], new: dict[str, Any]) -> bool:
     """Whether one event's fields moved since the mark ``old``.
 
@@ -1094,7 +1106,18 @@ class ButlerMonitorService:
                         monitor.id,
                         monitor.wake_count,
                         monitor.failed_wakes,
-                        json.dumps(activity["marks"], sort_keys=True, default=str),
+                        json.dumps(
+                            {
+                                goal_id: {
+                                    name: value
+                                    for name, value in mark.items()
+                                    if name != "revision"
+                                }
+                                for goal_id, mark in activity["marks"].items()
+                            },
+                            sort_keys=True,
+                            default=str,
+                        ),
                     )
                     for monitor, activity in changed
                 )
@@ -1272,6 +1295,9 @@ class ButlerMonitorService:
             None,
         )
         return {
+            # What this mark was read from. The clock can be set back; a
+            # revision only grows.
+            "revision": goal.revision,
             "status": goal.status.value,
             "step": goal.active_plan_index,
             "blocked": goal.described_block_reason or "",
@@ -1304,6 +1330,38 @@ class ButlerMonitorService:
             statement = statement.where(EntityRow.updated_at > after)
         async with self.store.database.session() as database:
             return int(await database.scalar(statement) or 0)
+
+    async def _subgoal_ended_since(
+        self, monitor: ButlerMonitor, goal: ChatGoal, mark: dict[str, Any]
+    ) -> bool:
+        """Whether a sub-goal ended since the goal was last looked at."""
+
+        seen = mark.get("subgoals_ended")
+        if isinstance(seen, int):
+            return await self._ended_subgoals(goal) != seen
+        return bool(await self._ended_subgoals(goal, after=monitor.seen_through))
+
+    async def _revised_marks(
+        self, monitor: ButlerMonitor, scope: list[str], *, exclude: set[str]
+    ) -> list[str]:
+        """Marked goals saved since their mark whatever their saved time says."""
+
+        seen = {
+            goal_id: mark["revision"]
+            for goal_id, mark in monitor.goal_marks.items()
+            if goal_id not in exclude and isinstance(mark.get("revision"), int)
+        }
+        if not seen:
+            return []
+        async with self.store.database.session() as database:
+            rows = await database.execute(
+                select(EntityRow.id, EntityRow.revision).where(
+                    EntityRow.kind == ChatGoal.entity_kind,
+                    EntityRow.engagement_id.in_(scope),
+                    EntityRow.id.in_(sorted(seen)),
+                )
+            )
+            return [goal_id for goal_id, revision in rows if revision != seen[goal_id]]
 
     async def _waiting_on(self, session_id: str) -> str | None:
         """What the goal chat's latest turn waits on the operator for, if it does.
@@ -1466,7 +1524,8 @@ class ButlerMonitorService:
                             }
                         ],
                     }
-                if not (monitor.seen_through < goal.updated_at <= through):
+                mark = monitor.goal_marks.get(goal.id, {})
+                if not _goal_moved(monitor, goal, through):
                     # A reply held back by the interval is due without a new update.
                     # So is a wait for the operator, which may write no goal,
                     # and a sub-goal's end, which writes only the sub-goal.
@@ -1475,9 +1534,7 @@ class ButlerMonitorService:
                         and not await self._wait_changes(monitor, [goal.engagement_id])
                         and not (
                             "subgoals" in monitor.wake_on
-                            and await self._ended_subgoals(
-                                goal, after=monitor.seen_through
-                            )
+                            and await self._subgoal_ended_since(monitor, goal, mark)
                         )
                     ):
                         return None
@@ -1498,6 +1555,7 @@ class ButlerMonitorService:
                             .limit(MARKS_LIMIT)
                         )
                     )
+                rows += await self._revised_marks(monitor, scope, exclude=set(rows))
                 held = [
                     goal_id
                     for goal_id, mark in monitor.goal_marks.items()

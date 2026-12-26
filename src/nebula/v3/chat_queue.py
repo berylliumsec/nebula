@@ -203,6 +203,9 @@ async def _received_message_wakes(store, queue: ChatQueue) -> set[str]:
         key = str(item.get("key") or "")
         if item["status"] != "queued" or not key.startswith(MESSAGE_WAKE_KEY_PREFIX):
             continue
+        if item.get("sent_before"):
+            # The turn that received it was cut off by Core's stop.
+            continue
         try:
             message = await store.get(
                 ChatAgentMessage, key.removeprefix(MESSAGE_WAKE_KEY_PREFIX)
@@ -369,6 +372,14 @@ MONITOR_WAKE_KEY_PREFIX = "butler-monitor-wake:"
 # The wakes among them that carry one peer message, whose id ends the key
 # (butler_monitors.MESSAGE_KEY_PREFIX).
 MESSAGE_WAKE_KEY_PREFIX = MONITOR_WAKE_KEY_PREFIX + "message:"
+# Keys of Butler's checks of a reply's promised steps
+# (butler_monitors.PROMISE_KEY_PREFIX).
+PROMISE_WAKE_KEY_PREFIX = MONITOR_WAKE_KEY_PREFIX + "promise:"
+OFFERED_AGAIN_NOTE = (
+    "\n\nCore stopped during the first try of this check, so it is offered once "
+    "more. That try may already have acted: look at what is done before "
+    "repeating a step."
+)
 
 
 class QueueWrite(BaseModel):
@@ -699,13 +710,25 @@ class ChatQueueService:
                 )
             return await transaction.add(queue.model_copy(update=changes))
 
-    async def review(self, queue, item_id, detail, *, failed_turn_id=None):
+    async def review(
+        self, queue, item_id, detail, *, failed_turn_id=None, core_stopped=False
+    ):
         items = [dict(item) for item in queue.items]
         changes = {}
         for item in items:
             if item["id"] != item_id:
                 continue
-            if str(item.get("key") or "").startswith(MONITOR_WAKE_KEY_PREFIX):
+            key = str(item.get("key") or "")
+            if (
+                core_stopped
+                and key.startswith((PROMISE_WAKE_KEY_PREFIX, MESSAGE_WAKE_KEY_PREFIX))
+                and not item.get("offered_again")
+            ):
+                # No monitor offers these again, so the queue does, once.
+                self._offer_again(item, sent=failed_turn_id is not None)
+                if failed_turn_id:
+                    changes["resume_after_turn_id"] = failed_turn_id
+            elif key.startswith(MONITOR_WAKE_KEY_PREFIX):
                 # A Butler monitor check is Core's, not the operator's: it never
                 # pauses the operator's queue. The monitor offers it again.
                 item.update(status="cancelled", detail=detail, dispatch_failed=True)
@@ -721,6 +744,21 @@ class ChatQueueService:
             {"items": items, **changes},
             expected_revision=queue.revision,
         )
+
+    @staticmethod
+    def _offer_again(item: dict, *, sent: bool) -> None:
+        item.update(
+            status="queued", turn_id=None, harness_turn_id=None, offered_again=True
+        )
+        if sent:
+            item["sent_before"] = True
+            request = dict(item["request"])
+            *earlier, last = request["messages"]
+            request["messages"] = [
+                *earlier,
+                {**last, "content": last["content"] + OFFERED_AGAIN_NOTE},
+            ]
+            item["request"] = request
 
     async def authorization_valid(self, item):
         device_id = item.get("device_id")
@@ -827,6 +865,13 @@ class ChatQueueService:
         if turn.backend != ChatBackend.HARNESS.value or turn.status != "interrupted":
             return False
         return await self.harness.never_reached_vendor(
+            await self.store.get(ChatTurn, turn.id)
+        )
+
+    async def _stopped_by_core(self, turn) -> bool:
+        if turn.backend != ChatBackend.HARNESS.value or turn.status != "interrupted":
+            return False
+        return await self.harness.stopped_by_core(
             await self.store.get(ChatTurn, turn.id)
         )
 
@@ -998,6 +1043,8 @@ class ChatQueueService:
                             queue,
                             sending["id"],
                             "Dispatch was interrupted before a response was linked. Review before retrying as a new message",
+                            # Nothing was sent, whatever cut the claim off.
+                            core_stopped=True,
                         )
                     )
                 return
@@ -1009,7 +1056,12 @@ class ChatQueueService:
             if resumes:
                 return
             if turn.status in TERMINAL:
-                if recovering and await self._never_reached_vendor(turn):
+                # Read from the turn, not from ``recovering``: a queue held at
+                # startup is first looked at when its hold is released.
+                core_stopped = await self._stopped_by_core(turn)
+                if (recovering or core_stopped) and await self._never_reached_vendor(
+                    turn
+                ):
                     # Core stopped between saving this follow-up's response
                     # and sending it: it is sent again, as a provider's is.
                     await self._requeue_unsent(queue, sending["id"], turn.id)
@@ -1020,6 +1072,9 @@ class ChatQueueService:
                             sending["id"],
                             f"Response stopped or failed: {turn.error or turn.status}. Inspect its source turn before retrying as a new message",
                             failed_turn_id=turn.id,
+                            # Core resumes an interrupted provider response
+                            # itself; a harness response it never replays.
+                            core_stopped=core_stopped,
                         )
                     )
                 else:

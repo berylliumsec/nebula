@@ -882,11 +882,11 @@ async def test_orphaned_claim_is_reviewed_on_the_next_poll_without_a_restart(tmp
         real_review = service.review
         lost = []
 
-        async def review_losing_once(queue, item_id, detail):
+        async def review_losing_once(queue, item_id, detail, **options):
             if not lost:
                 lost.append(item_id)
                 raise ConflictError("Queue changed on another device")
-            return await real_review(queue, item_id, detail)
+            return await real_review(queue, item_id, detail, **options)
 
         service.review = review_losing_once
         with pytest.raises(ConflictError):
