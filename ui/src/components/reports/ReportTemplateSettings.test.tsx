@@ -1,16 +1,27 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
+import { startingProject } from "../../test/projectRuntimeStarting";
 import { ReportTemplateSettings } from "./ReportTemplateSettings";
 
-const workspace = vi.hoisted(() => ({ api: { listReportTemplates: vi.fn(), createReportTemplate: vi.fn(), updateReportTemplate: vi.fn() }, engagement: { id: "alpha" } }));
+const workspace = vi.hoisted(() => ({ api: { listReportTemplates: vi.fn(), createReportTemplate: vi.fn(), updateReportTemplate: vi.fn(), projectRuntime: undefined as unknown }, engagement: { id: "alpha" } }));
 vi.mock("../../state/WorkspaceContext", () => ({ useWorkspace: () => workspace }));
 vi.mock("../DialogSystem", () => ({ useConfirmation: () => vi.fn() }));
-vi.mock("../../diagnostics", () => ({ logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({ error }: { error: string }) => <p role="alert">{error}</p> }));
+vi.mock("../../diagnostics", () => ({ logCaughtDiagnostic: vi.fn(), rememberDiagnosticErrorPresentation: vi.fn(), DiagnosticErrorNotice: ({ error }: { error: string }) => <p role="alert">{error}</p> }));
 
 const template = (id: string, name: string, isDefault: boolean) => ({ id, revision: 1, isDefault, rawSpec: {}, spec: { name, version: 1, fields: [], sections: [], limitEnforcement: "advisory" } });
 
-beforeEach(() => { vi.clearAllMocks(); workspace.engagement = { id: "alpha" }; });
+beforeEach(() => { vi.clearAllMocks(); workspace.engagement = { id: "alpha" }; workspace.api.projectRuntime = undefined; });
+
+it("waits for an idle project's worker instead of failing, then lists its templates", async () => {
+  const starting = startingProject();
+  workspace.api.projectRuntime = starting.projectRuntime;
+  workspace.api.listReportTemplates.mockRejectedValueOnce(starting.unavailable("engagements/alpha/report-templates", "idle")).mockResolvedValue([template("a", "Current form", true)]);
+  render(<ReportTemplateSettings />);
+  expect(await screen.findByText("Loading templates…")).toBeVisible();
+  expect(await screen.findByText("Current form", {}, { timeout: 4000 })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 
 it("never lists one project's late templates under another project", async () => {
   let finish: (value: unknown) => void = () => undefined;

@@ -51,6 +51,8 @@
   white-space: nowrap;
 }
 
+.signed { padding: 0 18px; }
+
 .goals {
   display: flex;
   flex-wrap: wrap;
@@ -112,7 +114,7 @@
 
 .field input,
 .field select,
-.field textarea { width: 100%; }
+.field textarea { width: 100%; padding: 10px 12px; }
 
 .fieldHead {
   display: flex;
@@ -248,7 +250,7 @@
   font-weight: var(--weight-semibold);
 }
 
-.section textarea { width: 100%; font-family: inherit; line-height: 1.55; }
+.section textarea { width: 100%; padding: 10px 12px; font-family: inherit; line-height: 1.55; }
 
 .prose {
   color: var(--text);
@@ -292,7 +294,7 @@
   white-space: pre-wrap;
 }
 
-.askInput textarea { width: 100%; }
+.askInput textarea { width: 100%; padding: 10px 12px; }
 
 .ask footer,
 .proposal footer {
@@ -358,7 +360,7 @@
 
 .proposal ins { background: var(--green-muted); color: var(--text); }
 
-.proposal textarea { width: 100%; }
+.proposal textarea { width: 100%; padding: 10px 12px; }
 
 .replaceAll { color: var(--muted); font-size: 11px; }
 

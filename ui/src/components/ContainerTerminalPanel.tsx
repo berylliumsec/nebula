@@ -18,6 +18,7 @@ import {
   SquareTerminal,
   X,
 } from "lucide-react";
+import { readWhenProjectReady } from "../api/projectRuntime";
 import type { ApiClient } from "../api/client";
 import { sameJson, startVisiblePoll } from "../api/visiblePoll";
 import { ContainerTerminalSocket, type ContainerTerminalErrorMetadata, type ContainerTerminalExit, type ContainerTerminalSocketState } from "../api/containerTerminal";
@@ -791,7 +792,8 @@ export function ContainerTerminalPanel({
         // Test and embedding adapters that predate the readiness contract can
         // still restore terminals; real API clients always provide this method.
         if (typeof api.containerTerminalCapabilities === "function") {
-          const capabilities = await api.containerTerminalCapabilities(engagementId, controller.signal);
+          // A project that is still starting has terminals to restore once it answers.
+          const capabilities = await readWhenProjectReady(api.projectRuntime, () => api.containerTerminalCapabilities(engagementId, controller.signal), controller.signal);
           if (controller.signal.aborted) return;
           setTerminalCapabilities(capabilities);
           if (!capabilities.ready) {

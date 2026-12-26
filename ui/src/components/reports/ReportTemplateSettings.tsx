@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bookmark, FileUp, LoaderCircle, Trash2 } from "lucide-react";
+import { readWhenProjectReady } from "../../api/projectRuntime";
 import type { ReportLimitEnforcement, ReportTemplate } from "../../api/types";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../../diagnostics";
 import { useConfirmation } from "../DialogSystem";
@@ -28,19 +29,25 @@ function ProjectReportTemplates() {
   const [open, setOpen] = useState<string>();
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     if (!api || !projectId) return;
     try {
-      setTemplates(await api.listReportTemplates(projectId));
+      // An idle project's worker is still starting: keep saying "Loading" until it answers.
+      const listed = await readWhenProjectReady(api.projectRuntime, () => api.listReportTemplates(projectId), signal);
+      if (!signal?.aborted) setTemplates(listed);
     } catch (caught) {
+      // diagnostic-expected: the section closed or changed project while it waited.
+      if (signal?.aborted) return;
       void logCaughtDiagnostic("interface.report_templates.list_failed", "Report templates could not be listed.", caught, "report_templates");
       setError(caught instanceof Error ? caught.message : "Could not load report templates.");
     }
   }, [api, projectId]);
 
   useEffect(() => {
+    const controller = new AbortController();
     setTemplates(undefined);
-    void load();
+    void load(controller.signal);
+    return () => controller.abort();
   }, [load]);
 
   const importFile = async (file: File) => {
@@ -59,7 +66,7 @@ function ProjectReportTemplates() {
     setBusy("import");
     try {
       // The first template becomes the default; an unread list may already hold one.
-      const existing = templates ?? await api.listReportTemplates(projectId);
+      const existing = templates ?? await readWhenProjectReady(api.projectRuntime, () => api.listReportTemplates(projectId));
       const saved = await api.createReportTemplate(projectId, parsed.spec, !existing.length);
       await load();
       setOpen(saved.id);

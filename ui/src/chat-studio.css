@@ -27,6 +27,7 @@
 .session-layout.chat .session-new-chat:hover,
 .session-layout.chat .session-new-chat:focus-visible { background: var(--surface-hover); }
 .session-layout.chat .session-new-chat > svg { color: var(--blue); }
+.session-layout.chat .session-new-chat small { color: var(--muted); }
 .session-layout.chat .session-list-item.active { background: var(--surface-raised); }
 .session-layout.chat .session-list-item.active::before {
   position: absolute;

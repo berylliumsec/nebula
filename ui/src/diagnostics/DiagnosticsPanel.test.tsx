@@ -233,7 +233,9 @@ describe("DiagnosticsPanel", () => {
     mocks.api.diagnosticsSettings.mockResolvedValue(saved);
     mocks.api.updateDiagnosticsSettings.mockRejectedValueOnce(new ApiError("The diagnostics settings changed in another window.", 409));
     await user.click(screen.getByRole("button", { name: "Save logging levels" }));
-    expect(await screen.findByText(/changed in another window/)).toBeVisible();
+    const refused = await screen.findByText(/changed in another window/);
+    expect(refused).toBeVisible();
+    expect(refused.closest("article")).toContainElement(screen.getByRole("button", { name: "Save logging levels" }));
     await waitFor(() => expect(screen.getByLabelText("storage")).toHaveValue("info"));
     expect(screen.getByLabelText("Global level")).toHaveValue("debug");
     await user.click(screen.getByRole("button", { name: "Save logging levels" }));

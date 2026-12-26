@@ -193,6 +193,7 @@
 .report-review > header { padding: 16px; border-bottom: 1px solid var(--border-soft); }
 .report-review h2 { margin: 0 0 4px; font-size: 12px; }
 .report-review p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.report-review:not(.report-review-embedded) > .resource-relations { padding: 14px 14px 4px; }
 .report-review ul { margin: 0; padding: 8px 14px; list-style: none; }
 .report-review li { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border-soft); }
 .report-review li > svg { color: var(--green); }

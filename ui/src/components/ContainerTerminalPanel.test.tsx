@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
+import { startingProject } from "../test/projectRuntimeStarting";
 import { DialogProvider } from "./DialogSystem";
 import { ContainerTerminalPanel } from "./ContainerTerminalPanel";
 
@@ -233,6 +234,24 @@ describe("ContainerTerminalPanel", () => {
     expect(await screen.findByText("Configured runner is unavailable")).toBeVisible();
     expect(screen.queryByText(/smaller Project workspace/)).not.toBeInTheDocument();
     expect(api.recoverContainerTerminals).not.toHaveBeenCalled();
+  });
+
+  it("waits for a project that is still starting instead of reporting its terminals as lost", async () => {
+    const starting = startingProject();
+    const api = {
+      baseUrl: "http://127.0.0.1:8765/api/v1",
+      getToken: () => "test-token",
+      projectRuntime: starting.projectRuntime,
+      containerTerminalCapabilities: vi.fn()
+        .mockImplementationOnce(async () => { throw starting.unavailable("engagements/project-1/container-terminal/capabilities"); })
+        .mockResolvedValue({ ready: false, errorCode: "runner_unavailable", detail: "Configured runner is unavailable" }),
+      recoverContainerTerminals: vi.fn(),
+    } as unknown as ApiClient;
+
+    renderPanel(api);
+    await waitFor(() => expect(api.containerTerminalCapabilities).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("Configured runner is unavailable", undefined, { timeout: 3_000 })).toBeVisible();
+    expect(screen.queryByText("Terminals could not be restored")).not.toBeInTheDocument();
   });
 
   it("keeps an accessible progress indicator visible while Kali preparation is indeterminate", async () => {

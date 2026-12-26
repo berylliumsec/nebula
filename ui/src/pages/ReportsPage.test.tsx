@@ -104,6 +104,40 @@ describe("report editor", () => {
     await waitFor(() => expect(workspace.deleteReport).toHaveBeenCalledWith("report-1", "project-1", 1));
   });
 
+  it("says beside the export and delete buttons why they failed", async () => {
+    workspace.api = { renderReport: vi.fn().mockRejectedValue(new Error("PDF computation is held.")) };
+    workspace.deleteReport.mockRejectedValueOnce(new Error("Core is busy"));
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    const actions = screen.getByRole("button", { name: "Preview" }).closest<HTMLElement>(".export-actions")!;
+    await user.click(within(actions).getByRole("button", { name: "Preview" }));
+    expect(await within(actions).findByRole("alert")).toHaveTextContent("PDF computation is held.");
+    await user.click(within(actions).getByRole("button", { name: "Delete report" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete report" }));
+    await waitFor(() => expect(within(actions).getByRole("alert")).toHaveTextContent("Core is busy"));
+  });
+
+  it("never creates a report without its template because the templates were not read yet", async () => {
+    let list!: (templates: unknown[]) => void;
+    workspace.api = { listReportTemplates: vi.fn().mockReturnValueOnce(new Promise((resolve) => { list = resolve; })).mockRejectedValue(new Error("Core is busy")) };
+    const user = userEvent.setup();
+    renderReports("/projects/project-1/reports/report-1");
+    await user.click(screen.getAllByRole("button", { name: /New report/ })[0]);
+    let dialog = await screen.findByRole("dialog", { name: "New report" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Portal");
+    expect(within(dialog).getByRole("button", { name: "Create report" })).toBeDisabled();
+    await act(async () => list([{ id: "form", isDefault: true, spec: { name: "Customer form" } }]));
+    expect(within(dialog).getByRole("combobox", { name: "Format" })).toHaveValue("form");
+    expect(within(dialog).getByRole("button", { name: "Create report" })).toBeEnabled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getAllByRole("button", { name: /New report/ })[0]);
+    dialog = await screen.findByRole("dialog", { name: "New report" });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("templates could not be read");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it.each(["leaving", "cancelling"])("creates a slow report without opening it after %s", async (how) => {
     let finish!: (created: ReportSummary) => void;
     workspace.createReport.mockReturnValue(new Promise<ReportSummary>((resolve) => { finish = resolve; }));
