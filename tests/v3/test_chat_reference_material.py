@@ -471,3 +471,211 @@ async def test_excerpts_follow_the_reference_material_and_match_only_the_operato
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_a_resumed_turn_keeps_the_reference_material_when_it_compacts(tmp_path):
+    """The stored message holds none of it, so a resumed turn that rebuilt its
+    conversation dropped the goal's note and progress for the rest of the turn.
+    """
+
+    from nebula.v3.chat_goals import (
+        ChatGoalService,
+        GoalCreate,
+        GoalNoteCreate,
+        GoalWrite,
+    )
+    from nebula.v3.domain import ChatTurn
+    from nebula.v3.providers import ProviderContextLengthError
+    from tests.v3.test_midturn_compaction import (
+        ANSWER,
+        TurnProvider,
+        _compacted,
+        _history,
+    )
+
+    class RefusingSearcher(TurnProvider):
+        """Searches, then refuses the grown request until it is compacted."""
+
+        async def turn_response(self, request: ModelRequest) -> ModelResponse:
+            if self.issued == 2 and not _compacted(request):
+                raise ProviderContextLengthError("maximum context length exceeded")
+            response = await super().turn_response(request)
+            return response.model_copy(
+                update={
+                    "tool_calls": [
+                        call.model_copy(
+                            update={
+                                "name": "knowledge.search",
+                                "arguments": {"query": f"listener {self.issued}"},
+                            }
+                        )
+                        if call.name == "safe_read"
+                        else call
+                        for call in response.tool_calls
+                    ]
+                }
+            )
+
+    note = "Leave host 7 alone."
+    store = NebulaStore(tmp_path / "reference-compaction.db")
+    engagement = await store.create(Engagement(id="eng-compaction", name="Compaction"))
+    payload = _tool_profile().model_dump(mode="python")
+    payload["metadata"]["options"]["context_window"] = 32_768
+    profile = await store.create(ProviderProfile.model_validate(payload))
+    await store.create(_source(engagement.id, text=PORT_DOCUMENT))
+    history = _history(8)
+    session = await store.create(
+        ChatSession(
+            id="session",
+            engagement_id=engagement.id,
+            title="Compaction",
+            provider_profile_id=profile.id,
+            model="model-a",
+            metadata={"message_count": len(history), "last_sequence": len(history)},
+        )
+    )
+    await store.create_many(
+        [
+            ChatMessage(
+                engagement_id=engagement.id,
+                session_id=session.id,
+                sequence=sequence,
+                role=ChatRole.USER if sequence % 2 else ChatRole.ASSISTANT,
+                content=content,
+            )
+            for sequence, content in enumerate(history, start=1)
+        ]
+    )
+    goals = ChatGoalService(store)
+    draft = await goals.create(
+        session.id, GoalCreate(objective="Audit", completion_criteria=["Done"])
+    )
+    await goals.write(
+        session.id, GoalWrite(expected_revision=draft.revision, action="start")
+    )
+    goal = (await goals.add_note(session.id, GoalNoteCreate(text=note))).goal
+    provider = RefusingSearcher(calls=3)
+    provider.config.local = True
+    service = ChatService(store, provider_factory=lambda _: provider)
+    prepared = await service.prepare(
+        ChatCompletionRequest(
+            session_id=session.id,
+            provider_id=profile.id,
+            goal_id=goal.id,
+            allow_agent_messaging=True,
+            messages=[{"role": "user", "content": PORT_QUESTION}],
+            stream=True,
+        )
+    )
+    assert prepared.tools_enabled and prepared.context_snapshot is None
+    assert note in prepared.reference_material
+    assert prepared.turn is not None
+
+    restarted = ChatService(store, provider_factory=lambda _: provider)
+    completion = await restarted.complete(
+        await restarted.prepare_resume(prepared.turn.id)
+    )
+
+    assert completion.message.content == ANSWER
+    rebuilt = [request for request in _turn_requests(provider) if _compacted(request)]
+    assert rebuilt
+    for request in rebuilt:
+        assert prepared.reference_material in str(request.messages[-1].content)
+    # The turn row, which project bundles carry, holds only its part's id.
+    saved = (await store.get(ChatTurn, prepared.turn.id)).request_snapshot
+    assert "reference_material" not in saved
+    assert "reference_material" in saved["snapshot_parts"]
+
+
+async def test_a_turn_saved_without_its_reference_material_still_resumes(tmp_path):
+    from nebula.v3.domain import ChatTurn
+
+    store, service, engagement, profile, provider = await _knowledge_chat(tmp_path)
+    prepared = await service.prepare(
+        ChatCompletionRequest(
+            engagement_id=engagement.id,
+            provider_id=profile.id,
+            messages=[{"role": "user", "content": HELP_QUESTION}],
+            stream=True,
+        )
+    )
+    turn = await store.get(ChatTurn, prepared.turn.id)
+    snapshot = dict(turn.request_snapshot)
+    snapshot.pop("reference_material", None)
+    snapshot["snapshot_parts"] = {
+        key: value
+        for key, value in snapshot["snapshot_parts"].items()
+        if key != "reference_material"
+    }
+    await store.update(
+        ChatTurn,
+        turn.id,
+        {"request_snapshot": snapshot},
+        expected_revision=turn.revision,
+    )
+
+    resumed = await service.prepare_resume(turn.id)
+
+    assert resumed.reference_material == ""
+    assert resumed.model_request == prepared.model_request
+    completion = await service.complete(resumed)
+    assert completion.message.content
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["first-run", "resumed"])
+async def test_a_context_rejection_keeps_the_working_notes_and_survives_a_resume(
+    tmp_path, resumed
+):
+    from nebula.v3.domain import ChatTurn, ChatTurnStatus
+    from tests.v3.test_chat import ContextRejectingProvider
+    from tests.v3.test_chat_leftovers import _recovery_profile
+
+    store = NebulaStore(tmp_path / "notes-recovery.db")
+    engagement = await store.create(Engagement(id="eng-notes", name="Notes"))
+    profile = await store.create(_recovery_profile())
+    session = await store.create(
+        ChatSession(
+            id="session",
+            engagement_id=engagement.id,
+            title="Notes",
+            provider_profile_id=profile.id,
+            model="author/model-a",
+        )
+    )
+    await write_working_notes(
+        store,
+        engagement_id=engagement.id,
+        session_id=session.id,
+        content="Credentials were rotated.",
+        turn_id=None,
+    )
+    provider = ContextRejectingProvider(profile.id)
+    provider.config.default_model = "author/model-a"
+    provider.config.model_allowlist = ["author/model-a"]
+    service = ChatService(store, provider_factory=lambda _: provider)
+    prepared = await service.prepare(
+        ChatCompletionRequest(
+            session_id=session.id,
+            provider_id=profile.id,
+            model="author/model-a",
+            include_knowledge=False,
+            max_output_tokens=300,
+            messages=[{"role": "user", "content": "Continue."}],
+            stream=True,
+        )
+    )
+    if resumed:
+        service = ChatService(store, provider_factory=lambda _: provider)
+        prepared = await service.prepare_resume(prepared.turn.id)
+
+    await service.complete(prepared)
+
+    turn = await store.get(ChatTurn, prepared.turn.id)
+    assert turn.status == ChatTurnStatus.COMPLETE
+    rejected, *_, retried = _turn_requests(provider)
+    assert retried.metadata["context_length_recovery"] == "1"
+    assert WORKING_NOTES_HEADING in str(rejected.messages[-1].content)
+    # The same conversation, notes, instructions and operator cap.
+    assert retried.messages == rejected.messages
+    assert retried.instructions == rejected.instructions
+    assert retried.max_output_tokens == 300

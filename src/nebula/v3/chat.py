@@ -1270,6 +1270,8 @@ class PreparedChat:
     # produced output; each model response's work step records both.
     provider_request_started_at: datetime | None = None
     provider_first_output_at: datetime | None = None
+    # Whether final-answer recovery already added its answer's usage to the turn.
+    answer_usage_recorded: bool = False
     # Scales Core's token estimates to what this provider reported for the
     # conversation (see ``_context_calibration``); None trusts the raw estimate.
     estimate_calibration: float | None = None
@@ -2958,6 +2960,9 @@ _GOAL_TIME_TEN_MINUTE_REMINDER = (
     "and prepare a concise handoff before Core pauses the goal."
 )
 
+
+# Ledger entry key: this subagent wait ended after the goal's time limit passed.
+GOAL_TIME_OVERDUE_WAKE = "goal_time_overdue_wake"
 
 _GOAL_PROGRESS_HEADING = (
     "CORE GOAL PROGRESS FOR THIS TURN (status from Nebula Core, not written by "
@@ -9613,6 +9618,7 @@ class ChatService:
                     "operator_max_output_tokens": request.max_output_tokens,
                     "citations": [item.model_dump(mode="json") for item in citations],
                     "linked_memory": linked_memory_record,
+                    **({"reference_material": reference} if reference else {}),
                     "context_usage": context_usage.model_dump(mode="json"),
                     "mcp_server_ids": [item.id for item in mcp_profiles],
                     "excluded_mcp_server_ids": list(request.excluded_mcp_server_ids),
@@ -9719,6 +9725,7 @@ class ChatService:
                     "operator_max_output_tokens": request.max_output_tokens,
                     "citations": [item.model_dump(mode="json") for item in citations],
                     "linked_memory": linked_memory_record,
+                    **({"reference_material": reference} if reference else {}),
                     "context_usage": context_usage.model_dump(mode="json"),
                     "include_oci_tools": False,
                     "planning_enabled": bool(request.planning_enabled),
@@ -9975,11 +9982,15 @@ class ChatService:
         after = goal.active_elapsed_seconds(now)
         if before >= goal.time_budget_seconds:
             # A turn that waited again after expiry still needs the overdue
-            # handoff instruction on its next provider step.
-            return True
+            # handoff instruction on its next provider step. Once a wait has
+            # ended for it, waking the turn again would only repeat it.
+            return not any(
+                item.get(GOAL_TIME_OVERDUE_WAKE)
+                for item in await self._turn_history(turn)
+            )
         return any(
             before < goal.time_budget_seconds - seconds <= after
-            for seconds in (10 * 60, 5 * 60)
+            for seconds in (10 * 60, 5 * 60, 0)
         )
 
     async def _goal_time_wait_candidates(self) -> list[ChatTurn]:
@@ -10100,7 +10111,7 @@ class ChatService:
                 execution = blocked.execution
                 if prepared.turn is not None:
                     turn = await self._refresh_turn(prepared.turn)
-                    if attempt == 0:
+                    if attempt == 0 and not prepared.answer_usage_recorded:
                         turn = await self._add_usage(turn, response, prepared=prepared)
                     turn = await self.store.update(
                         ChatTurn,
@@ -10159,7 +10170,7 @@ class ChatService:
                 response = await self._complete_final_answer_with_recovery(
                     prepared, retry
                 )
-                if prepared.turn is not None:
+                if prepared.turn is not None and not prepared.answer_usage_recorded:
                     prepared.turn = await self._add_usage(
                         (await self._refresh_turn(prepared.turn)),
                         response,
@@ -10242,11 +10253,9 @@ class ChatService:
                 prepared, request
             )
             if prepared.turn is not None:
-                turn = await self._add_usage(
-                    (await self._refresh_turn(prepared.turn)),
-                    response,
-                    prepared=prepared,
-                )
+                turn = await self._refresh_turn(prepared.turn)
+                if not prepared.answer_usage_recorded:
+                    turn = await self._add_usage(turn, response, prepared=prepared)
                 prepared.turn = await self.store.update(
                     ChatTurn,
                     turn.id,
@@ -10413,6 +10422,7 @@ class ChatService:
         """
 
         problem = "tool_call" if tool_call_rejected else _final_answer_problem(response)
+        prepared.answer_usage_recorded = problem is not None
         if problem is None:
             return response
 
@@ -10629,9 +10639,9 @@ class ChatService:
                 "and compacting the conversation could not make room for the turn's "
                 "tool history; Nebula will not repeat tool work"
             )
-        if (
-            prepared.session is None and prepared.pending_session is None
-        ) or prepared.source_request is None:
+        if (prepared.session is None and prepared.pending_session is None) or (
+            prepared.source_request is None and turn is None
+        ):
             raise ChatConfigurationError(
                 "the provider rejected the request context and the durable conversation "
                 "could not be reassembled safely"
@@ -10639,7 +10649,15 @@ class ChatService:
         refreshed = await self._refresh_context_metadata(
             prepared.provider_profile.id, prepared.provider, prepared.resolved_model
         )
+        output_cap = self._operator_output_cap(prepared, turn)
         messages, canonical = await self._canonical_request_messages(prepared)
+        notes_block = (
+            working_notes_block(
+                (await read_working_notes(self.store, prepared.session.id))
+            )
+            if prepared.session is not None
+            else ""
+        )
         goal = (
             (await self.store.get(ChatGoal, turn.goal_id))
             if turn and turn.goal_id
@@ -10660,7 +10678,7 @@ class ChatService:
                 snapshot,
                 session,
             ) = await self._model_context(
-                requested_output_tokens=prepared.source_request.max_output_tokens,
+                requested_output_tokens=output_cap,
                 profile=refreshed,
                 provider=prepared.provider,
                 model=prepared.resolved_model,
@@ -10680,7 +10698,8 @@ class ChatService:
                     _CHAT_TOOL_INSTRUCTIONS + "\n\n"
                     if failed_request.tools
                     else _NO_TOOL_PREFIX
-                ),
+                )
+                + (estimate_tokens("\n\n" + notes_block) if notes_block else 0),
                 objective=goal.objective if goal is not None else None,
                 goal_history=goal is not None,
                 # The material the rejected request carried, not a new search.
@@ -10704,7 +10723,7 @@ class ChatService:
         limits = resolve_context_limits(
             refreshed,
             model=prepared.resolved_model,
-            requested_output_tokens=prepared.source_request.max_output_tokens,
+            requested_output_tokens=output_cap,
             required_parameters=prepared.required_parameters,
         )
         metadata = {
@@ -10739,6 +10758,10 @@ class ChatService:
                 "metadata": metadata,
             }
         )
+        if notes_block:
+            recovered_base = self._with_working_notes(
+                refreshed, recovered_base, notes_block
+            )
         retry = recovered_base.model_copy(
             update={
                 "instructions": (
@@ -10786,6 +10809,21 @@ class ChatService:
                     expected_revision=latest.revision,
                 )
         return retry
+
+    @staticmethod
+    def _operator_output_cap(
+        prepared: PreparedChat, turn: ChatTurn | None
+    ) -> int | None:
+        """The operator's output cap; a resumed turn has it only in its snapshot."""
+
+        if prepared.source_request is not None:
+            return prepared.source_request.max_output_tokens
+        cap = (
+            turn.request_snapshot.get("operator_max_output_tokens")
+            if turn is not None
+            else None
+        )
+        return cap if isinstance(cap, int) else None
 
     async def _compact_mid_turn(
         self,
@@ -10898,11 +10936,6 @@ class ChatService:
                 else None
             )
         )
-        output_cap = (
-            prepared.source_request.max_output_tokens
-            if prepared.source_request is not None
-            else turn.request_snapshot.get("operator_max_output_tokens")
-        )
         try:
             (
                 model_messages,
@@ -10911,9 +10944,7 @@ class ChatService:
                 snapshot,
                 refreshed_session,
             ) = await self._model_context(
-                requested_output_tokens=(
-                    output_cap if isinstance(output_cap, int) else None
-                ),
+                requested_output_tokens=self._operator_output_cap(prepared, turn),
                 profile=prepared.provider_profile,
                 provider=prepared.provider,
                 model=prepared.resolved_model,
@@ -17005,6 +17036,13 @@ class ChatService:
             return
         output, summary = await self.subagents.wait_result(wait)
         if time_reminder_due:
+            assert turn.goal_id is not None
+            goal = await self.store.get(ChatGoal, turn.goal_id)
+            if (
+                goal.time_budget_seconds is not None
+                and goal.active_elapsed_seconds() >= goal.time_budget_seconds
+            ):
+                entry[GOAL_TIME_OVERDUE_WAKE] = True
             output["goal_time_reminder"] = True
             summary += "; goal time reminder due"
         if stall_due:
@@ -17315,8 +17353,16 @@ class ChatService:
             NativeHookSnapshot.model_validate(item)
             for item in snapshot.get("hook_snapshots", [])
         ]
+        # Turns saved before Core kept it have none.
+        reference_material = str(snapshot.get("reference_material") or "")
         if not turn.tools_enabled:
             resolved_model = provider.require(model_request)
+            try:
+                base_instructions = tools_instruction_base(model_request)
+            except CorruptRecordError:
+                # diagnostic-expected: a turn saved without ownership proof
+                # still resumes; its instructions stand as they were sent.
+                base_instructions = model_request.instructions or ""
             turn = await activate_recovery(turn)
             return PreparedChat(
                 provider=provider,
@@ -17338,6 +17384,8 @@ class ChatService:
                 tools_enabled=False,
                 turn=turn,
                 inputs_persisted=True,
+                base_instructions=base_instructions,
+                reference_material=reference_material,
                 hook_snapshots=hook_snapshots,
                 estimate_calibration=_context_calibration(
                     session.metadata, profile.id, turn.model
@@ -17633,6 +17681,8 @@ class ChatService:
             ),
             tools_enabled=True,
             base_instructions=base_instructions,
+            reference_material=reference_material,
+            required_parameters={"tools"},
             tool_components=components,
             tool_manifest=tool_manifest,
             tool_source_profiles={item.id: item for item in mcp_profiles},

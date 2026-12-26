@@ -34,6 +34,7 @@ REQUEST_SNAPSHOT_PART_KEYS = (
     "skill_snapshots",
     "hook_snapshots",
     "citations",
+    "reference_material",
 )
 """Write-once request-snapshot keys that only turn resume reads back."""
 
@@ -59,6 +60,9 @@ SKILL_PART_FIELDS = ("instructions",)
 
 MIN_PART_BYTES = 1024
 """Smaller values stay inline: a lookup would cost more than it saves."""
+
+ALWAYS_SPLIT_KEYS = frozenset({"reference_material"})
+"""Keys split out at any size: project bundles carry turn rows but no parts."""
 
 TOOLS_OWNERSHIP_KEY = "provider_tools_ownership_version"
 """Bounded compatibility projection retained beside split request parts."""
@@ -123,7 +127,7 @@ def split_request_snapshot(
         if key not in compact:
             continue
         encoded = _canonical(compact[key])
-        if len(encoded) < MIN_PART_BYTES:
+        if len(encoded) < MIN_PART_BYTES and key not in ALWAYS_SPLIT_KEYS:
             continue
         part = _part(encoded, engagement_id=engagement_id, session_id=session_id)
         parts.append(part)

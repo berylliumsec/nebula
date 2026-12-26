@@ -19,6 +19,7 @@ from nebula.v3.chat import (
     ChatError,
     ChatService,
     CompletionHookBlocked,
+    StartHookBlocked,
 )
 from nebula.v3.domain import (
     ChatGoal,
@@ -449,6 +450,67 @@ async def test_required_completion_hook_feedback_reaches_model_and_rechecks_answ
     assert "Missing evidence: cite the dossier" in retry.messages[-1].content
     assert retry.messages[-2].role == "assistant"
     assert retry.messages[-2].content == "Evidence-backed answer [source-a:chunk-a]."
+
+
+@pytest.mark.parametrize(
+    "event, answers",
+    [
+        # The revised answer comes back empty and is asked for again.
+        ("chat.turn.completed", ["First answer.", "", "Revised answer."]),
+        # The answer the hook rejects had itself been asked for again.
+        ("chat.turn.completed", ["", "First answer.", "Revised answer."]),
+        # The explanation of a blocking start hook comes back empty.
+        ("chat.turn.started", ["", "The workspace has another owner."]),
+    ],
+    ids=["revision", "first-answer", "start-hook"],
+)
+async def test_a_recovered_answer_beside_a_hook_is_charged_once(
+    tmp_path, event, answers
+):
+    """Recovery charges each attempt; the hook path charged their sum again."""
+
+    remaining = list(answers)
+
+    class EmptyOnceProvider(FakeProvider):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.metadata.get("operation"):
+                return await super().complete(request)
+            return ModelResponse(
+                provider_id=self.config.id,
+                model="model-a",
+                text=remaining.pop(0),
+                finish_reason="stop",
+                usage=ModelUsage(input_tokens=100, output_tokens=10, total_tokens=110),
+            )
+
+    store, service, _, request, _ = await _service(
+        tmp_path,
+        EmptyOnceProvider,
+        hook_id="guard",
+        events=[event],
+        script=(
+            "#!/bin/sh\n"
+            "grep -q 'Revised answer' && exit 0\n"
+            "printf 'Not yet\\n'\n"
+            "exit 3\n"
+        ),
+        failure_policy="block",
+    )
+    prepared = await service.prepare(request)
+    goal = await _attach_running_goal(store, prepared)
+
+    if event == "chat.turn.started":
+        with pytest.raises(StartHookBlocked):
+            await service.complete(prepared)
+    else:
+        completion = await service.complete(prepared)
+        assert completion.message.content == "Revised answer."
+
+    assert remaining == []
+    billed = 110 * len(answers)
+    turn = await store.get(ChatTurn, prepared.turn.id)
+    assert turn.usage.total_tokens == billed
+    assert (await store.get(ChatGoal, goal.id)).usage.total_tokens == billed
 
 
 async def test_tool_turn_routes_again_with_completion_hook_feedback(tmp_path):
