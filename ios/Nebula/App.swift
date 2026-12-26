@@ -140,7 +140,7 @@ enum Palette {
 /// to recover from a failed load, or when the page opens `nebula://settings`.
 /// The page itself (Butler and Projects) ships inside the app and is served from
 /// a loopback origin; only Core's API goes to the selected server.
-final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private var webView: WKWebView!
     private var server: URL?
     private let progress = UIProgressView(progressViewStyle: .bar)
@@ -151,11 +151,19 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private let localUI = LocalUIServer()
     private var localReady = false
     private var connecting = false
+    /// Counts connects; a callback of an older one is ignored.
+    private var attempt = 0
+    /// Whether iOS may have suspended the app since the listener was bound.
+    private var wasInBackground = false
+    /// The last server recorded as reached, and when.
+    private var recorded: (server: URL, at: Date)?
     /// A tapped notification's Butler path, held while the first page load is pending.
     private var pendingButlerPath: String?
     /// A pairing link opened while the app is still connecting to its server.
     /// It holds a one-time secret, so it stays in memory only.
     private var pendingPairing: URL?
+    /// Where each running download is written, in a folder of its own.
+    private var downloads: [ObjectIdentifier: URL] = [:]
 
     /// Where the page is loaded from: the bundled UI, or the server itself when the
     /// bundle is missing or the loopback port could not be opened.
@@ -227,6 +235,8 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 self?.applyTheme(web.themeColor)
             },
         ]
+        removeOldDownloads()
+        localUI?.onReached = { [weak self] url in self?.reached(url) }
         let selected = defaults.string(forKey: "nebula.server").flatMap(ServerAddress.parse)
         if let saved = selected ?? history.first.flatMap(ServerAddress.parse) { connect(saved) }
         ButlerPush.shared.onChange = { [weak self] in self?.publishPush() }
@@ -319,21 +329,23 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
         server = url
         // Keep the operator's choice through a relaunch, even while the page is
         // still loading or the server is temporarily unreachable. The history
-        // and last-connected time below only record completed loads.
+        // and last-connected time only record a server that answered.
         defaults.set(url.absoluteString, forKey: "nebula.server")
         offline.isHidden = true
         guard let localUI else { load(landing(url)); return }
         localUI.upstream = url
         connecting = true
+        attempt += 1
+        let current = attempt
         localUI.start(restart: true) { [weak self] ready in
-            guard let self, self.server == url else { return }
+            guard let self, self.attempt == current else { return }
             self.localReady = ready
             guard ready else { self.connecting = false; self.load(self.landing(url)); return }
             self.copyPairing(from: url) {
                 // A newer server choice is still connecting and loads the page itself.
-                guard self.server == url else { return }
+                guard self.attempt == current else { return }
                 self.connecting = false
-                self.load(self.landing(LocalUIServer.origin))
+                self.load(self.landing(self.pageOrigin ?? url))
             }
         }
     }
@@ -361,6 +373,7 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     func enteredBackground() {
+        wasInBackground = true
         guard backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Nebula Core stream") { [weak self] in
             self?.endBackgroundTask()
@@ -379,11 +392,14 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
     /// and re-reads saved state, keeping the operator's view and unsent input.
     func resume() {
         endBackgroundTask()
-        guard let localUI, localReady else { return }
+        // iOS also reports the foreground at launch, when nothing was suspended.
+        guard wasInBackground, let localUI, localReady || connecting else { return }
+        wasInBackground = false
         localUI.start(restart: true) { [weak self] ready in
-            guard let self, !ready, let server = self.server else { return }
+            guard let self, !ready, self.localReady, let server = self.server else { return }
             self.localReady = false
-            self.load(server)
+            // A connect under way loads the page, or a pairing link, by itself.
+            if !self.connecting { self.load(server) }
         }
     }
 
@@ -435,14 +451,25 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         progress.isHidden = true
         offline.isHidden = true
-        guard let server else { return }
+        // The bundled page loads without the server, which reports for itself.
+        if !localReady, let server { reached(server) }
+    }
+
+    /// Records a server that answered, for the saved list and "last connected".
+    private func reached(_ url: URL) {
+        guard let server, url == server else { return }
+        // Every answer of the server arrives here; one record a minute is enough.
+        if let recorded, recorded.server == url, Date().timeIntervalSince(recorded.at) < 60 { return }
+        recorded = (url, Date())
         history = ServerHistory.remember(server, in: history)
         defaults.set(server.absoluteString, forKey: "nebula.server")
         defaults.set(Date(), forKey: "nebula.lastConnected")
     }
 
     private func failed(_ error: Error) {
-        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        let failure = error as NSError
+        // Cancelled, or stopped by WebKit because the link became a download.
+        guard failure.code != NSURLErrorCancelled, !(failure.domain == "WebKitErrorDomain" && failure.code == 102) else { return }
         progress.isHidden = true
         offline.show(
             server: server,
@@ -463,6 +490,16 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
             return
         }
         guard let origin = pageOrigin else { decisionHandler(.cancel); return }
+        let ownBlob = ServerAddress.isPageBlob(url, origin: origin)
+        if action.shouldPerformDownload, ownBlob || ServerAddress.sameOrigin(url, origin) {
+            decisionHandler(.download)
+            return
+        }
+        // Previews inside the page: a file it built, or inline sandboxed HTML.
+        if let frame = action.targetFrame, !frame.isMainFrame, ownBlob || url.absoluteString == "about:srcdoc" {
+            decisionHandler(.allow)
+            return
+        }
         if ServerAddress.sameOrigin(url, origin) {
             if action.targetFrame == nil { decisionHandler(.cancel); webView.load(action.request) }
             else { decisionHandler(.allow) }
@@ -474,6 +511,72 @@ final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDeleg
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Open", style: .default) { [weak self] _ in self?.present(SFSafariViewController(url: url), animated: true) })
         present(alert, animated: true)
+    }
+
+    // MARK: Downloads
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("download-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            completionHandler(nil)
+            downloadFailed(error.localizedDescription)
+            return
+        }
+        let file = folder.appendingPathComponent(ServerAddress.downloadName(suggestedFilename))
+        downloads[ObjectIdentifier(download)] = file
+        completionHandler(file)
+    }
+
+    /// Hands the file to the operator, who saves or shares it. The app keeps no copy.
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let file = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        let share = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+        share.completionWithItemsHandler = { activity, completed, _, _ in
+            // Backing out of one choice can return to the sheet, which needs the file.
+            guard completed || activity == nil else { return }
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        }
+        share.popoverPresentationController?.sourceView = view
+        presentOnTop(share)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let file = downloads.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        }
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        downloadFailed(error.localizedDescription)
+    }
+
+    /// Presents above whatever is open. UIKit drops a presentation made during
+    /// another one's transition, so that is waited out.
+    private func presentOnTop(_ controller: UIViewController) {
+        var top: UIViewController = self
+        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        guard top.presentedViewController == nil, !top.isBeingPresented else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.presentOnTop(controller) }
+            return
+        }
+        top.present(controller, animated: true)
+    }
+
+    /// Files left by an app that ended while its share sheet was open.
+    private func removeOldDownloads() {
+        let folder = FileManager.default.temporaryDirectory
+        let left = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for item in left where item.lastPathComponent.hasPrefix("download-") { try? FileManager.default.removeItem(at: item) }
+    }
+
+    private func downloadFailed(_ message: String) {
+        let alert = UIAlertController(title: "Download failed", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+        presentOnTop(alert)
     }
 }
 

@@ -18,6 +18,13 @@ final class LocalUIServer {
 
     /// Counts listeners opened; a state change from an older one is ignored.
     private var generation = 0
+    /// Callers waiting for a listener. One that replaces another before it was
+    /// ready answers the older one's callers as well.
+    private var waiting: [(Bool) -> Void] = []
+
+    /// Called on the main queue each time the selected server answers a request.
+    /// Set before `start`. The bundled page itself loads without the server.
+    var onReached: ((URL) -> Void)?
 
     convenience init?(bundle: Bundle = .main) {
         guard let root = bundle.url(forResource: "WebUI", withExtension: nil) else { return nil }
@@ -48,14 +55,22 @@ final class LocalUIServer {
     func start(restart: Bool = false, _ completion: @escaping (Bool) -> Void) {
         queue.async {
             if !restart, self.listenerReady { DispatchQueue.main.async { completion(true) }; return }
-            self.open(completion)
+            self.waiting.append(completion)
+            self.open()
         }
+    }
+
+    private func report(_ ready: Bool) {
+        let callers = waiting
+        waiting = []
+        guard !callers.isEmpty else { return }
+        DispatchQueue.main.async { callers.forEach { $0(ready) } }
     }
 
     /// Binds a new listener on the loopback port. A listener that was ready and
     /// then fails or is closed (iOS reclaimed it) binds again by itself, so the
     /// page's own retry reaches Core without the app having to notice.
-    private func open(_ completion: ((Bool) -> Void)?) {
+    private func open() {
         generation += 1
         let current = generation
         listener?.stateUpdateHandler = nil
@@ -66,25 +81,19 @@ final class LocalUIServer {
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!)
         guard let listener = try? NWListener(using: parameters) else {
-            if let completion { DispatchQueue.main.async { completion(false) } }
+            report(false)
             return
         }
-        var reported = false
         var wasReady = false
-        let report: (Bool) -> Void = { ready in
-            guard !reported else { return }
-            reported = true
-            if let completion { DispatchQueue.main.async { completion(ready) } }
-        }
         listener.stateUpdateHandler = { [weak self] state in
+            guard let self, current == self.generation else { return }
             switch state {
             case .ready:
                 wasReady = true
-                report(true)
+                self.report(true)
             case .failed, .cancelled:
-                report(false)
-                guard let self, wasReady, current == self.generation else { return }
-                self.open(nil)
+                self.report(false)
+                if wasReady { self.open() }
             default: break
             }
         }
@@ -188,6 +197,7 @@ final class LocalUIServer {
                 })
                 self.readHead(server, buffer: Data()) { head, body in
                     guard let lines = ProxyRewrite.lines(head) else { client.cancel(); server.cancel(); return }
+                    if let onReached = self.onReached { DispatchQueue.main.async { onReached(upstream) } }
                     var out = ProxyRewrite.response(lines, upstream: upstream, localOrigin: Self.localOrigin)
                     out.append(body)
                     client.send(content: out, completion: .contentProcessed { error in

@@ -52,6 +52,23 @@ enum ServerAddress {
             && port(url) == port(server)
     }
 
+    /// A `blob:` address made by a page of `origin`: a file the page built itself.
+    static func isPageBlob(_ url: URL, origin: URL) -> Bool {
+        guard url.scheme?.lowercased() == "blob",
+              let source = URL(string: String(url.absoluteString.dropFirst("blob:".count))) else { return false }
+        return sameOrigin(source, origin)
+    }
+
+    /// One plain file name for a download, whatever the page suggested.
+    static func downloadName(_ suggested: String) -> String {
+        let name = suggested.split(whereSeparator: { "/\\:\0".contains($0) }).last.map(String.init) ?? ""
+        guard !name.isEmpty, !name.allSatisfy({ $0 == "." }) else { return "download" }
+        // File names are limited in bytes; the extension at the end is kept.
+        var short = Substring(name)
+        while short.utf8.count > 200 { short = short.dropFirst() }
+        return String(short)
+    }
+
     /// `nebula://settings` is the page's only way to ask for native UI; it carries no data.
     static func isSettingsLink(_ url: URL) -> Bool {
         url.scheme == "nebula" && url.host == "settings"
