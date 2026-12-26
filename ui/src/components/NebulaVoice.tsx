@@ -3,7 +3,7 @@ import { ChevronDown, ChevronUp, Code2, Info, Play, Radio, RefreshCw, Target, X 
 import type { ApiClient } from "../api/client";
 import type { VoiceWorkDetail, VoiceWorkRoster } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
-import { selectDelegatedVoiceTurns, type VoiceTranscriptPart } from "./voiceTranscript";
+import { selectDelegatedVoiceTurns, trimVoiceTranscript, type VoiceTranscriptPart } from "./voiceTranscript";
 import styles from "./NebulaVoice.module.css";
 
 type Phase = "connecting" | "listening" | "speaking" | "reconnecting" | "error" | "closing" | "paused";
@@ -116,6 +116,8 @@ export function NebulaVoice({ api, project, initialMicrophone, onDelegate, onExi
   const taskQueue = useRef(Promise.resolve());
   const projectAtConnection = useRef(project.id);
   const preferredMicrophone = useRef<string | undefined>(undefined);
+  const latest = useRef({ onDelegate, projectId: project.id });
+  useEffect(() => { latest.current = { onDelegate, projectId: project.id }; }, [onDelegate, project.id]);
 
   const refreshMicrophones = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -309,6 +311,26 @@ export function NebulaVoice({ api, project, initialMicrophone, onDelegate, onExi
     });
   }, [persistTurns, project.id, refreshWork]);
 
+  // The view or its session ends before the pause that would save this speech.
+  const saveUnsentSpeech = useCallback(() => {
+    window.clearTimeout(unroutedTimer.current);
+    const { onDelegate: save, projectId } = latest.current;
+    if (projectAtConnection.current !== projectId) return;
+    const requests = selectDelegatedVoiceTurns(transcript.current, delegatedThrough.current, Number.MAX_SAFE_INTEGER)
+      .map((turn) => turn.map((part) => part.delta).join("").trim()).filter(Boolean);
+    transcript.current = [];
+    if (!requests.length) return;
+    taskQueue.current = taskQueue.current.then(async () => {
+      for (const request of requests) {
+        try { await save(request); }
+        catch (caught) {
+          logCaughtDiagnostic("interface.voice.unsent_speech_failed", "Speech from an ended voice session could not be saved to Butler.", caught, "voice-work");
+          if (mounted.current) setError("Your last words before the reconnect could not be saved to your Butler conversation. Please repeat them.");
+        }
+      }
+    });
+  }, []);
+
   const delegate = useCallback(async (id: string, offsetMs: number, attempt: number) => {
     // Live delegation carries an ID and time, not the user's words. Allow late
     // transcript fragments to arrive, then use only new speech for this request.
@@ -375,7 +397,7 @@ export function NebulaVoice({ api, project, initialMicrophone, onDelegate, onExi
       fragments.current.push(part);
       fragments.current = fragments.current.slice(-100);
       transcript.current.push(part);
-      transcript.current = transcript.current.slice(-160);
+      transcript.current = trimVoiceTranscript(transcript.current, delegatedThrough.current);
       lastInputAt.current = Date.now();
       lastActivityAt.current = lastInputAt.current;
       lastInputSequence.current = part.sequence;
@@ -392,7 +414,7 @@ export function NebulaVoice({ api, project, initialMicrophone, onDelegate, onExi
       const start = event.start_ms ?? 0;
       const end = event.end_ms ?? start;
       transcript.current.push({ speaker: "assistant", delta: event.delta, startMs: start, endMs: end, sequence: ++transcriptSequence.current });
-      transcript.current = transcript.current.slice(-160);
+      transcript.current = trimVoiceTranscript(transcript.current, delegatedThrough.current);
       const fresh = captionPosition.current?.speaker !== "assistant" || start - captionPosition.current.endMs > 1_200;
       captionPosition.current = { speaker: "assistant", endMs: end };
       setAssistantCaption((current) => (fresh ? event.delta! : current + event.delta!).slice(-480));
@@ -426,7 +448,7 @@ export function NebulaVoice({ api, project, initialMicrophone, onDelegate, onExi
     if (previousChannel?.readyState === "open") {
       previousChannel.send(JSON.stringify({ type: "session.close", event_id: `voice_close_${crypto.randomUUID()}` }));
     }
-    window.clearTimeout(unroutedTimer.current);
+    saveUnsentSpeech();
     release();
     lastActivityAt.current = Date.now();
     lastPlaybackAt.current = 0;
@@ -551,7 +573,7 @@ export function NebulaVoice({ api, project, initialMicrophone, onDelegate, onExi
       }
       else setError(caught instanceof Error ? caught.message : "Voice could not start. Select Reconnect to try again.");
     }
-  }, [api, handleEvent, project.id, refreshMicrophones, release, startMicrophoneMeter, startOutputMeter]);
+  }, [api, handleEvent, project.id, refreshMicrophones, release, saveUnsentSpeech, startMicrophoneMeter, startOutputMeter]);
 
   const closeSession = useCallback((reason: CloseReason) => {
     if (closing.current) return;
@@ -591,7 +613,7 @@ export function NebulaVoice({ api, project, initialMicrophone, onDelegate, onExi
     return () => {
       mounted.current = false;
       ++generation.current;
-      window.clearTimeout(unroutedTimer.current);
+      saveUnsentSpeech();
       document.body.style.overflow = oldOverflow;
       const channel = connection.current?.channel;
       if (channel?.readyState === "open") {

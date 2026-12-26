@@ -25,6 +25,7 @@ from nebula.v3.domain import (
     RunBudget,
     RunStatus,
     Task,
+    TaskStatus,
 )
 from nebula.v3.host_load import HostLoadGate, HostLoadMonitor, HostLoadSnapshot
 from nebula.v3.mission_delegation import DelegatedMissionService
@@ -34,6 +35,7 @@ from nebula.v3.storage import NebulaStore
 from tests.v3.async_test_support import AsyncTestClient as TestClient
 from tests.v3.revision_window import before_update
 from tests.v3.test_chat_subagents import RoutedProvider, _finish, _response, _setup
+from tests.v3.test_harness_provider_subagents import _mission_waiting_for_its_subagent
 from tests.v3.test_missions import RecordingProvider, _auth, _profile, _start_payload
 
 pytestmark = pytest.mark.anyio
@@ -203,3 +205,110 @@ async def test_delegated_stop_keeps_the_operators_reason(tmp_path: Path) -> None
         provider.gate.set()
         await delegated.shutdown()
         await chat.shutdown()
+
+
+async def _tasks(store, run_id: str) -> dict[str, TaskStatus]:
+    return {
+        task.specialist_role: task.status
+        for task in await store.find_entities(Task, {"run_id": run_id})
+    }
+
+
+_STOPPED_TASKS = {
+    "supervisor": TaskStatus.CANCELLED,
+    "subagent": TaskStatus.CANCELLED,
+}
+
+
+async def test_a_watcher_pass_begun_before_a_stop_leaves_its_tasks_ended(tmp_path):
+    (
+        store,
+        chat,
+        _,
+        runtime,
+        service,
+        _,
+        run,
+    ) = await _mission_waiting_for_its_subagent(tmp_path)
+    before = await store.get(AgentRun, run.id)
+    stopped = await service.stop(run.id, reason="Stopped by operator")
+    assert stopped.status == RunStatus.CANCELLED
+
+    # The pass read the run before the stop; the rest of it runs after.
+    await service._sync(before)
+
+    assert await _tasks(store, run.id) == _STOPPED_TASKS
+    for part in (service, chat, runtime):
+        await part.shutdown()
+
+
+async def test_a_stopping_mission_starts_no_final_turn(tmp_path, monkeypatch):
+    (
+        store,
+        chat,
+        _,
+        runtime,
+        service,
+        _,
+        run,
+    ) = await _mission_waiting_for_its_subagent(tmp_path)
+    stop_child = chat.subagents.stop
+
+    async def slow_stop(*args, **kwargs):
+        result = await stop_child(*args, **kwargs)
+        # Longer than the watcher's own polling interval.
+        await asyncio.sleep(1)
+        return result
+
+    monkeypatch.setattr(chat.subagents, "stop", slow_stop)
+    await service.stop(run.id, reason="Stopped by operator")
+    await asyncio.sleep(0.5)
+
+    final = await store.get(AgentRun, run.id)
+    assert final.status == RunStatus.CANCELLED
+    assert final.metadata["final_summary"] == "Stopped by operator"
+    session_id = final.metadata["supervisor_chat_session_id"]
+    assert len(await store.list_session_entities(ChatTurn, session_id)) == 1
+    assert await _tasks(store, run.id) == _STOPPED_TASKS
+    for part in (service, chat, runtime):
+        await part.shutdown()
+
+
+async def test_a_stop_while_the_final_turn_is_prepared_ends_that_turn(
+    tmp_path, monkeypatch
+):
+    (
+        store,
+        chat,
+        _,
+        runtime,
+        service,
+        child,
+        run,
+    ) = await _mission_waiting_for_its_subagent(tmp_path)
+    prepare = runtime.prepare_chat
+    prepared, stopped = asyncio.Event(), asyncio.Event()
+
+    async def slow_prepare(*args, **kwargs):
+        result = await prepare(*args, **kwargs)
+        prepared.set()
+        await stopped.wait()
+        return result
+
+    monkeypatch.setattr(runtime, "prepare_chat", slow_prepare)
+    child.gate.set()
+    await asyncio.wait_for(prepared.wait(), 10)
+    await service.stop(run.id, reason="Stopped by operator")
+    stopped.set()
+    await asyncio.wait_for(
+        asyncio.gather(*service._watchers.values(), return_exceptions=True), 10
+    )
+
+    final = await store.get(AgentRun, run.id)
+    assert final.status == RunStatus.CANCELLED
+    session_id = final.metadata["supervisor_chat_session_id"]
+    turns = await store.list_session_entities(ChatTurn, session_id)
+    assert sorted(turn.status.value for turn in turns) == ["cancelled", "complete"]
+    assert "synthesis_started" not in final.metadata
+    for part in (service, chat, runtime):
+        await part.shutdown()

@@ -7,6 +7,7 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 
+import asyncio
 import json
 from datetime import timedelta
 from typing import Any
@@ -634,3 +635,148 @@ async def test_refused_phone_ends_the_alert_once_the_outage_phone_is_gone(tmp_pa
         await dispatcher.run_pass()
     saved = await store.get(PushIncidentDelivery, delivery_id(incident.id))
     assert (saved.attempts, saved.notified_at) == (3, None)
+
+
+class SomePhonesOut(RecordingSender):
+    """Apple answers 503 for the phones in ``out``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.out: set[str] = set()
+
+    async def send(self, device: PushDevice, alert: Alert) -> None:
+        if device.token in self.out:
+            raise ApnsError(503, "ServiceUnavailable")
+        await super().send(device, alert)
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("incidents", [1, GROUP_THRESHOLD + 2])
+async def test_only_the_phone_that_missed_an_alert_gets_it_later(
+    tmp_path, incidents, restarted
+):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    await _phone(store, await _paired(store))
+    await _phone(store, await _paired(store), OTHER_TOKEN)
+    sender = SomePhonesOut()
+    dispatcher = await _ready(store, sender)
+    sender.out = {OTHER_TOKEN}
+    for index in range(incidents):
+        await _incident(store, project, f"missed-{index}")
+    for _ in range(4):
+        await dispatcher.run_pass()
+    assert [token for token, _ in sender.sent] == [TOKEN]
+    # A phone that registers now is told by its welcome alone.
+    await _phone(store, await _paired(store), "ef" * 32)
+
+    sender.out = set()
+    if restarted:
+        dispatcher = _dispatcher(store, sender)
+    for _ in range(3):
+        await dispatcher.run_pass()
+    assert [token for token, _ in sender.sent] == [TOKEN, OTHER_TOKEN]
+
+
+async def test_a_phone_missing_one_alert_is_not_told_the_others_again(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    await _phone(store, await _paired(store))
+    sender = SomePhonesOut()
+    dispatcher = await _ready(store, sender)
+    first = await _incident(store, project, "first")
+    await dispatcher.run_pass()
+    sender.out = {TOKEN}
+    second = await _incident(store, project, "second")
+    await dispatcher.run_pass()
+    sender.out = set()
+    await dispatcher.run_pass()
+    assert [alert.collapse_id for _, alert in sender.sent] == [first.id, second.id]
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_a_core_stopped_during_a_send_keeps_the_attempt(tmp_path, answered):
+    class Slow(RecordingSender):
+        started = asyncio.Event()
+
+        async def send(self, device: PushDevice, alert: Alert) -> None:
+            await super().send(device, alert)
+            if not answered:
+                self.started.set()
+                await asyncio.sleep(60)
+
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    phone = await _phone(store, await _paired(store))
+    sender = Slow()
+    dispatcher = await _ready(store, sender)
+    incident = await _incident(store, project, "stopped")
+    if answered:
+        record = dispatcher._record_phone
+
+        async def slow_record(*args):
+            sender.started.set()
+            await asyncio.sleep(0.1)
+            await record(*args)
+
+        dispatcher._record_phone = slow_record
+    running = asyncio.create_task(dispatcher.run_pass())
+    await asyncio.wait_for(sender.started.wait(), 5)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    saved = await store.get(PushIncidentDelivery, delivery_id(incident.id))
+    assert saved.phones[phone.id].attempts == 1
+    assert (saved.phones[phone.id].sent_at is not None) is answered
+
+
+@pytest.mark.parametrize("notified", [True, False])
+async def test_rows_of_an_earlier_release_are_finished_not_repeated(tmp_path, notified):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    await _phone(store, await _paired(store))
+    sender = RecordingSender()
+    dispatcher = await _ready(store, sender)
+    incident = await _incident(store, project, "before-upgrade")
+    await store.create(
+        PushIncidentDelivery(
+            id=delivery_id(incident.id),
+            incident_id=incident.id,
+            engagement_id=project.id,
+            notified_at=utc_now() if notified else None,
+            attempts=1,
+        )
+    )
+    await dispatcher.run_pass()
+    await dispatcher.run_pass()
+    assert len(sender.sent) == (0 if notified else 1)
+
+
+async def test_a_phone_paired_again_is_told_what_opened_meanwhile(tmp_path):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Research"))
+    old = await _paired(store)
+    phone = await _phone(store, old)
+    sender = RecordingSender()
+    dispatcher = await _ready(store, sender)
+    await store.update(PairedDeviceSession, old.id, {"revoked_at": utc_now()})
+    await _incident(store, project, "unseen")
+    await dispatcher.run_pass()
+    assert sender.sent == []
+
+    again = await _paired(store)
+    registration = {
+        "token": TOKEN,
+        "environment": "development",
+        "topic": "com.berylliumsec.nebula.ios",
+        "platform": "ios",
+    }
+    async with AsyncTestClient(_app(store, again.id)) as client:
+        for _ in range(2):
+            answer = await client.put(
+                "/api/v1/notifications/push/devices", json=registration
+            )
+            assert answer.json()["id"] == phone.id
+            await dispatcher.run_pass()
+    assert [alert.title for _, alert in sender.sent] == ["Butler notifications are on"]
+    assert sender.sent[0][1].body.startswith("1 Butler item already open")

@@ -500,9 +500,10 @@ class StorageIntegrationService:
             previous_volume = (
                 decode_stored(StorageVolume, volume_row.payload) if volume_row else None
             )
-            current = (
-                previous_volume is None
-                or event.observed_at > previous_volume.observed_at
+            # A sender's clock may run ahead. A report counts from its receipt at
+            # the latest, so one dated in the future cannot hide later reports.
+            current = previous_volume is None or min(event.observed_at, now) > min(
+                previous_volume.observed_at, previous_volume.received_at
             )
             if current:
                 device_row = await tx.session.get(EntityRow, device_key)

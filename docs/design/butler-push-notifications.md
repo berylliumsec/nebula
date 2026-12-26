@@ -28,7 +28,7 @@ or anything is blocked. Operator-facing guide: [docs/PUSH-NOTIFICATIONS.md](../P
 | APNs key | OS credential vault, or Nebula's encrypted store when a headless host's keyring is locked (`vault:`/`store:` reference in `PushNotificationSettings.key_ref`) |
 | Key ID, team ID, topic, master switch, first-run baseline, last config error | `PushNotificationSettings` (one row, id `push-notification-settings`) |
 | Phone token, environment, pairing link, pause, test request, last answer | `PushDevice` (one row per phone; a new token from the same pairing replaces it) |
-| Alerted incident episodes | `PushIncidentDelivery` (id `push-<incident id>`), deleted when the incident resolves |
+| Alerted incident episodes, and what each phone got | `PushIncidentDelivery` (id `push-<incident id>`, `phones` by `PushDevice` id), deleted when the incident resolves |
 | Device token and iOS permission | iOS; handed to the page by `PushPolicy.pageScript` (a one-way user script, with no page-to-native handler) |
 | Which Butler item a tapped alert opens | The alert's `nebula_path`, validated by `PushPolicy.butlerPath` to stay inside `/butler` |
 
@@ -47,16 +47,23 @@ unconfigured or after a failed pass.
 4. It skips phones that are paused, retired by Apple (`unregistered_at`), or
    whose pairing is revoked or past its absolute expiry.
 5. It sends queued test alerts (requested within the last 120 s) and the one
-   welcome alert per phone (retried after 10 min if it failed).
-6. New incidents are due, and so are `alert` and `summary` rows that failed
-   fewer than 3 times. A send that never reached Apple, or that met Apple's own
-   outage (429 or 5xx), does not count, so the alert goes out once Apple
-   answers if the incident is still open. A send whose answer was lost does
-   count, because the phone may already show the alert. Attempts are counted
-   per phone, so a refused phone is given up while another waits for an outage
-   to end. More than 3 due incidents become one grouped alert; otherwise each
-   becomes its own alert, collapsed by incident id and threaded by project. A
-   grouped alert replaces an earlier one on the phone.
+   welcome alert per phone (retried after 10 min if it failed). A phone paired
+   again with the same token is welcomed again, because items may have opened
+   while its old pairing was no longer valid.
+6. A new incident records the phones that are live now; its alert is for those
+   phones. Each phone is then sent only the open incidents it was recorded for
+   and has not received, up to 3 attempts per incident. A phone that got an
+   alert never gets it again, and a phone that registers or resumes later is
+   not sent older ones. The answer is saved per phone after each send, so a
+   restart or handoff continues where the last Core stopped.
+   - A send that never reached Apple, or that met Apple's own outage (429 or
+     5xx), uses no attempt, so the alert goes out once Apple answers if the
+     incident is still open.
+   - A send whose answer was lost, or that a stopping Core cut off, uses one,
+     because the phone may already show the alert.
+   - More than 3 incidents missing on a phone become one grouped alert;
+     otherwise each becomes its own alert, collapsed by incident id and
+     threaded by project. A grouped alert replaces an earlier one on the phone.
 7. It handles Apple's answers:
    - `BadDeviceToken`, `Unregistered`, `DeviceTokenNotForTopic` or HTTP 410
      retire the phone.

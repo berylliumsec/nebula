@@ -27,3 +27,16 @@ export function selectDelegatedVoiceTurns(
   }
   return turns;
 }
+
+const TRANSCRIPT_PARTS = 160;
+
+/** Forget the oldest parts, but never speech Butler has not been given yet. */
+export function trimVoiceTranscript(
+  parts: VoiceTranscriptPart[],
+  delegatedThroughMs: number,
+): VoiceTranscriptPart[] {
+  const excess = parts.length - TRANSCRIPT_PARTS;
+  if (excess <= 0) return parts;
+  const waiting = parts.findIndex((part) => part.speaker === "user" && part.endMs > delegatedThroughMs);
+  return parts.slice(waiting < 0 ? excess : Math.min(excess, waiting));
+}

@@ -24,7 +24,7 @@ and offers recovery without claiming a confirmed pause.
 | Choose input | The active microphone is named; the operator can select a different device and reconnect the same voice surface when the system default is silent | Browser device enumeration + WebRTC | component + browser + physical device |
 | Error/retry | Secure-context, permission, credential, provider, and connection errors explain the next valid action; the full-screen mode stays visible | Browser + Core | component + browser |
 | Pause/resume | Idle, mute, or background sends `session.close` and waits for `session.closed`; a confirmed pause retains work status and Resume creates a new session. Late Core results never reach the old or replacement Live session | GPT-Live connection + Core chat | component + browser + real Core |
-| Close | Exit sends `session.close`, waits for `session.closed` when possible, releases the microphone and audio track, and dismisses the surface; an unconfirmed close stays distinguishable from a confirmed pause | GPT-Live session + React | component + browser |
+| Close | Exit sends `session.close`, waits for `session.closed` when possible, releases the microphone and audio track, and dismisses the surface; speech Butler has not been given yet is saved when the view closes or reconnects; an unconfirmed close stays distinguishable from a confirmed pause | GPT-Live session + React | component + browser |
 
 Transient captions and connection state belong to the browser. The timeout belongs
 to Core and is shared across projects and devices; changes apply to the next
