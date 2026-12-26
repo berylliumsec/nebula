@@ -10,7 +10,7 @@ import os
 import re
 
 KILL_SWITCH_ENV = "NEBULA_LINKED_MEMORY_DISABLED"
-CURATOR_VERSION = "lm-2"
+CURATOR_VERSION = "lm-3"
 
 # Stages from the design. Only ``off`` and ``shadow`` exist in this release.
 AVAILABLE_STAGES: tuple[str, ...] = ("off", "shadow", "inject")
@@ -122,6 +122,18 @@ _KEEP_FINAL_E = frozenset(
 )
 
 
+# What "-ed" or "-ing" leaves of a short verb that ends in "e". A verb without
+# one doubles its last letter ("planned") or ends in two consonants ("tested").
+_SHORT_E_STEM = re.compile(
+    r"""(?:[^aeiou]|qu|gu)*[aeiouy](?:[^aeiouwxy]|ch)  # mov, cach, typ, quot
+    |.*(?:[uv]|(?<!s)s|(?<!z)z|(?<!yn)c|[dlr]g|[bcdfgkptz]l)  # valu, serv, pars, merg, cycl
+    """,
+    re.VERBOSE,
+)
+# Such stems that the pattern cannot tell from "tested" or "opened".
+_SHORT_E_STEMS = frozenset("evad evok imag past rang rout tast wast".split())
+
+
 def _entry_singular(word: str) -> str:
     if len(word) >= 5 and word.endswith("ies"):
         return word[:-3] + "y"
@@ -140,7 +152,12 @@ def _entry_stem(word: str) -> str:
         return word[:-3] + "y"
     for suffix in ("ing", "ed"):
         if word.endswith(suffix) and len(word) - len(suffix) >= 3:
-            return word[: -len(suffix)]
+            stem = word[: -len(suffix)]
+            # Short words keep their "e" below, so their verb forms do too.
+            short = len(stem) <= 4 and (
+                stem in _SHORT_E_STEMS or _SHORT_E_STEM.fullmatch(stem)
+            )
+            return stem + "e" if short else stem
     if len(word) >= 5 and word.endswith("ie"):
         # "cookie" and "cookies" (which folds like "policies").
         return word[:-2] + "y"

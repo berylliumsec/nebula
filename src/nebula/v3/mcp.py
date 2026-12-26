@@ -21,6 +21,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+from datetime import timedelta
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from collections.abc import Callable, Collection
@@ -101,6 +102,8 @@ def _frozen_relaunch_environment() -> dict[str, str]:
 JSONRPC_METHOD_NOT_FOUND = -32601
 # The stored capability snapshot holds at most this many tools.
 MAX_MCP_TOOLS = 2_000
+# How soon after its check a probe's result is saved, at most.
+PROBE_SAVE_WINDOW = timedelta(seconds=2)
 
 
 class McpProbeError(RuntimeError):
@@ -649,9 +652,17 @@ class McpProbeService:
             # A short outage must not take a working server's tools from every
             # chat. Tools another connection listed are not this server's.
             known = latest.capabilities
+            connection = _connection_sha256(latest)
             failed = (
-                known.model_copy(update={"failed_at": utc_now(), "detail": detail})
-                if known.connection_sha256 == _connection_sha256(latest)
+                known.model_copy(
+                    update={
+                        "failed_at": utc_now(),
+                        "detail": detail,
+                        "connection_sha256": connection,
+                    }
+                )
+                if known.connection_sha256 == connection
+                or _unsigned_tools_are_current(latest)
                 else McpCapabilitySnapshot(
                     checked_at=utc_now(), failed_at=utc_now(), detail=detail
                 )
@@ -1124,6 +1135,24 @@ def _connection_sha256(profile: McpServerProfile) -> str:
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
+
+
+def _unsigned_tools_are_current(profile: McpServerProfile) -> bool:
+    """Whether tools saved without a connection digest are this connection's.
+
+    Earlier releases saved none. Saving a probe's tools also set the profile's
+    ``updated_at``, so tools checked just before it mean that nothing, the
+    connection included, was edited since. A later edit of any kind leaves no
+    proof, and the tools are not kept.
+    """
+
+    known = profile.capabilities
+    return (
+        known.connection_sha256 is None
+        and known.checked_at is not None
+        and bool(known.tools)
+        and timedelta() <= profile.updated_at - known.checked_at <= PROBE_SAVE_WINDOW
+    )
 
 
 def _mcp_tool_risk(tool: McpToolSnapshot, profile: McpServerProfile) -> RiskClass:

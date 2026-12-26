@@ -4991,7 +4991,7 @@ async def test_retry_on_another_account_keeps_what_that_account_offers(
     await runtime.shutdown()
 
 
-@pytest.mark.parametrize("answer", ["accepted", "rejected", "stopped"])
+@pytest.mark.parametrize("answer", ["accepted", "rejected", "stopped", "pipe"])
 async def test_vendor_mode_is_remembered_only_when_the_vendor_may_keep_it(
     tmp_path, answer
 ):
@@ -5017,6 +5017,9 @@ async def test_vendor_mode_is_remembered_only_when_the_vendor_may_keep_it(
                 asked.set()
                 if answer == "stopped" and params["modeId"] == "plan":
                     await asyncio.Event().wait()
+                if answer == "pipe" and params["modeId"] == "plan":
+                    # The vendor took the mode, then its pipe closed.
+                    raise BrokenPipeError("vendor pipe closed")
                 if answer == "rejected":
                     raise HarnessProviderError(
                         "Grok ACP", {"code": -32601, "message": "method not found"}
