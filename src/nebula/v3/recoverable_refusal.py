@@ -719,6 +719,8 @@ class CaptureOutcome:
     entries: dict[str, dict[str, Any]]
     # What the caller stores on the turn's tool step.
     recorded: list[dict[str, Any]] | None = None
+    # Every signal had been counted for this same tool call before.
+    already_counted: bool = False
 
     @property
     def notice(self) -> dict[str, Any] | None:
@@ -732,7 +734,11 @@ class CaptureOutcome:
 
 
 async def capture(
-    store: Any, turn: ChatTurn, tool_result: object
+    store: Any,
+    turn: ChatTurn,
+    tool_result: object,
+    *,
+    tool_call_id: str | None = None,
 ) -> CaptureOutcome | None:
     """Record the signals in one tool result Core captured for a goal turn.
 
@@ -743,7 +749,8 @@ async def capture(
     keeps the goal running spends one of its lifetime no-block decisions. Returns None when the feature is off or the
     turn has no goal. The goal is updated here; the turn is not, because its
     running loop owns the turn's revision: the caller stores ``recorded`` on
-    the tool step it saves.
+    the tool step it saves. With ``tool_call_id``, a result read again (two
+    wakes of one wait, or a restart before its step was saved) counts once.
     """
 
     if not turn.goal_id:
@@ -767,11 +774,18 @@ async def capture(
     if not verified:
         return None
     outcome = await _record(
-        store, turn.goal_id, turn.id, verified, settings, origin="capture"
+        store,
+        turn.goal_id,
+        turn.id,
+        verified,
+        settings,
+        origin="capture",
+        tool_call_id=tool_call_id,
     )
     if (
         outcome is not None
         and outcome.honoured
+        and not outcome.already_counted
         and not await claim_no_block(store, turn.goal_id, settings)
     ):
         outcome.exhausted.extend(outcome.honoured)
@@ -829,21 +843,38 @@ async def _record(
     settings: RecoverableRefusalSettings,
     *,
     origin: Literal["capture", "source"],
+    tool_call_id: str | None = None,
 ) -> CaptureOutcome | None:
     """Count verified signals on the goal and tell the supervisor."""
 
     stamp = utc_now().isoformat()
     outcome = CaptureOutcome(honoured=[], exhausted=[], entries={})
     first_sightings: list[RecoverableRefusal] = []
+    # When each signal was counted: a result read again keeps its first time,
+    # so the step it saves is the same one.
+    counted_at: dict[str, str] = {}
 
     def plan(goal: ChatGoal) -> dict[str, Any] | None:
         outcome.honoured.clear()
         outcome.exhausted.clear()
         first_sightings.clear()
+        counted_at.clear()
+        outcome.already_counted = True
         state = _goal_state(goal)
         entries = _entries(goal)
         for signal in verified:
             previous = entries.get(signal.key) or {}
+            calls = dict(previous.get("tool_calls") or {})
+            if tool_call_id is not None and tool_call_id in calls:
+                counted_at[signal.key] = calls[tool_call_id]
+                if int(previous.get("repeats") or 0) > settings.repeat_limit:
+                    outcome.exhausted.append(signal)
+                else:
+                    outcome.honoured.append(signal)
+                continue
+            outcome.already_counted = False
+            if tool_call_id is not None:
+                calls[tool_call_id] = stamp
             fresh = not previous
             repeats = 1 if fresh else int(previous.get("repeats") or 0) + 1
             turn_ids = [] if fresh else list(previous.get("turn_ids") or [])
@@ -857,6 +888,10 @@ async def _record(
                 "turn_ids": turn_ids[-_MAX_TURN_IDS:],
                 "verified": True,
                 "origin": origin,
+                "tool_calls": dict(
+                    # By time: PostgreSQL does not keep the order of keys.
+                    sorted(calls.items(), key=lambda item: item[1])[-_MAX_TURN_IDS:]
+                ),
             }
             if fresh:
                 first_sightings.append(signal)
@@ -871,6 +906,8 @@ async def _record(
             )[-_MAX_GOAL_ENTRIES:]
         )
         outcome.entries = kept
+        if outcome.already_counted:
+            return None
         return {
             "metadata": {
                 **goal.metadata,
@@ -884,7 +921,11 @@ async def _record(
         return None
 
     outcome.recorded = [
-        {"key": signal.key, "signal": signal.as_signal(), "captured_at": stamp}
+        {
+            "key": signal.key,
+            "signal": signal.as_signal(),
+            "captured_at": counted_at.get(signal.key, stamp),
+        }
         for signal in verified
     ]
     for signal in first_sightings:
@@ -897,6 +938,8 @@ async def _record(
             origin=origin,
         )
     for signal in outcome.exhausted:
+        if outcome.already_counted:
+            break
         if (
             outcome.entries.get(signal.key, {}).get("repeats")
             == settings.repeat_limit + 1

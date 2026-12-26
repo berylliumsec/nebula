@@ -1225,3 +1225,213 @@ async def test_postgres_follow_up_scan_reads_only_actionable_queue_revisions(loc
         await host_store.event_history.close()
         await worker.dispose()
         await host.dispose()
+
+
+async def _queued_harness_chat(tmp_path):
+    """A harness chat whose first answer is still to run, and its queue."""
+
+    from tests.v3.test_harnesses import _runtime
+
+    store, project, profile, _, adapter, runtime = await _runtime(tmp_path)
+    chat, _, first = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Hello",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+    )
+    service = ChatQueueService(store, None, runtime)
+
+    async def dispatch(**fields):
+        """Queue one message, let the first answer end, then dispatch it."""
+
+        queue = await service.write(
+            chat.id,
+            QueueWrite(
+                action="enqueue",
+                expected_revision=0,
+                idempotency_key="follow-up",
+                request=ChatCompletionRequest(
+                    backend="harness",
+                    harness_profile_id=profile.id,
+                    engagement_id=project.id,
+                    session_id=chat.id,
+                    model=chat.model,
+                    messages=[{"role": "user", "content": "Next"}],
+                    include_knowledge=False,
+                    **fields,
+                ),
+            ),
+        )
+        await (await runtime.start_chat_turn(first.id))
+        await service.step(queue)
+        return await service.get(chat.id)
+
+    return store, project, profile, chat, adapter, runtime, dispatch
+
+
+@pytest.mark.parametrize("listing_fails", [False, True])
+async def test_queued_codex_skill_survives_the_answer_it_waited_for(
+    tmp_path, listing_fails
+):
+    """A finished turn revises the profile, which retires the skill catalog."""
+
+    from nebula.v3.domain import HarnessProfile, HarnessTurn
+    from nebula.v3.harnesses import (
+        CodexAppServerAdapter,
+        HarnessSkillSummary,
+        HarnessTransportError,
+    )
+
+    (
+        store,
+        project,
+        profile,
+        _,
+        fixture,
+        runtime,
+        dispatch,
+    ) = await _queued_harness_chat(tmp_path)
+    # Only Codex's own listing knows this skill; no skill folder holds it.
+    skill = {"name": "plugin-skill", "path": str(tmp_path / "plugin" / "SKILL.md")}
+    profile = await store.update(
+        HarnessProfile,
+        profile.id,
+        {
+            "native_capabilities": profile.native_capabilities.model_copy(
+                update={"skills": True}
+            ),
+            "capabilities": profile.capabilities.model_copy(
+                update={"skill_invocation": True}
+            ),
+        },
+        expected_revision=profile.revision,
+    )
+    listings = []
+
+    class Adapter(CodexAppServerAdapter):
+        async def list_available_skills(self, *_):
+            listings.append(True)
+            if listing_fails and len(listings) > 1:
+                raise HarnessTransportError("Codex did not list its skills")
+            return [HarnessSkillSummary(**skill, source="installed")]
+
+        async def open(self, *args, **kwargs):
+            return await fixture.open(*args, **kwargs)
+
+    adapter = Adapter()
+    runtime.adapter_factory = lambda _kind: adapter
+    # The composer listed the skills when the operator picked one.
+    await runtime.refresh_available_skills(
+        engagement_id=project.id, profile_id=profile.id
+    )
+
+    queue = await dispatch(harness_skill=skill)
+
+    item = queue.items[0]
+    assert len(listings) == 2
+    if listing_fails:
+        assert item["status"] == "needs_review"
+        assert "Codex did not list its skills. Inspect" in item["detail"]
+    else:
+        assert item["status"] == "sending", item
+        turn = await store.get(HarnessTurn, item["harness_turn_id"])
+        assert turn.metadata["harness_skill"] == skill
+    await runtime.shutdown()
+
+
+@pytest.mark.parametrize("browser", ["open", "closed", "two"])
+async def test_queued_harness_message_attaches_its_browser(tmp_path, browser):
+    import hashlib
+
+    from nebula.v3.domain import BrowserIdentity, BrowserSession, HarnessTurn
+
+    store, project, _, chat, _, runtime, dispatch = await _queued_harness_chat(tmp_path)
+    identity = await store.create(
+        BrowserIdentity(engagement_id=project.id, name="Browser")
+    )
+    sessions = [
+        await store.create(
+            BrowserSession(
+                engagement_id=project.id,
+                identity_id=identity.id,
+                name="Browser",
+                status="closed" if browser == "closed" else "active",
+                metadata={"browser_companion_version": 1, "assistant_paused": False},
+            )
+        )
+        for _ in range(2 if browser == "two" else 1)
+    ]
+
+    queue = await dispatch(
+        context_attachments=[
+            {
+                "source_kind": "browser_companion",
+                "source_id": item.id,
+                "source_label": "Page",
+                "text": "Page text",
+                "sha256": hashlib.sha256(b"Page text").hexdigest(),
+            }
+            for item in sessions
+        ]
+    )
+
+    item = queue.items[0]
+    if browser == "open":
+        turn = await store.get(HarnessTurn, item["harness_turn_id"])
+        assert turn.metadata["browser_companion_session_id"] == sessions[0].id
+        saved = await store.get(BrowserSession, sessions[0].id)
+        assert saved.metadata["conversation_id"] == chat.id
+    else:
+        reason = "closed" if browser == "closed" else "Attach one browser session"
+        assert item["status"] == "needs_review"
+        assert reason in item["detail"]
+        # Only the first answer exists: no turn waits without a driver.
+        assert await store.count(ChatTurn) == 1
+    await runtime.shutdown()
+
+
+@pytest.mark.parametrize("carried", [True, False])
+async def test_queued_harness_message_keeps_its_own_tool_choices(tmp_path, carried):
+    from nebula.v3.domain import ChatSession
+
+    store, _, _, chat, _, runtime, dispatch = await _queued_harness_chat(tmp_path)
+    saved = await store.get(ChatSession, chat.id)
+    choices = {
+        "allowed_tool_names": ["run_command"],
+        "allow_mcp_catalog": True,
+        "ssh_environment_ids": [],
+        "skill_selections": [],
+    }
+    await store.update(
+        ChatSession,
+        chat.id,
+        {"metadata": {**saved.metadata, "core_tool_selection": choices}},
+        expected_revision=saved.revision,
+    )
+    prepare, passed = runtime.prepare_chat, {}
+
+    async def recorded(**fields):
+        passed.update(fields)
+        return await prepare(**fields)
+
+    runtime.prepare_chat = recorded
+    fields = (
+        {"allowed_tool_names": [], "allow_mcp_catalog": False, "hook_ids": []}
+        if carried
+        else {}
+    )
+
+    queue = await dispatch(**fields)
+
+    turn = await store.get(ChatTurn, queue.items[0]["turn_id"])
+    assert turn.request_snapshot["allowed_tool_names"] == (
+        [] if carried else ["run_command"]
+    )
+    assert turn.request_snapshot["allow_mcp_catalog"] is not carried
+    # An explicit empty choice clears the chat's hooks; none leaves them.
+    assert passed["hook_ids"] == ([] if carried else None)
+    assert passed["skill_selections"] is None
+    await runtime.shutdown()

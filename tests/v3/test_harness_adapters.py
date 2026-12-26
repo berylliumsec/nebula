@@ -450,6 +450,20 @@ async def test_codex_project_requests_give_up_on_a_silent_initialize(
     assert rpc.closed is True
 
 
+async def test_codex_skill_listing_that_never_answers_says_so(tmp_path, monkeypatch):
+    # A bare TimeoutError has no text, so a queued message could not say why.
+    monkeypatch.setattr(harness_module, "CODEX_SKILLS_LIST_TIMEOUT_SECONDS", 0.2)
+    rpc = SilentCodexRpc("skills/list")
+    profile = HarnessProfile(
+        name="Codex", kind=HarnessKind.CODEX_APP_SERVER, executable="/bin/true"
+    )
+    with pytest.raises(HarnessTransportError, match="did not list its skills"):
+        await FixtureCodexAdapter(rpc).list_available_skills(
+            profile, CredentialStore(), tmp_path
+        )
+    assert rpc.closed is True
+
+
 async def test_codex_steer_gives_up_when_the_app_server_never_acknowledges(
     monkeypatch,
 ):

@@ -694,6 +694,63 @@ async def test_approved_background_command_waits_for_its_callback(tmp_path):
     (await scenario())
 
 
+async def test_a_posted_result_can_carry_a_recoverable_refusal(tmp_path):
+    """A background command's posted summary is read like any tool result."""
+
+    from nebula.v3.recoverable_refusal import RESULT_NOTICE_KEY
+    from tests.v3.test_recoverable_refusal import SIGNAL, _on
+
+    (
+        manager,
+        store,
+        chat,
+        turn,
+        _,
+        prepared_for,
+    ) = await _approved_background_command_chat(
+        tmp_path, approval_policy=AutomationApprovalPolicy.NEVER
+    )
+    project = await store.get(Engagement, turn.engagement_id)
+    await store.update(
+        Engagement,
+        project.id,
+        {"metadata": {**project.metadata, "recoverable_refusal": _on()}},
+        expected_revision=project.revision,
+    )
+    goal = await store.create(
+        ChatGoal(
+            engagement_id=project.id,
+            session_id=turn.session_id,
+            objective="Scan the host",
+            completion_criteria=["Done"],
+            status=ChatGoalStatus.RUNNING,
+        )
+    )
+    turn = await store.update(
+        ChatTurn, turn.id, {"goal_id": goal.id}, expected_revision=turn.revision
+    )
+    async for _ in chat.stream(prepared_for(turn)):
+        pass
+    waiting = await store.get(ChatTurn, turn.id)
+    process_id = waiting.tool_history[-1]["process_id"]
+    await manager.accept_results(
+        process_id,
+        _results_key(manager, process_id),
+        ProcessResultsRequest(
+            status="failed",
+            summary="refused\nNEBULA_RECOVERABLE_REFUSAL " + json.dumps(SIGNAL),
+        ),
+    )
+
+    async for _ in chat._resume_callback_result(prepared_for(waiting), waiting):
+        pass
+
+    saved = (await store.get(ChatTurn, turn.id)).tool_history[-1]
+    notice = json.loads(saved["provider_result"])[RESULT_NOTICE_KEY]
+    assert SIGNAL["remedy"]["open"] in notice["instruction"]
+    await chat.shutdown()
+
+
 @pytest.mark.parametrize("waits_for", ["approval", "command", "operator resume"])
 async def test_scope_edit_ends_a_paused_response_instead_of_stranding_the_chat(
     tmp_path, monkeypatch, waits_for: str
