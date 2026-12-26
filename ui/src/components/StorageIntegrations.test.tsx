@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { DialogProvider } from "./DialogSystem";
 import { StorageIntegrations } from "./StorageIntegrations";
 
 const source = (id: string, name: string) => ({ id, name, engagement_id: "project-1", enabled: false, revision: 1, reporting_interval_seconds: 900 });
@@ -32,9 +33,10 @@ beforeEach(() => {
 
 describe("storage source tokens", () => {
   it("keeps each source's one-time token, named, until it is dismissed or revoked", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    // The iPhone app's web view answers no to every browser dialog.
+    vi.spyOn(window, "confirm").mockReturnValue(false);
     const user = userEvent.setup();
-    render(<MemoryRouter><StorageIntegrations /></MemoryRouter>);
+    render(<MemoryRouter><DialogProvider><StorageIntegrations /></DialogProvider></MemoryRouter>);
     const rotate = await screen.findAllByRole("button", { name: "Rotate token" });
     await user.click(rotate[0]);
     await screen.findByDisplayValue("synthetic-nas");
@@ -49,12 +51,16 @@ describe("storage source tokens", () => {
     await user.click(within(cloud).getByRole("button", { name: "Done" }));
     expect(screen.queryByRole("status", { name: "Token for Cloud" })).toBeNull();
     await user.click(screen.getAllByRole("button", { name: "Revoke" })[0]);
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(api.revokeStorageSource).not.toHaveBeenCalled();
+    await user.click(screen.getAllByRole("button", { name: "Revoke" })[0]);
+    await user.click(await screen.findByRole("button", { name: "Revoke token" }));
     await waitFor(() => expect(screen.queryByRole("status", { name: "Token for NAS" })).toBeNull());
   });
 
   it("does not carry one source's callbacks into the next source", async () => {
     const user = userEvent.setup();
-    render(<MemoryRouter><StorageIntegrations /></MemoryRouter>);
+    render(<MemoryRouter><DialogProvider><StorageIntegrations /></DialogProvider></MemoryRouter>);
     const add = await screen.findByRole("button", { name: "Add disabled source" });
     await waitFor(() => expect(add).toBeEnabled());
     await user.type(screen.getByLabelText("Source name"), "First");
