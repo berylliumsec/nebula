@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ import pytest
 from nebula.v3 import runtime_auto_admission
 from nebula.v3.database import (
     DeploymentHostRow,
+    EntityRow,
     ProjectAdmissionHoldRow,
     ProjectHandoffRow,
     ProjectOwnershipRow,
@@ -22,12 +24,16 @@ from nebula.v3.domain import (
     ChatGoal,
     ChatQueue,
     ChatSession,
+    ChatSubagent,
     ChatTurn,
     Engagement,
     EngagementExport,
+    HarnessTurn,
     KnowledgeSource,
+    utc_now,
 )
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
+from nebula.v3.runtime_own_work import ProjectOwnWork
 from nebula.v3.runtime_coordination import (
     CoordinationConflict,
     OperationRejected,
@@ -691,9 +697,7 @@ async def test_project_work_needs_no_open_chat_for_its_worker(admission, kind):
 @pytest.mark.parametrize(
     "kind", ["paused_follow_up", "reviewed_follow_up", "sent_follow_up", "foreign_run"]
 )
-async def test_work_no_worker_moves_on_keeps_an_archived_project_idle(
-    admission, kind
-):
+async def test_work_no_worker_moves_on_keeps_an_archived_project_idle(admission, kind):
     value = admission
     await _own_work(value, kind)
     await value.store.update(Engagement, "one", {"status": "archived"})
@@ -730,3 +734,184 @@ async def test_a_worker_with_unfinished_project_work_is_not_retired(admission):
     await value.store.update(KnowledgeSource, source.id, {"status": "ready"})
     await value.automatic.reconcile()
     assert asked == ["one"]
+
+
+async def _reconciled_archived(value):
+    await value.store.update(Engagement, "one", {"status": "archived"})
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    return value.prepared
+
+
+async def _add(value, *records):
+    for record in records:
+        await value.store.create(record)
+    async with value.coordinator.database.session() as session:
+        await value.coordinator.coordination._ensure_project(session, "one")
+
+
+def _turn(chat, **changes):
+    return ChatTurn(
+        **{
+            "engagement_id": "one",
+            "session_id": chat.id,
+            "provider_profile_id": "synthetic-provider",
+            "model": "synthetic-model",
+            **changes,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "waiting", ["mission", "conversation", "goal", "follow_up", "subagent"]
+)
+async def test_work_that_waits_for_an_approval_starts_no_worker(admission, waiting):
+    # The operator's decision starts the worker.
+    value = admission
+    if waiting in {"mission", "conversation"}:
+        mode = {"supervisor_mode": "conversation"} if waiting != "mission" else {}
+        await _add(
+            value,
+            AgentRun(
+                engagement_id="one",
+                objective="Synthetic",
+                status="waiting_approval",
+                metadata={"origin": "api", **mode},
+            ),
+        )
+    else:
+        await _own_work(value, "goal" if waiting == "subagent" else waiting)
+        (chat,) = await value.store.find_entities(ChatSession, {}, limit=1)
+        if waiting == "subagent":
+            child = await _chat(value, "one")
+            await _add(
+                value,
+                ChatSubagent(
+                    engagement_id="one",
+                    parent_session_id=chat.id,
+                    parent_turn_id="synthetic-turn",
+                    child_session_id=child.id,
+                    name="child",
+                    task="Synthetic",
+                ),
+            )
+            chat = child
+        await _add(value, _turn(chat, status="waiting_approval"))
+    assert await _reconciled_archived(value) == []
+
+
+async def test_a_harness_approval_that_ended_with_its_process_starts_the_worker(
+    admission,
+):
+    # No decision can reach it; recovery ends the turn and continues the goal.
+    value = admission
+    await _own_work(value, "goal")
+    (chat,) = await value.store.find_entities(ChatSession, {}, limit=1)
+    await _add(
+        value,
+        HarnessTurn(
+            engagement_id="one",
+            harness_session_id="synthetic-session",
+            origin="chat",
+            chat_session_id=chat.id,
+            chat_turn_id="synthetic-turn",
+            status="waiting_approval",
+            prompt="Synthetic",
+        ),
+    )
+    assert await _reconciled_archived(value) == ["retry-worker-0"]
+
+
+@pytest.mark.parametrize("backend", ["native", "harness"])
+async def test_a_later_mission_starts_its_worker_when_it_is_due(admission, backend):
+    value = admission
+    run = AgentRun(
+        engagement_id="one",
+        objective="Synthetic",
+        status="queued",
+        backend=backend,
+        harness_profile_id="synthetic-harness" if backend == "harness" else None,
+        metadata={
+            "origin": "api",
+            "scheduled_for": (utc_now() + timedelta(days=30)).isoformat(),
+        },
+    )
+    await _add(value, run)
+    if backend == "harness":
+        # Its stages are saved as queued turns together with the Mission.
+        await _add(
+            value,
+            HarnessTurn(
+                engagement_id="one",
+                harness_session_id="synthetic-session",
+                origin="mission",
+                run_id=run.id,
+                prompt="Synthetic",
+            ),
+        )
+    assert await _reconciled_archived(value) == []
+    async with value.coordinator.database.session() as session:
+        # A worker that is there is not asked to stop: it would refuse.
+        assert (await ProjectOwnWork().projects(session, 0)) == (set(), {"one"})
+    due = {**run.metadata, "scheduled_for": utc_now().isoformat()}
+    await value.store.update(AgentRun, run.id, {"metadata": due})
+    await value.automatic.reconcile()
+    assert value.prepared == ["retry-worker-0"]
+
+
+@pytest.mark.parametrize("kind", ["goal", "document", "export", "mission", "follow_up"])
+async def test_an_unreadable_record_starts_no_worker_and_is_read_once(
+    admission, kind, monkeypatch
+):
+    # Every service skips it, so no worker would ever finish it.
+    value = admission
+    await _own_work(value, kind)
+    model = {
+        "goal": ChatGoal,
+        "document": KnowledgeSource,
+        "export": EngagementExport,
+        "mission": AgentRun,
+        "follow_up": ChatQueue,
+    }[kind]
+    (record,) = await value.store.find_entities(model, {}, limit=1)
+    async with value.coordinator.database.session() as session:
+        row = await session.get(EntityRow, record.id)
+        row.payload = {**row.payload, "created_at": "not a time"}
+    from nebula.v3 import runtime_own_work
+
+    read = []
+    readable = runtime_own_work.readable_entities
+    monkeypatch.setattr(
+        runtime_own_work,
+        "readable_entities",
+        lambda rows, model: read.extend(rows) or readable(rows, model),
+    )
+    assert await _reconciled_archived(value) == []
+    assert [row.id for row in read] == [record.id]
+
+
+async def test_a_recreated_queue_is_read_again(admission):
+    value = admission
+    await _own_work(value, "sent_follow_up")
+    (queue,) = await value.store.find_entities(ChatQueue, {}, limit=1)
+    own_work = ProjectOwnWork()
+
+    async def starts():
+        async with value.coordinator.database.session() as session:
+            return (await own_work.projects(session, 0)).starts
+
+    assert await starts() == set()
+    await value.store.delete(ChatQueue, queue.id, expected_revision=queue.revision)
+    await value.store.create(
+        ChatQueue(
+            id=queue.id,
+            engagement_id="one",
+            session_id=queue.session_id,
+            items=[{"id": "b", "status": "queued"}],
+        )
+    )
+    assert await starts() == {"one"}
+    async with value.coordinator.database.session() as session:
+        await session.delete(await session.get(EntityRow, queue.id))
+    assert await starts() == set()
+    assert own_work._known == {}

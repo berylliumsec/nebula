@@ -207,3 +207,46 @@ async def test_open_claims_saved_before_the_indexes_are_read_through_them(locati
             await store.database.dispose()
     finally:
         engine.dispose()
+
+
+async def test_an_invalid_job_index_is_replaced_and_a_second_start_is_harmless(
+    location,
+):
+    engine = create_engine(
+        Database._normalize_sync_url(location), pool_size=1, max_overflow=0
+    )
+    try:
+        _migrate(engine, "0065_open_container_terminals")
+        _save_history(engine)
+        postgres = engine.dialect.name == "postgresql"
+        if postgres:
+            # What an interrupted concurrent build leaves behind.
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "CREATE INDEX ix_entities_knowledge_open ON entities (id)"
+                )
+                connection.exec_driver_sql(
+                    "UPDATE pg_index SET indisvalid = false WHERE indexrelid = "
+                    "'ix_entities_knowledge_open'::regclass"
+                )
+        for _start in range(2):
+            store = NebulaStore(
+                Database(location, pool_settings=PoolSettings(5, 12, 2, 5))
+            )
+            await store.database.bootstrap()
+            await store.event_history.close()
+            await store.database.dispose()
+        with engine.connect() as connection:
+            if postgres:
+                rows = connection.exec_driver_sql(
+                    "SELECT indexdef FROM pg_indexes WHERE schemaname = "
+                    "current_schema() AND indexname = 'ix_entities_knowledge_open'"
+                )
+                (definition,) = rows.scalars()
+                assert "(kind, created_at, id)" in definition
+                assert connection.exec_driver_sql(
+                    "SELECT indisvalid FROM pg_index WHERE indexrelid = "
+                    "'ix_entities_knowledge_open'::regclass"
+                ).scalar()
+    finally:
+        engine.dispose()

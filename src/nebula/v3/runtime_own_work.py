@@ -10,31 +10,126 @@ does not depend on an open chat:
   neither on while their chat is archived, so then they do not count;
 - a response that runs or that Core resumes after it stopped, a harness turn
   and a subagent;
-- a Mission that is not settled, including one scheduled for later. A run no
-  service of the worker takes up or can cancel does not count: it stays open
-  for ever and would keep a worker with it;
+- a Mission that is due and not settled. A run no service of the worker takes
+  up or can cancel does not count: it stays open for ever and would keep a
+  worker with it;
 - a document still being indexed and an export still being built.
 
-Work that waits for the operator (a paused goal or queue, a response waiting
-for an approval) is not included: the decision itself starts the worker.
+A Mission scheduled for later starts no worker until its time: it would hold
+the memory of a project the operator opens meanwhile.
+
+Work that waits for the operator starts none either: a paused goal or queue, a
+response or Mission waiting for an approval, and a goal, follow-up or subagent
+whose chat waits for one. The decision itself starts the worker. A harness
+approval is different. It ends with the process that asked, and recovery then
+continues the goal by itself, so that turn counts.
+
+A record that fails validation does not count: every service skips it, so no
+worker would ever finish it.
 """
 
 from __future__ import annotations
 
-from sqlalchemy import and_, func, literal, or_, select, union
-from sqlalchemy.orm import aliased
+import asyncio
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, NamedTuple
 
-from .database import EntityRow
-from .domain import ChatQueue, RunBackend
+from sqlalchemy import and_, func, literal, or_, select, union_all
+
+from .database import EntityRow, ProjectOwnershipRow
+from .domain import (
+    ENTITY_MODEL_BY_KIND,
+    AgentRun,
+    ChatBackend,
+    ChatGoal,
+    ChatQueue,
+    ChatSubagent,
+    ChatTurn,
+    ChatTurnStatus,
+    HarnessTurn,
+    RunBackend,
+    RunStatus,
+    utc_now,
+)
 from .query_predicates import open_claim_row
 from .storage import readable_entities
 
-_UNASKED_CLAIMS = (
+_CLAIMS = (
+    "chat_goals",
     "harness_turns",
     "chat_subagents",
+    "runs",
     "knowledge",
     "engagement_exports",
 )
+# A worker's own stop check reads these from their rows alone, so an owned
+# project needs their payload only here.
+_READ_WHILE_OWNED = {"chat_queues", "knowledge", "engagement_exports"}
+_READ_BATCH = 500
+
+
+class OwnWork(NamedTuple):
+    """Two answers about the same open rows, as sets of project ids."""
+
+    starts: set[str]
+    """Projects without a live worker whose work needs one now."""
+    keeps: set[str]
+    """Projects whose worker would refuse to stop, or would be needed again."""
+
+
+@dataclass(frozen=True)
+class _Work:
+    """What one saved revision of an open record says."""
+
+    counts: bool = True
+    due: datetime | None = None
+    chat: str | None = None
+    parent: str | None = None
+    waits: bool = False
+
+
+def _work(record: Any) -> _Work:
+    match record:
+        case ChatGoal():
+            return _Work(chat=record.session_id)
+        case ChatSubagent():
+            return _Work(chat=record.child_session_id, parent=record.parent_session_id)
+        case ChatQueue():
+            # The chat modules import this module's callers.
+            from .chat_queue import follow_up_goes_first
+
+            return _Work(counts=follow_up_goes_first(record), chat=record.session_id)
+        case ChatTurn():
+            waits = record.status == ChatTurnStatus.WAITING_APPROVAL
+            return _Work(
+                counts=not waits,
+                chat=record.session_id,
+                waits=waits and record.backend != ChatBackend.HARNESS,
+            )
+        case HarnessTurn():
+            # A Mission's stages are saved with it, long before it is due.
+            return _Work(counts=record.run_id is None)
+        case AgentRun():
+            return _run_work(record)
+    return _Work()
+
+
+def _run_work(run: AgentRun) -> _Work:
+    if run.backend != RunBackend.HARNESS and (
+        # The mission service leaves a native run it did not create alone.
+        run.metadata.get("origin") != "api" or run.status == RunStatus.WAITING_APPROVAL
+    ):
+        return _Work(counts=False)
+    due = None
+    if run.status == RunStatus.QUEUED:
+        try:
+            due = datetime.fromisoformat(run.metadata.get("scheduled_for"))
+        except (TypeError, ValueError):
+            # diagnostic-expected: a run without a usable time is due now.
+            pass
+    return _Work(due=due if due is not None and due.tzinfo else None)
 
 
 def _kind(kind: str):
@@ -46,42 +141,122 @@ class ProjectOwnWork:
     """Reads the projects with work of their own, from the open rows only.
 
     Settled history is never read: each kind has an index over its open rows.
-    A follow-up queue keeps its sent messages and can hold a megabyte, so each
-    saved revision of one is parsed once.
+    Each saved revision of a record is validated once. That covers a follow-up
+    queue, which keeps its sent messages and can hold a megabyte, and leaves
+    out the running records of a live worker, which change with every step.
     """
 
     def __init__(self) -> None:
-        self._sending: dict[str, tuple[int, bool]] = {}
+        # Record id: its project, its revision's key and what that says.
+        self._known: dict[str, tuple[str | None, tuple, _Work | None]] = {}
 
-    async def projects(self, session, project_id: str | None = None) -> set[str]:
-        """The ids of the projects with own work, or of ``project_id`` alone."""
+    async def projects(
+        self, session, now_ms: int, project_id: str | None = None
+    ) -> OwnWork:
+        """The projects with own work, or ``project_id`` alone."""
 
+        rows = await self._open_rows(session, project_id)
+        live = select(ProjectOwnershipRow.project_id).where(
+            ProjectOwnershipRow.runtime_id.is_not(None),
+            ProjectOwnershipRow.lease_expires_at_ms > now_ms,
+        )
+        if project_id is not None:
+            live = live.where(ProjectOwnershipRow.project_id == project_id)
+        owned = set(await session.scalars(live))
+        work = await self._read(
+            session,
+            [
+                row
+                for row in rows
+                if row.kind in _READ_WHILE_OWNED or row.engagement_id not in owned
+            ],
+            project_id,
+        )
+
+        keeps: set[str] = set()
+        candidates = []
+        waiting: set[str | None] = set()
+        parents: set[str | None] = set()
+        now = utc_now()
+        for row in rows:
+            item = work.get(row.id)
+            counts = item is not None and item.counts
+            if counts or row.kind not in _READ_WHILE_OWNED:
+                keeps.add(row.engagement_id)
+            if item is None or row.engagement_id in owned:
+                continue
+            if item.waits:
+                waiting.add(item.chat)
+            if row.kind == "chat_subagents":
+                parents.add(item.parent)
+            if counts and (item.due is None or item.due <= now):
+                candidates.append((row, item))
+
+        starts: set[str] = set()
+        in_chat: dict[str, set[str]] = defaultdict(set)
+        for row, item in candidates:
+            if row.kind in {"chat_goals", "chat_queues", "chat_subagents"}:
+                if item.chat in waiting:
+                    continue
+                # Its running subagents continue the goal; they count, or
+                # wait, themselves.
+                if row.kind == "chat_goals" and item.chat in parents:
+                    continue
+            if row.kind in {"chat_goals", "chat_queues"}:
+                in_chat[item.chat].add(row.engagement_id)
+            else:
+                starts.add(row.engagement_id)
+        chats = [chat for chat, projects in in_chat.items() if not projects <= starts]
+        for start in range(0, len(chats), _READ_BATCH):
+            # A chat can be archived without a write to its goal or queue.
+            for chat in await session.scalars(
+                select(EntityRow.id).where(
+                    EntityRow.id.in_(chats[start : start + _READ_BATCH]),
+                    EntityRow.kind == "chat_sessions",
+                    EntityRow.payload["metadata"]["archived_at"].as_string().is_(None),
+                )
+            ):
+                starts |= in_chat[chat]
+        starts.discard(None)
+        keeps.discard(None)
+        return OwnWork(starts, keeps)
+
+    async def _open_rows(self, session, project_id: str | None):
         dialect = session.bind.dialect.name
 
-        def scoped(statement):
-            if project_id is None:
-                return statement
-            return statement.where(EntityRow.engagement_id == project_id)
+        def rows(*conditions):
+            statement = select(
+                EntityRow.id,
+                EntityRow.kind,
+                EntityRow.revision,
+                EntityRow.updated_at,
+                EntityRow.engagement_id,
+            ).where(*conditions)
+            if project_id is not None:
+                statement = statement.where(EntityRow.engagement_id == project_id)
+            return statement
 
-        def owners(*conditions):
-            return scoped(select(EntityRow.engagement_id).where(*conditions))
-
-        found = set(
-            await session.scalars(
-                union(
+        queues = [_kind("chat_queues")]
+        if dialect == "postgresql":
+            queues.append(func.nebula_chat_queue_has_work(EntityRow.payload))
+        return list(
+            await session.execute(
+                union_all(
                     *(
-                        owners(open_claim_row(EntityRow, kind, dialect))
-                        for kind in _UNASKED_CLAIMS
+                        rows(open_claim_row(EntityRow, kind, dialect))
+                        for kind in _CLAIMS
                     ),
-                    owners(
-                        open_claim_row(EntityRow, "chat_goals", dialect),
-                        _in_open_chat(EntityRow.chat_session_id),
-                    ),
-                    owners(
+                    rows(
                         _kind("chat_turns"),
                         or_(
                             EntityRow.chat_turn_status.in_(
-                                ("queued", "routing", "finalizing", "waiting_callback")
+                                (
+                                    "queued",
+                                    "routing",
+                                    "finalizing",
+                                    "waiting_callback",
+                                    "waiting_approval",
+                                )
                             ),
                             and_(
                                 EntityRow.chat_turn_status == "interrupted",
@@ -89,88 +264,47 @@ class ProjectOwnWork:
                             ),
                         ),
                     ),
-                )
-            )
-        )
-        runs = await session.execute(
-            scoped(
-                select(EntityRow.engagement_id, EntityRow.payload).where(
-                    open_claim_row(EntityRow, "runs", dialect)
-                )
-            )
-        )
-        found |= {owner for owner, run in runs if _worker_finishes_run(run)}
-        found |= await self._sending_queues(session, scoped, everything=not project_id)
-        found.discard(None)
-        return found
-
-    async def _sending_queues(self, session, scoped, *, everything: bool) -> set[str]:
-        conditions = [_kind("chat_queues")]
-        if session.bind.dialect.name == "postgresql":
-            conditions.append(func.nebula_chat_queue_has_work(EntityRow.payload))
-        rows = list(
-            await session.execute(
-                scoped(
-                    select(
-                        EntityRow.id, EntityRow.revision, EntityRow.engagement_id
-                    ).where(*conditions)
-                )
-            )
-        )
-        changed = [
-            row.id
-            for row in rows
-            if self._sending.get(row.id, (None,))[0] != row.revision
-        ]
-        if everything:
-            # Forget queues that have no work left or no longer exist.
-            self._sending = {
-                row.id: self._sending[row.id] for row in rows if row.id in self._sending
-            }
-        if changed:
-            # The chat modules import this module's callers.
-            from .chat_queue import follow_up_goes_first
-
-            revisions = {row.id: row.revision for row in rows}
-            stored = await session.scalars(
-                select(EntityRow).where(EntityRow.id.in_(changed))
-            )
-            # An unreadable queue sends nothing; it is recorded once.
-            self._sending.update(
-                {identity: (revisions[identity], False) for identity in changed}
-            )
-            for queue in readable_entities(stored, ChatQueue):
-                self._sending[queue.id] = (queue.revision, follow_up_goes_first(queue))
-        sending = [row for row in rows if self._sending[row.id][1]]
-        if not sending:
-            return set()
-        # The queue's chat can be archived without a write to the queue.
-        return set(
-            await session.scalars(
-                select(EntityRow.engagement_id).where(
-                    EntityRow.id.in_([row.id for row in sending]),
-                    _in_open_chat(EntityRow.chat_session_id),
+                    rows(*queues),
                 )
             )
         )
 
+    async def _read(self, session, rows, project_id: str | None):
+        """What each row says; None for one that fails validation."""
 
-def _worker_finishes_run(run: dict) -> bool:
-    # The mission service leaves a native run it did not create alone.
-    return (
-        run.get("backend") == RunBackend.HARNESS.value
-        or (run.get("metadata") or {}).get("origin") == "api"
-    )
+        # The time tells a recreated record from the one that was deleted.
+        keys = {row.id: (row.revision, row.updated_at) for row in rows}
+        work: dict[str, _Work | None] = {}
+        changed = []
+        for row in rows:
+            known = self._known.get(row.id)
+            if known is not None and known[1] == keys[row.id]:
+                work[row.id] = known[2]
+            else:
+                changed.append(row.id)
+        for start in range(0, len(changed), _READ_BATCH):
+            batch = changed[start : start + _READ_BATCH]
+            stored = list(
+                await session.scalars(select(EntityRow).where(EntityRow.id.in_(batch)))
+            )
+            # Off the event loop: the first read can parse many megabytes.
+            work.update(dict.fromkeys(batch))
+            work.update(await asyncio.to_thread(_validated, stored))
+        # Forget what has no open work left or no longer exists.
+        for identity, known in list(self._known.items()):
+            if identity not in keys and project_id in {None, known[0]}:
+                self._known.pop(identity, None)
+        for row in rows:
+            self._known[row.id] = (row.engagement_id, keys[row.id], work[row.id])
+        return work
 
 
-def _in_open_chat(session_id):
-    chat = aliased(EntityRow)
-    return (
-        select(chat.id)
-        .where(
-            chat.id == session_id,
-            chat.kind == "chat_sessions",
-            chat.payload["metadata"]["archived_at"].as_string().is_(None),
-        )
-        .exists()
-    )
+def _validated(stored: list[EntityRow]) -> dict[str, _Work]:
+    by_kind: dict[str, list[EntityRow]] = defaultdict(list)
+    for row in stored:
+        by_kind[row.kind].append(row)
+    return {
+        record.id: _work(record)
+        for kind, rows in by_kind.items()
+        for record in readable_entities(rows, ENTITY_MODEL_BY_KIND[kind])
+    }

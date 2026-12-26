@@ -1098,9 +1098,12 @@ async def test_a_file_that_ends_core_while_it_is_read_is_given_up(
             task.cancel()
     reads = []
 
+    class CoreEnded(BaseException):
+        """No handler of an ordinary failure sees it."""
+
     def killed(*_args):
         reads.append(1)
-        raise SystemError("Core ended here")
+        raise CoreEnded
 
     monkeypatch.setattr(interrupted_indexes, "_saved_document", killed)
     for _ in range(5):
@@ -1136,3 +1139,30 @@ async def test_a_stop_whose_answer_was_lost_uses_no_attempt(boundary, monkeypatc
         assert (await ingest(boundary)).status == "indexing"
         await _until(boundary, "ready", 1)
     assert len(stops) == 5
+
+
+async def test_a_document_that_breaks_its_parser_ends_and_the_next_one_is_indexed(
+    boundary, monkeypatch
+):
+    # Left as indexing it would hold its project's worker for ever.
+    saved = interrupted_indexes._saved_document
+    async with _uploading(boundary, monkeypatch, 3) as uploads:
+        for task in uploads.tasks:
+            task.cancel()
+    left = [
+        name
+        for name, status in (await _statuses(boundary)).items()
+        if status != "ready"
+    ]
+    assert len(left) == 2
+
+    def parse(artifacts, artifact, record):
+        if record.name == left[0]:
+            raise RecursionError("synthetic parser defect")
+        return saved(artifacts, artifact, record)
+
+    monkeypatch.setattr(interrupted_indexes, "_saved_document", parse)
+    async with _resuming(boundary):
+        await _until(boundary, "ready", 2)
+        await _until(boundary, "error", 1)
+    assert (await _statuses(boundary))[left[0]] == "error"

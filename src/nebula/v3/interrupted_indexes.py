@@ -167,6 +167,7 @@ class InterruptedIndexes:
 
     async def _resume(self, record: _Record) -> None:
         model = type(record)
+        counted = None
         try:
             counted = await self._count(model, record)
             if counted is None:
@@ -191,6 +192,16 @@ class InterruptedIndexes:
         except (ConflictError, NotFoundError):
             # diagnostic-expected: the source was deleted or reindexed meanwhile.
             return
+        except (KnowledgeIndexInterrupted, KnowledgeIndexUnconfirmed, LeaseLost):
+            # diagnostic-expected: _run keeps this document for later.
+            raise
+        except Exception as exc:
+            if database_unavailable(exc):
+                raise
+            # Nothing here starts it again, and left as indexing it would keep
+            # the project's worker for ever.
+            await _finish_index(self.store, model, counted or record, "error")
+            self._failed(record, exc, "needs a reindex")
 
     async def _refund(self, model, counted: _Record) -> None:
         try:

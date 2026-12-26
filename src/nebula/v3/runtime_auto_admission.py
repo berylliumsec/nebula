@@ -182,7 +182,9 @@ class _AdmissionRetry:
 class RuntimeAutoAdmission:
     def __init__(self, supervisor, *, default_version: str):
         self.supervisor = supervisor
-        self._own_work = ProjectOwnWork()
+        # Shared with routing, so each record is validated once per process.
+        routing = getattr(supervisor, "routing", None)
+        self._own_work = getattr(routing, "own_work", None) or ProjectOwnWork()
         self.default_version = default_version
         self.task = None
         # The worker prepared for each project that has not taken it yet. The
@@ -396,10 +398,11 @@ class RuntimeAutoAdmission:
                     ProjectOwnershipRow.project_id, session.bind.dialect.name
                 )
                 # Work the project started and has not finished, whether or not
-                # it has an open chat or is archived.
-                own_work = ProjectOwnershipRow.project_id.in_(
-                    await self._own_work.projects(session)
-                )
+                # it has an open chat or is archived. A worker is also kept for
+                # work that would not start one, such as a later Mission.
+                unfinished = await self._own_work.projects(session, now_ms)
+                own_work = ProjectOwnershipRow.project_id.in_(unfinished.starts)
+                kept_work = ProjectOwnershipRow.project_id.in_(unfinished.keeps)
                 now = asyncio.get_running_loop().time()
                 # Projects waiting out a retry delay must not fill the batch
                 # and starve projects that could be admitted now.
@@ -536,7 +539,7 @@ class RuntimeAutoAdmission:
                     ~viewed,
                     ~storage_alert,
                     # Its worker would only refuse to stop until this ends.
-                    ~own_work,
+                    ~kept_work,
                 ]
                 if self.idle_grace_ms and not short_of_capacity:
                     idle.append(
@@ -645,7 +648,7 @@ class RuntimeAutoAdmission:
                         ~active_work,
                         ~viewed,
                         ~storage_alert,
-                        ~own_work,
+                        ~kept_work,
                     )
                     if refused:
                         capacity_query = capacity_query.where(
@@ -2221,7 +2224,7 @@ class RuntimeAutoAdmission:
             if owners:
                 # Work the project had not finished needs its worker recovered
                 # too, and counts for an archived project.
-                own_work = await self._own_work.projects(session)
+                own_work = (await self._own_work.projects(session, now)).starts
                 owners = [
                     (owner, work or own, demand or own)
                     for owner, work, demand in owners

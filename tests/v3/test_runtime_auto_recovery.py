@@ -18,7 +18,13 @@ from nebula.v3.database import (
     RuntimeReleaseRow,
     RuntimeResourceRow,
 )
-from nebula.v3.domain import ChatGoal, ChatSession, Engagement, KnowledgeSource
+from nebula.v3.domain import (
+    AgentRun,
+    ChatGoal,
+    ChatSession,
+    Engagement,
+    KnowledgeSource,
+)
 from nebula.v3.process_identity import process_origin
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
 from nebula.v3.runtime_operations import DeploymentOperations, OperationRejected
@@ -739,6 +745,20 @@ async def test_expired_owner_with_only_unindexed_documents_is_recovered(recovery
         "prepare_execution",
         "recover_project",
     ]
+
+
+async def test_expired_owner_with_only_a_later_mission_is_released(recovery):
+    await archive_open_chat(recovery)
+    await recovery.store.create(
+        AgentRun(
+            engagement_id="one",
+            objective="Synthetic",
+            status="queued",
+            metadata={"origin": "api", "scheduled_for": "2999-01-01T00:00:00+00:00"},
+        )
+    )
+    await recovery.automatic.reconcile()
+    await assert_released(recovery)
 
 
 @pytest.mark.parametrize("phase", ["held", "prepared", "verified"])
