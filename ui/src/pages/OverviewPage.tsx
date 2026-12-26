@@ -24,11 +24,11 @@ const noRunnableLanguages = new Set<ExecutionLanguage>();
 
 function eventStepState(kind: string): EventStepState {
   if (kind.includes("failed") || kind.includes("blocked")) return "failed";
-  if (kind.includes("cancelled") || kind === "run.stop_requested") return "stopped";
+  if (kind.includes("cancelled") || kind === "run.stop_requested" || kind === "tool.denied" || kind === "approval.expired") return "stopped";
   if (kind.includes("waiting") || kind === "approval.requested" || kind === "tool.requested") return "waiting";
   if (kind === "task.turn_completed" || kind === "task.continuing" || kind === "task.retry_scheduled") return "running";
-  if (kind.includes("completed") || kind.includes("verified") || kind.includes("resolved") || kind.includes("created") || kind === "finding.updated") return "complete";
-  if (kind.includes("started") || kind.includes("status_changed") || kind === "agent.message") return "running";
+  if (kind.includes("complete") || kind.includes("verified") || kind.includes("resolved") || kind.includes("created") || kind === "finding.updated") return "complete";
+  if (kind.includes("started") || kind === "tool.running" || kind === "run.progress" || kind.includes("status_changed") || kind === "agent.message") return "running";
   return "queued";
 }
 

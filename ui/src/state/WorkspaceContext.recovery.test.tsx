@@ -574,6 +574,26 @@ describe("mission snapshot and replay integration", () => {
     expect(state().run.completedTasks).toBe(3);
   });
 
+  it("drops an approval card when its run was cancelled", async () => {
+    fixture.methods.listApprovals.mockResolvedValue({ items: [{ id: "approval-1" }] });
+    await mount();
+    await waitFor(() => expect(fixture.streams).toHaveLength(1));
+    expect(state().approvals).toHaveLength(1);
+    fixture.methods.listApprovals.mockResolvedValue({ items: [] });
+    act(() => fixture.streams[0].options.onEvent({ ...completion, kind: "run.cancelled", payload: {} }));
+    await waitFor(() => expect(state().approvals).toEqual([]));
+  });
+
+  it("drops an approval card when Core reports that it expired", async () => {
+    fixture.methods.listApprovals.mockResolvedValue({ items: [{ id: "approval-1" }] });
+    await mount();
+    await waitFor(() => expect(fixture.streams).toHaveLength(1));
+    expect(state().approvals).toHaveLength(1);
+    fixture.methods.listApprovals.mockResolvedValue({ items: [] });
+    act(() => fixture.streams[0].options.onEvent({ ...completion, kind: "approval.expired", payload: { approval_id: "approval-1", status: "expired" } }));
+    await waitFor(() => expect(state().approvals).toEqual([]));
+  });
+
   it("refetches when another event arrives during a snapshot request", async () => {
     await mount();
     await waitFor(() => expect(fixture.streams).toHaveLength(1));

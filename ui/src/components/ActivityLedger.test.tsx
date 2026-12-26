@@ -171,6 +171,15 @@ describe("ActivityLedger", () => {
   });
 });
 
+it("rounds a duration to whole seconds before splitting it into minutes", () => {
+  const { container, rerender } = render(<ActivityLedger model={model({ durationMs: 119_600 })} />);
+  expect(container).toHaveTextContent("2m");
+  expect(container).not.toHaveTextContent("60s");
+  rerender(<ActivityLedger model={model({ durationMs: 59_700 })} />);
+  expect(container).toHaveTextContent("1m");
+  expect(container).not.toHaveTextContent("60s");
+});
+
 it("omits empty completed assistant work but keeps checkpoint controls discoverable", () => {
   const empty = model({status: "complete", entries: [], phases: [], actionCount: 0});
   const { rerender } = render(<ActivityLedger compact model={empty} />);

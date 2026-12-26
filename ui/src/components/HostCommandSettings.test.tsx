@@ -1,4 +1,4 @@
-import {render, screen, within} from "@testing-library/react";
+import {act, render, screen, waitFor, within} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {MemoryRouter} from "react-router-dom";
 import {describe, expect, it, vi} from "vitest";
@@ -99,5 +99,16 @@ describe("Host command settings", () => {
     const queued = screen.getByRole("list", {name: "Queued Host commands"});
     await user.click(within(queued).getByRole("button", {name: "Cancel queued command"}));
     expect(request.mock.calls.some(([path, init]) => init?.method === "POST" && path === "memory-budgets/host-commands/command-c/cancel")).toBe(true);
+  });
+
+  it("clears a failed read once Core answers again", async () => {
+    const {api, request} = fixture();
+    renderSection(api);
+    await screen.findByText("2 of 2 running · 1 queued · 4 GiB reserved");
+    request.mockRejectedValueOnce(new Error("Core is restarting"));
+    act(() => {window.dispatchEvent(new Event(MEMORY_BUDGET_CHANGED));});
+    expect(await screen.findByText(/Core is restarting/)).toBeVisible();
+    act(() => {window.dispatchEvent(new Event(MEMORY_BUDGET_CHANGED));});
+    await waitFor(() => expect(screen.queryByText(/Core is restarting/)).not.toBeInTheDocument());
   });
 });

@@ -300,3 +300,79 @@ describe("activity ledger presentation model", () => {
     ]);
   });
 });
+
+describe("mission events as Core records them", () => {
+  const event = (sequence: number, kind: RunEvent["kind"], payload: Record<string, unknown> = {}): RunEvent => ({
+    sequence, id: `event-${sequence}`, kind, runId: "run-1", occurredAt: `2026-12-25T00:00:${String(sequence).padStart(2, "0")}Z`, summary: kind.replace(/[._]/g, " "), payload,
+  });
+  const statuses = (events: RunEvent[]) => activityLedgerFromMission(run(), events).entries.map((entry) => [entry.label, entry.statusLabel]).reverse();
+
+  it("follows one tool call from its proposal to its end", () => {
+    const call = (status: string) => ({ tool_call_id: "call-1", status });
+    const events = [
+      event(1, "tool.proposed", { tool_call: { id: "call-1", task_id: "task-1", status: "proposed" } }),
+      event(2, "tool.waiting_approval", call("waiting_approval")),
+      event(3, "tool.running", call("running")),
+      event(4, "tool.complete", call("complete")),
+    ];
+    expect(statuses(events.slice(0, 2))).toEqual([["tool waiting approval", "Waiting for approval"]]);
+    expect(statuses(events.slice(0, 3))).toEqual([["tool running", "Running"]]);
+    expect(statuses(events)).toEqual([["tool complete", "Completed"]]);
+  });
+
+  it("stops waiting once an approval is decided and the mission resumes", () => {
+    const events = [
+      event(1, "approval.requested", { approval: { id: "approval-1", task_id: "task-1", status: "pending" } }),
+      event(2, "run.waiting_approval", { reason: "mission requires an operator decision" }),
+      event(3, "approval.resolved", { approval_id: "approval-1", status: "approved", decided_by: "operator" }),
+      event(4, "run.approval_resume_queued", { approval_id: "approval-1" }),
+      event(5, "approval.resolved", { task_id: "task-1", status: "approved" }),
+      event(6, "task.started", { task_id: "task-1" }),
+    ];
+    expect(activityLedgerFromMission(run(), events.slice(0, 2))).toMatchObject({ status: "attention", attentionCount: 2 });
+    const resumed = activityLedgerFromMission(run(), events);
+    expect(resumed).toMatchObject({ status: "active", attentionCount: 0, currentAction: "task started" });
+    expect(resumed.entries.filter((entry) => entry.sourceEvent?.kind.startsWith("approval."))).toHaveLength(1);
+  });
+
+  it("keeps a second approval of the same task waiting", () => {
+    const model = activityLedgerFromMission(run(), [
+      event(1, "approval.requested", { approval: { id: "approval-1", task_id: "task-1" } }),
+      event(2, "approval.resolved", { approval_id: "approval-1", status: "approved" }),
+      event(3, "approval.requested", { approval: { id: "approval-2", task_id: "task-1" } }),
+    ]);
+    expect(model).toMatchObject({ status: "attention", attentionCount: 1 });
+    expect(model.entries).toHaveLength(2);
+  });
+
+  it("settles a harness request when its approval is decided", () => {
+    const model = activityLedgerFromMission(run(), [
+      event(1, "harness.approval_required", { item_id: "call-1", item_kind: "command", item_status: "waiting_approval", approval_id: "approval-1", title: "Command approval required" }),
+      event(2, "approval.resolved", { approval_id: "approval-1", status: "approved" }),
+    ]);
+    expect(model.attentionCount).toBe(0);
+  });
+
+  it("names denied, expired, blocked and unverified work", () => {
+    expect(statuses([
+      event(1, "tool.denied", { tool_call_id: "call-1", status: "denied" }),
+      event(2, "approval.expired", { approval_id: "approval-1", status: "expired" }),
+      event(3, "task.blocked", { task_id: "task-1", reason: "mission budget exhausted" }),
+      event(4, "task.verification_failed", { task_id: "task-2" }),
+      event(5, "task.complete", { task_id: "task-3" }),
+    ])).toEqual([
+      ["tool denied", "Denied"], ["approval expired", "Expired"], ["task blocked", "Blocked"],
+      ["task verification failed", "Verification failed"], ["task complete", "Completed"],
+    ]);
+  });
+
+  it("does not leave an ended mission waiting for approval", () => {
+    const model = activityLedgerFromMission(run({ status: "cancelled" }), [
+      event(1, "run.started"),
+      event(2, "approval.requested", { approval: { id: "approval-1", task_id: "task-1" } }),
+      event(3, "run.cancelled", { reason: "Stopped" }),
+    ]);
+    expect(model).toMatchObject({ status: "cancelled", attentionCount: 0 });
+    expect(model.entries.filter((entry) => entry.status === "active")).toHaveLength(0);
+  });
+});

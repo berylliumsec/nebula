@@ -91,6 +91,8 @@ function ButlerMemoryForProject({ api, projectId, coreState, refreshRevision }: 
       if (request.current === controller) request.current = undefined;
     }
   }, [api, coreState, projectId, query]);
+  // A save can finish after the operator started another search.
+  const latestLoad = useRef(load); latestLoad.current = load;
 
   useEffect(() => {
     if (open) void load();
@@ -112,7 +114,7 @@ function ButlerMemoryForProject({ api, projectId, coreState, refreshRevision }: 
       }
       setEditing(undefined);
       setDeletingId(undefined);
-      const reloaded = await load();
+      const reloaded = await latestLoad.current();
       if (reloaded) setNotice(operation === "edit" ? "Memory updated." : "Memory deleted.");
     } catch (caught) {
       void logCaughtDiagnostic("interface.butler_memory.change_failed", "Butler memory could not be changed.", caught, "butler_memory");

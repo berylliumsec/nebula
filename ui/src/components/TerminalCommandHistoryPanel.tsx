@@ -55,7 +55,12 @@ export function TerminalCommandHistoryPanel({ api, engagementId }: TerminalComma
   const [error, setError] = useState<string>();
   const [validationError, setValidationError] = useState<string>();
 
+  // The project the tool choices belong to, and whether they have unsaved edits.
+  const toolsProject = useRef<string | undefined>(undefined);
+  const unsavedTools = useRef(false);
+
   const applyTools = (next: TerminalRecordingTools) => {
+    toolsProject.current = engagementId;
     setTools(next);
     setCustomTools(next.customTools);
     setDisabledTools(next.disabledTools);
@@ -77,8 +82,9 @@ export function TerminalCommandHistoryPanel({ api, engagementId }: TerminalComma
       ]);
       if (sequence !== loadSequence.current) return;
       setStatus(nextStatus);
-      if (offset === 0) applyTools(nextTools);
-      setRecords((current) => offset ? [...current, ...page.records] : page.records);
+      if (offset === 0 && !(unsavedTools.current && toolsProject.current === engagementId)) applyTools(nextTools);
+      // Commands recorded since the last page push rows it already returned into this one.
+      setRecords((current) => offset ? [...current, ...page.records.filter((record) => !current.some((item) => item.id === record.id))] : page.records);
       setNextOffset(page.nextOffset);
     } catch (loadError) {
       void logCaughtDiagnostic("interface.terminal_command_history_panel.caught_failure_01", "A handled interface operation failed.", loadError, "terminal_command_history_panel");
@@ -111,6 +117,7 @@ export function TerminalCommandHistoryPanel({ api, engagementId }: TerminalComma
     JSON.stringify(customTools) !== JSON.stringify(tools.customTools)
     || JSON.stringify(disabledTools) !== JSON.stringify(tools.disabledTools)
   );
+  unsavedTools.current = dirtyTools;
 
   const toggleTool = (tool: string, enabled: boolean) => {
     setDisabledTools((current) => enabled

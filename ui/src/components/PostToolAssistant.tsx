@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ListTodo, NotebookPen, X } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
 import { PROJECT_DATA_CHANGED_EVENT, type ProjectDataChange } from "../api/projectDataEvents";
 import { isProjectRuntimeUnavailable, readWhenProjectReady } from "../api/projectRuntime";
 import type { GeneratedDraft, HarnessProfile, ProviderHealth } from "../api/types";
@@ -9,6 +9,11 @@ import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { sha256Hex } from "../sha256";
 import { projectSurface } from "../resourceRoutes";
 import type { FencedRunCandidate } from "./AssistantMarkdown";
+
+/** Core refused this result itself; asking again with the same settings gets the same answer. */
+function isRefused(error: unknown): boolean {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500 && ![408, 425, 429].includes(error.status) && error.retryable !== true;
+}
 
 export function usePostToolFollowUp(
   api: ApiClient | undefined,
@@ -45,9 +50,13 @@ export function usePostToolFollowUp(
       const enabled = (config.takeNotes || config.suggestNextSteps) && backend && model
         && (!remote || (backend.permitsSensitiveData !== false && config.cloudConfirmed));
       let checking = false;
+      const refused = new Set<string>();
+      // Results whose last attempt failed, oldest failure first: they are tried again after the others.
+      const failed = new Set<string>();
       const refresh = async () => {
         if (checking || signal.aborted) return;
         checking = true;
+        let attempted: string | undefined;
         try {
           const results = await client.listPostToolResults(projectId);
           if (signal.aborted) return;
@@ -56,19 +65,29 @@ export function usePostToolFollowUp(
           const [executions, missions] = await Promise.all([client.listExecutions(projectId, { limit: 30 }), client.listRuns(projectId)]);
           if (signal.aborted) return;
           const known = new Set(results.map((item) => item.executionId));
-          const execution = executions.items
-            .filter((item) => ["completed", "failed", "timed_out"].includes(item.status) && !known.has(item.id))
-            .sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
+          const waiting = [
+            ...executions.items
+              .filter((item) => ["completed", "failed", "timed_out"].includes(item.status))
+              .sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))
+              .map((item) => ({ id: item.id, mission: false })),
+            ...missions.items
+              .filter((item) => ["complete", "failed", "cancelled"].includes(item.status))
+              .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+              .map((item) => ({ id: item.id, mission: true })),
+          ].filter((item) => !known.has(item.id) && !refused.has(item.id));
+          const next = waiting.find((item) => !failed.has(item.id))
+            ?? [...failed].map((id) => waiting.find((item) => item.id === id)).find(Boolean);
+          if (!next) return;
+          attempted = next.id;
           const providerId = config.providerId ?? "harness";
-          if (execution) {
-            await client.generateExecutionDraft(execution.id, providerId, model, config.cloudConfirmed, config, true);
-          } else {
-            const mission = missions.items
-              .filter((item) => ["complete", "failed", "cancelled"].includes(item.status) && !known.has(item.id))
-              .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))[0];
-            if (mission) await client.generateMissionDraft(mission.id, providerId, model, config.cloudConfirmed, config, true);
-          }
+          if (next.mission) await client.generateMissionDraft(next.id, providerId, model, config.cloudConfirmed, config, true);
+          else await client.generateExecutionDraft(next.id, providerId, model, config.cloudConfirmed, config, true);
+          failed.delete(next.id);
         } catch (error) {
+          if (attempted && !isProjectRuntimeUnavailable(error)) {
+            failed.delete(attempted);
+            (isRefused(error) ? refused : failed).add(attempted);
+          }
           if (!signal.aborted && !isProjectRuntimeUnavailable(error)) {
             void logCaughtDiagnostic("interface.post_tool_assistant.analysis_failed", "Tool follow-up failed to refresh.", error, "post_tool_assistant");
           }

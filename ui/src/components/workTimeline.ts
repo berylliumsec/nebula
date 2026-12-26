@@ -303,8 +303,9 @@ export function latestPeek(entries: WorkEntry[]): { kind: "thought" | "update"; 
 export function formatWorkDuration(ms: number | undefined): string | undefined {
   if (ms === undefined || !Number.isFinite(ms)) return undefined;
   if (ms < 1_000) return "<1s";
-  if (ms < 60_000) return `${Math.round(ms / 1_000)}s`;
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1_000);
+  const total = Math.round(ms / 1_000);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
   return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }

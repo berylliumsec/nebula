@@ -1,6 +1,7 @@
 import { EditorState } from "@codemirror/state";
-import { describe, expect, it } from "vitest";
-import { enclosingScopes } from "./editorStickyScroll";
+import { EditorView } from "@codemirror/view";
+import { describe, expect, it, vi } from "vitest";
+import { enclosingScopes, stickyScroll } from "./editorStickyScroll";
 
 function state(doc: string, tabSize: number) {
   return EditorState.create({ doc, extensions: [EditorState.tabSize.of(tabSize)] });
@@ -40,4 +41,17 @@ describe("sticky scroll scopes", () => {
   it("has no scopes for a top-level line", () => {
     expect(enclosingScopes(state(python, 4), 1)).toEqual([]);
   });
+});
+
+it("shows the new header after a replacement that keeps its line number", async () => {
+  const view = new EditorView({ state: EditorState.create({ doc: python, extensions: [EditorState.tabSize.of(4), stickyScroll()] }), parent: document.body });
+  try {
+    const top = view.lineBlockAt(view.state.doc.line(3).from).top;
+    view.scrollDOM.scrollTop = top + 1;
+    view.scrollDOM.dispatchEvent(new Event("scroll"));
+    const headers = () => [...view.dom.querySelectorAll(".cm-nebula-sticky-line")].map((line) => line.textContent);
+    expect(headers()[0]).toBe("1class WorkspaceScan:");
+    view.dispatch({ changes: { from: 6, to: 19, insert: "FolderScan" } });
+    await vi.waitFor(() => expect(headers()[0]).toBe("1class FolderScan:"));
+  } finally { view.destroy(); }
 });

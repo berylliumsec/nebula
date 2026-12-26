@@ -129,7 +129,7 @@ const ACTIVE_STATUSES = new Set(["running", "streaming", "in_progress", "started
 const COMPLETE_STATUSES = new Set(["complete", "completed", "success", "succeeded", "verified", "resolved"]);
 const ATTENTION_STATUSES = new Set(["waiting_approval", "waiting_input", "blocked", "paused", "warning"]);
 const FAILED_STATUSES = new Set(["failed", "error", "interrupted", "verification_failed"]);
-const CANCELLED_STATUSES = new Set(["cancelled", "canceled", "declined", "denied"]);
+const CANCELLED_STATUSES = new Set(["cancelled", "canceled", "declined", "denied", "expired"]);
 
 export function normalizeActivityStatus(status: string | undefined): ActivityLedgerStatus {
   const normalized = (status ?? "").toLowerCase().replaceAll("-", "_");
@@ -348,9 +348,43 @@ function missionHarnessFields(event: RunEvent): Record<string, unknown> {
   };
 }
 
+/** The status a Core mission event kind states by itself; undefined while its work continues. */
+function missionKindStatus(kind: string): string | undefined {
+  switch (kind.slice(kind.lastIndexOf(".") + 1)) {
+    case "complete":
+    case "completed":
+    case "verified":
+    case "resolved":
+    case "effect_reconciled":
+    case "recovery_finished":
+    case "recurrence_scheduled": return "completed";
+    case "verification_failed": return "verification_failed";
+    case "failed":
+    case "recurrence_failed": return "failed";
+    case "blocked": return "blocked";
+    case "cancelled": return "cancelled";
+    case "denied": return "denied";
+    case "expired": return "expired";
+    default: return undefined;
+  }
+}
+
+const WAITING_APPROVAL_KIND = /^approval\.requested$|\.waiting_approval$|^harness\.approval/;
+
+/** Core nests the new record in `approval.requested` and `tool.proposed`; later events name only its id. */
+function missionRecordFields(event: RunEvent, fields: Record<string, unknown>): Record<string, unknown> {
+  const [key, idKey] = event.kind.startsWith("approval.") ? ["approval", "approval_id"] : ["tool_call", "tool_call_id"];
+  const record = fields[key];
+  if (!record || typeof record !== "object") return fields;
+  const { id, task_id: taskId } = record as Record<string, unknown>;
+  return { [idKey]: id, ...(event.kind.startsWith("approval.") ? { task_id: taskId } : {}), ...fields };
+}
+
 function missionEventIdentity(event: RunEvent, fields: Record<string, unknown>, harnessTurnId: string, itemId: string | undefined): string {
   if (event.kind.startsWith("harness.") && itemId) return `mission:harness:${harnessTurnId}:${itemId}`;
   const prefix = event.kind.split(".")[0] ?? "activity";
+  // An approval names its task too, and one task can ask more than once.
+  if (prefix === "approval" && typeof fields.approval_id === "string") return `mission:approval:${fields.approval_id}`;
   for (const key of ["task_id", "tool_call_id", "approval_id", "finding_id", "evidence_id", "stage_id"]) {
     const value = fields[key];
     if (typeof value === "string" && value) return `mission:${prefix}:${value}`;
@@ -360,8 +394,31 @@ function missionEventIdentity(event: RunEvent, fields: Record<string, unknown>, 
 
 export function missionLedgerEntries(events: RunEvent[]): ActivityLedgerEntry[] {
   const byIdentity = new Map<string, ActivityLedgerEntry>();
+  const approvalByTask = new Map<unknown, unknown>();
+  const settle = (rawStatus: string, matches: (entry: ActivityLedgerEntry) => boolean) => {
+    for (const [identity, entry] of byIdentity) {
+      if (["active", "attention"].includes(entry.status) && matches(entry)) {
+        byIdentity.set(identity, { ...entry, status: normalizeActivityStatus(rawStatus), statusLabel: sourceStatusLabel(rawStatus) });
+      }
+    }
+  };
   for (const event of [...events].sort((left, right) => left.sequence - right.sequence)) {
-    const fields = missionHarnessFields(event);
+    const fields = missionRecordFields(event, missionHarnessFields(event));
+    if (event.kind === "approval.requested") approvalByTask.set(fields.task_id, fields.approval_id);
+    // The mission graph confirms a decision with the task id alone.
+    else if (event.kind === "approval.resolved") fields.approval_id ??= approvalByTask.get(fields.task_id);
+    if (event.kind.startsWith("run.")) {
+      // A run is in one state at a time, so its next event ends the last one.
+      settle("completed", (entry) => Boolean(entry.sourceEvent?.kind.startsWith("run.")));
+      // Core retires the open approvals of an ended run without an event each.
+      if (/^run\.(completed|failed|cancelled)$/.test(event.kind)) {
+        settle("cancelled", (entry) => WAITING_APPROVAL_KIND.test(entry.sourceEvent?.kind ?? ""));
+      }
+    }
+    if ((event.kind === "approval.resolved" || event.kind === "approval.expired") && fields.approval_id) {
+      // A harness shows the same request as its own item.
+      settle(event.kind === "approval.expired" ? "expired" : "completed", (entry) => entry.status === "attention" && entry.sourceEvent?.payload.approval_id === fields.approval_id);
+    }
     const harness = event.kind.startsWith("harness.");
     const kind = typeof fields.item_kind === "string" ? fields.item_kind : undefined;
     const itemId = typeof fields.item_id === "string" ? fields.item_id : undefined;
@@ -374,19 +431,14 @@ export function missionLedgerEntries(events: RunEvent[]): ActivityLedgerEntry[] 
     const severity = typeof fields.severity === "string" ? fields.severity.toLowerCase() : undefined;
     const rawStatus = typeof fields.item_status === "string"
       ? fields.item_status
-        : event.kind.endsWith(".completed") || event.kind.endsWith(".verified") || event.kind.endsWith(".resolved")
-          ? "completed"
-          : event.kind.endsWith(".failed")
-            ? "failed"
-            : event.kind.endsWith(".cancelled")
-              ? "cancelled"
-              : severity === "error" || severity === "critical"
-                ? "failed"
-                : severity === "warning"
-                  ? "warning"
-              : event.kind.includes("approval")
-                ? "waiting_approval"
-                : "running";
+      : missionKindStatus(event.kind)
+        ?? (severity === "error" || severity === "critical"
+          ? "failed"
+          : severity === "warning"
+            ? "warning"
+            : WAITING_APPROVAL_KIND.test(event.kind)
+              ? "waiting_approval"
+              : "running");
     const status = normalizeActivityStatus(rawStatus);
     const identity = missionEventIdentity(event, fields, harnessTurnId, itemId);
     const existing = byIdentity.get(identity);

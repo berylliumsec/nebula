@@ -257,4 +257,28 @@ describe("per-host CPU budget", () => {
     expect(screen.getByLabelText("Enable background PDF workers")).not.toBeChecked();
     expect(a.request.mock.calls.some(([, o]) => o?.method === "PUT")).toBe(false);
   });
+
+  it("clears a failed refresh once a later one succeeds", async () => {
+    const {api, request} = client();
+    render(<HostCpuBudgetSettings api={api} />); await screen.findByText("Applied: 2 CPUs.");
+    request.mockRejectedValueOnce(new Error("Synthetic connection lost"));
+    act(() => {window.dispatchEvent(new Event("focus"));});
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh this host's CPU budget.");
+    act(() => {window.dispatchEvent(new Event("focus"));});
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  it("goes on checking background workers after a failed check", async () => {
+    const {api, request, complete} = managedClient();
+    const user = userEvent.setup();
+    render(<HostCpuBudgetSettings api={api} />);
+    await user.click(await screen.findByLabelText("Enable background PDF workers"));
+    await user.click(screen.getByRole("button", {name: "Save CPU budget"}));
+    await screen.findByText("Starting background PDF workers…");
+    request.mockRejectedValueOnce(new Error("Synthetic connection lost"));
+    expect(await screen.findByText(/Could not check background workers/, {}, {timeout: 3000})).toBeVisible();
+    complete({apply_state: "applied", executor_state: "running", worker_count: 2, applied_cpu_limit: 2, detail: "Running 2 PDF workers on 2 CPUs."});
+    await screen.findByText("Running 2 PDF workers on 2 CPUs.", {}, {timeout: 4000});
+    expect(screen.queryByText(/Could not check background workers/)).not.toBeInTheDocument();
+  });
 });

@@ -3,6 +3,7 @@ import type { HarnessActivityItem } from "../pages/harnessActivity";
 import { nativeLedgerEntries, type NativeActivitySource } from "./activityLedgerModel";
 import {
   currentWorkLabel,
+  formatWorkDuration,
   harnessPlan,
   harnessWorkEntries,
   latestPeek,
@@ -112,4 +113,8 @@ describe("harness work", () => {
     expect(workCountsLabel(counts)).toBe("2 thoughts · 1 action · 1 update");
     expect(latestPeek(entries)).toMatchObject({ kind: "update", text: "Found the bug." });
   });
+});
+
+it("rounds a duration to whole seconds before splitting it into minutes", () => {
+  expect([400, 59_400, 59_700, 61_000, 119_600].map(formatWorkDuration)).toEqual(["<1s", "59s", "1m", "1m 1s", "2m"]);
 });

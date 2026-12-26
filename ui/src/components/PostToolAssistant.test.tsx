@@ -1,9 +1,11 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { expect, it, vi } from "vitest";
-import type { ApiClient } from "../api/client";
-import type { GeneratedDraft } from "../api/types";
-import { ToolResultFollowUp } from "./PostToolAssistant";
+import { ApiError, type ApiClient } from "../api/client";
+import type { GeneratedDraft, HarnessProfile, ProviderHealth } from "../api/types";
+import { ToolResultFollowUp, usePostToolFollowUp } from "./PostToolAssistant";
+
+vi.mock("../diagnostics", async (original) => ({ ...(await original<object>()), logCaughtDiagnostic: vi.fn() }));
 
 it("associates follow-up with its source result and reviews the suggested source", async () => {
   const result: GeneratedDraft = {
@@ -32,4 +34,40 @@ it("associates follow-up with its source result and reviews the suggested source
   await vi.waitFor(() => expect(onDismiss).toHaveBeenCalledWith(updated));
   expect(screen.queryByRole("region", { name: "Suggested next step" })).not.toBeInTheDocument();
   expect(screen.getByRole("link", { name: "Open saved project note" })).toBeVisible();
+});
+
+async function followUpRequests(error: Error) {
+  vi.useFakeTimers();
+  try {
+    const drafted = new Set<string>();
+    const requested: string[] = [];
+    const generate = async (id: string) => {
+      requested.push(id);
+      if (id === "bad") throw error;
+      drafted.add(id);
+      return {};
+    };
+    const api = {
+      getPostToolAssistant: async () => ({ takeNotes: true, suggestNextSteps: true, backendKind: "provider", providerId: "local", model: "m", cloudConfirmed: false }),
+      listPostToolResults: async () => [...drafted].map((executionId) => ({ id: `draft-${executionId}`, executionId })),
+      listExecutions: async () => ({ items: [{ id: "good", status: "completed", queuedAt: "2" }, { id: "bad", status: "completed", queuedAt: "1" }] }),
+      listRuns: async () => ({ items: [{ id: "mission", status: "complete", updatedAt: "3" }] }),
+      generateExecutionDraft: generate,
+      generateMissionDraft: generate,
+    } as unknown as ApiClient;
+    const providers = [{ id: "local", enabled: true, local: true }] as ProviderHealth[];
+    const harnesses: HarnessProfile[] = [];
+    const hook = renderHook(() => usePostToolFollowUp(api, "project-1", providers, harnesses));
+    await act(async () => { await vi.advanceTimersByTimeAsync(16_000); });
+    hook.unmount();
+    return requested;
+  } finally { vi.useRealTimers(); }
+}
+
+it("goes on to the next result when Core refuses one, and does not ask for that one again", async () => {
+  expect(await followUpRequests(new ApiError("artifact_integrity", 409))).toEqual(["bad", "good", "mission"]);
+});
+
+it("tries a result that failed in passing again after the others", async () => {
+  expect(await followUpRequests(new ApiError("Provider is down", 502))).toEqual(["bad", "good", "mission", "bad", "bad", "bad"]);
 });

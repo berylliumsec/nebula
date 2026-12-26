@@ -118,4 +118,24 @@ describe("ButlerMemory", () => {
     expect(screen.getByText(/Core is offline/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
   });
+
+  it("keeps a search started while a save was running", async () => {
+    const user = userEvent.setup();
+    let saved!: (value: unknown) => void;
+    const request = vi.fn((path: string, options?: RequestInit) => options?.method === "PATCH" ? new Promise((resolve) => { saved = resolve; })
+      : Promise.resolve(path.endsWith("/search") ? response([lesson]) : response([preference])));
+    render(<ButlerMemory api={client(request)} projectId="project-a" coreState="online" />);
+    await user.click(screen.getByRole("button", { name: "Memory" }));
+    await user.click(await screen.findByText("Prefer concise progress summaries"));
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.type(screen.getByRole("textbox", { name: "Memory content" }), " always");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await user.type(screen.getByRole("searchbox", { name: "Search Butler memory" }), "parser");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText("Recheck parser length before publishing")).toBeVisible();
+    saved(preference);
+    expect(await screen.findByText("Memory updated.")).toBeVisible();
+    expect(screen.getByText("Recheck parser length before publishing")).toBeVisible();
+    expect(screen.queryByText("Prefer concise progress summaries")).not.toBeInTheDocument();
+  });
 });

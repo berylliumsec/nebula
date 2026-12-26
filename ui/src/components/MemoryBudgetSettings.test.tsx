@@ -93,4 +93,56 @@ describe("Memory budgets", () => {
     await user.click(screen.getByRole("button", {name: "Reload memory budgets"}));
     await screen.findByLabelText(/Per job ceiling/);
   });
+
+  it("keeps typed decimals as typed and saves whole bytes", async () => {
+    const user = userEvent.setup(); const {api, request} = fixture();
+    render(<MemoryBudgetSettings api={api} />);
+    const ceiling = await screen.findByLabelText<HTMLInputElement>(/Per job ceiling/);
+    const swap = screen.getByLabelText<HTMLInputElement>(/Per job swap/);
+    expect(swap.value).toBe("0");
+    await user.clear(ceiling); await user.type(ceiling, "2.35");
+    await user.clear(swap); await user.type(swap, "0.3");
+    expect([ceiling.value, swap.value]).toEqual(["2.35", "0.3"]);
+    await user.click(screen.getByRole("button", {name: "Save memory budgets"}));
+    await screen.findByText(/Saved and read back/);
+    expect(JSON.parse(String(request.mock.calls.find(([, options]) => options?.method === "PUT")?.[1]?.body)).policy.default_job)
+      .toMatchObject({max_bytes: Math.round(2.35 * GIB), swap_bytes: Math.round(0.3 * GIB)});
+  });
+
+  it("keeps unsaved budgets and the Host command draft when a limit is applied to one job", async () => {
+    const user = userEvent.setup(); const {api, request} = fixture(false, {capabilities: [{profile_id: null, environment: "local", live_update: true} as MemorySettings["capabilities"][number]]});
+    const original = request.getMockImplementation()!;
+    let revision = 1;
+    request.mockImplementation(async (path, options) => {
+      const job = {id: "job", revision, resource_kind: "fixture", resource_id: "running-job", state: "running", application_state: "applied", outcome: null, detail: null, pending_limits: null, evidence: null,
+        snapshot: {limits: initial.policy.default_job, policy_revision: 1, environment: "local", profile_id: null}};
+      if (path.endsWith("/apply")) {revision++; return job as never;}
+      return path === "memory-budgets/jobs" ? {items: [job], at_limit: false, display_limit: 1} as never : original(path, options);
+    });
+    render(<MemoryBudgetSettings api={api} />);
+    const ceiling = await screen.findByLabelText(/Per job ceiling/);
+    await user.clear(ceiling); await user.type(ceiling, "4");
+    const atOnce = await screen.findByLabelText(/at once/i);
+    await user.clear(atOnce); await user.type(atOnce, "5");
+    await user.click(screen.getByText("Change this running job’s limits"));
+    const reads = request.mock.calls.filter(([path]) => path === "memory-budgets/jobs").length;
+    await user.click(screen.getByRole("button", {name: "Apply to this job"}));
+    await waitFor(() => expect(request.mock.calls.filter(([path]) => path === "memory-budgets/jobs").length).toBeGreaterThan(reads));
+    await waitFor(() => expect(screen.getByRole("button", {name: "Save memory budgets"})).toBeEnabled());
+    expect(screen.getByLabelText(/Per job ceiling/)).toHaveValue(4);
+    expect(screen.getByLabelText(/at once/i)).toHaveValue(5);
+  });
+
+  it("clears a failed usage refresh once a later one succeeds", async () => {
+    const {api, request} = fixture();
+    render(<MemoryBudgetSettings api={api} />);
+    await screen.findByLabelText(/Per job ceiling/);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (path, options) => {if (path === "memory-budgets") throw new Error("Synthetic connection lost"); return original(path, options);});
+    act(() => {window.dispatchEvent(new Event("focus"));});
+    await screen.findByText(/Could not refresh usage/);
+    request.mockImplementation(original);
+    act(() => {window.dispatchEvent(new Event("focus"));});
+    await waitFor(() => expect(screen.queryByText(/Could not refresh usage/)).not.toBeInTheDocument());
+  });
 });

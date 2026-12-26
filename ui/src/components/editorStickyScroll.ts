@@ -90,7 +90,7 @@ export function stickyScroll(maxLines = DEFAULT_MAX_LINES): Extension {
       const top = view.lineBlockAtHeight(scroller.scrollTop + this.host.clientHeight);
       const lineNumber = view.state.doc.lineAt(top.from).number;
       const scopes = scroller.scrollTop <= 0 ? [] : enclosingScopes(view.state, lineNumber, maxLines);
-      const signature = scopes.join(",");
+      const signature = scopes.map((number) => `${number}:${view.state.doc.line(number).text}`).join("\n");
       if (signature === this.rendered) return;
       this.rendered = signature;
       this.host.replaceChildren();

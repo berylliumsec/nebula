@@ -12,9 +12,11 @@ import {
 
 function durationLabel(durationMs: number | undefined): string | undefined {
   if (!durationMs) return undefined;
-  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(durationMs < 10_000 ? 1 : 0)}s`;
-  const minutes = Math.floor(durationMs / 60_000);
-  const seconds = Math.round((durationMs % 60_000) / 1000);
+  if (durationMs < 10_000) return `${(durationMs / 1000).toFixed(1)}s`;
+  const total = Math.round(durationMs / 1000);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
   return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
 
