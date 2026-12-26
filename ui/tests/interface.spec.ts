@@ -11142,6 +11142,34 @@ test("phone shell Code Browser and Files focus leaves only the work surface and 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 });
 
+test("phone shell tab indicator, context gauge, and terminal surface stay aligned in Quiet Lens", async ({ page }, testInfo) => {
+  test.skip(!["narrow", "mobile-chromium"].includes(testInfo.project.name), "Phone geometry.");
+  await page.addInitScript(() => {
+    localStorage.setItem("nebula.theme.paletteVersion", "2");
+    localStorage.setItem("nebula.theme", "quiet-lens");
+  });
+  await installDetailsConversation(page);
+  await page.goto("/?view=chat&session=details-chat");
+  const nav = page.getByRole("navigation", { name: "Mobile operator navigation" });
+  const active = nav.getByRole("button", { name: "Chat", exact: true });
+  await expect(active).toHaveAttribute("aria-current", "page");
+  const offset = await active.evaluate(button => {
+    const pill = getComputedStyle(button, "::before");
+    const icon = button.querySelector("svg")!.getBoundingClientRect();
+    const frame = button.getBoundingClientRect();
+    const shift = new DOMMatrix(pill.transform).m41;
+    const pillCenter = frame.left + parseFloat(pill.left) + parseFloat(pill.marginLeft) + shift + parseFloat(pill.width) / 2;
+    return Math.abs(pillCenter - (icon.left + icon.width / 2));
+  });
+  expect(offset).toBeLessThanOrEqual(1);
+  const labelTops = await nav.locator("button > span").evaluateAll(labels => labels.map(label => Math.round(label.getBoundingClientRect().top)));
+  expect(new Set(labelTops).size).toBe(1);
+  const gauge = await page.locator(".chat-context-meter > span").boundingBox();
+  expect(Math.abs(gauge!.width - gauge!.height)).toBeLessThanOrEqual(1);
+  await nav.getByRole("button", { name: "Terminal", exact: true }).click();
+  await expect(page.locator(".xterm-viewport")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+});
+
 test("phone shell conversation search has one field across dark themes", async ({ page }, testInfo) => {
   await openWorkspace(page, "/?view=chat", "Workbench");
   const mobile = (page.viewportSize()?.width ?? 1440) <= 760;
