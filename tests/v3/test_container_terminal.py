@@ -17,6 +17,7 @@ import subprocess
 import termios
 import time
 import zipfile
+from collections import deque
 from datetime import datetime, timezone
 from functools import wraps
 from uuid import NAMESPACE_URL, uuid5
@@ -1305,20 +1306,87 @@ async def test_terminal_recovery_rotates_one_use_tickets_without_starting_a_proc
     assert len(runner.processes) == 1
 
     await service.detach(attachment)
-    for stale_ticket in (
-        original_reconnect_ticket,
-        first_recovery.session.websocket_ticket,
-    ):
-        with pytest.raises(ContainerTerminalError, match="invalid"):
-            await service.attach(started.session_id, stale_ticket)
+    with pytest.raises(ContainerTerminalError) as replaced:
+        await service.attach(
+            started.session_id, first_recovery.session.websocket_ticket
+        )
+    assert replaced.value.code == "terminal_opened_elsewhere"
+    with pytest.raises(ContainerTerminalError, match="invalid"):
+        await service.attach(started.session_id, "never-issued")
 
     recovered = await service.attach(
         started.session_id,
         second_recovery.session.websocket_ticket,
     )
+    for spent_ticket in (
+        original_reconnect_ticket,
+        second_recovery.session.websocket_ticket,
+    ):
+        with pytest.raises(ContainerTerminalError):
+            await service.attach(started.session_id, spent_ticket)
     assert len(runner.processes) == 1
     await service.close_attachment(recovered)
     assert (await service.recover(engagement.id)).active is False
+
+
+@async_test
+async def test_second_view_does_not_end_the_first_views_reconnect(tmp_path):
+    _store, engagement, runner, _platform, service = await continuity_fixture(tmp_path)
+    started, first = await start_controllable_terminal(service, engagement)
+    recovery = (await service.recover_all(engagement.id)).sessions[0]
+    second_ticket = recovery.session.websocket_ticket
+
+    # The first view's network drops for a moment while a second one waits.
+    for _ in range(2):
+        with pytest.raises(ContainerTerminalError) as waiting:
+            await service.attach(started.session_id, second_ticket)
+        assert waiting.value.code == "terminal_attached"
+        await service.detach(first)
+        first = await service.attach(started.session_id, first.reconnect_ticket)
+
+    # The first view closes; the waiting one takes over with its own ticket.
+    first_ticket = first.reconnect_ticket
+    await service.detach(first)
+    second = await service.attach(started.session_id, second_ticket)
+    with pytest.raises(ContainerTerminalError) as displaced:
+        await service.attach(started.session_id, first_ticket)
+    assert displaced.value.code == "terminal_opened_elsewhere"
+
+    # A spent ticket stays spent, and the shell never stopped.
+    await service.detach(second)
+    with pytest.raises(ContainerTerminalError):
+        await service.attach(started.session_id, second_ticket)
+    assert len(runner.processes) == 1
+    assert runner.processes[0].closed == 0
+    third = await service.attach(started.session_id, second.reconnect_ticket)
+    await service.close_attachment(third)
+
+
+@async_test
+async def test_terminal_replay_of_many_small_chunks_does_not_rescan_the_buffer(
+    tmp_path,
+):
+    _store, engagement, _runner, _platform, service = await continuity_fixture(tmp_path)
+    started, first = await start_controllable_terminal(service, engagement)
+    session = service._sessions[started.session_id]
+    scanned = 0
+
+    class CountingReplay(deque):
+        def __iter__(self):
+            nonlocal scanned
+            for item in super().__iter__():
+                scanned += 1
+                yield item
+
+    session.replay = CountingReplay()
+    async with service._lock:
+        for index in range(2_000):
+            service._publish_output_locked(session, b"%d\n" % index)
+    received = [await service.next_event(first) for _ in range(2_000)]
+    assert [item.sequence for item in received] == list(range(1, 2_001))
+    assert received[-1].data == b"1999\n"
+    assert scanned <= 4_000
+    await service.close_attachment(first)
 
 
 @async_test
@@ -1839,6 +1907,20 @@ async def test_container_terminal_websocket_reconnects_to_the_same_process(tmp_p
             assert base64.b64decode(missed["data"]) == (
                 b"missed while view changed\r\n"
             )
+            # The view this one replaced is told so on an accepted socket: a
+            # browser cannot read the reason of a refused handshake.
+            async with client.websocket_connect(
+                session["websocket_path"] + "&after_sequence=1",
+                subprotocols=[
+                    *reconnect_protocols[:2],
+                    f"nebula.ticket.{original_reconnect_ticket}",
+                ],
+            ) as replaced:
+                told = await replaced.receive_json()
+                assert told["type"] == "exit"
+                assert told["outcome"] == "opened_elsewhere"
+                assert "still running" in told["detail"]
+            assert runner.processes[0].closed == 0
             (await socket.send_json({"type": "close"}))
             assert (await socket.receive_json()) == {
                 "type": "exit",

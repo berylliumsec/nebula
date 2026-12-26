@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { TerminalToolbarDetails } from "./TerminalToolbarDetails";
 import { TERMINAL_KEYS, withControl } from "./terminalKeys";
@@ -128,6 +128,7 @@ function LiveContainerTerminal({
   managementError,
   onExit,
   onNewTerminal,
+  onStop,
   onSocketState,
   onUploadEvidence,
   session,
@@ -147,6 +148,7 @@ function LiveContainerTerminal({
   managementError?: string;
   onExit: (result: ContainerTerminalExit) => void;
   onNewTerminal: () => void;
+  onStop: (sessionId: string) => Promise<void>;
   onSocketState: (state: ContainerTerminalSocketState) => void;
   onUploadEvidence?: (request: EvidenceUploadRequest) => Promise<EvidenceSummary>;
   session: ContainerTerminalSession;
@@ -284,9 +286,11 @@ function LiveContainerTerminal({
       }),
       onExit: (result) => {
         setExit(result);
-        if (result.detail) setError(result.detail);
+        if (result.outcome === "opened_elsewhere") setError(undefined);
+        else if (result.detail) setError(result.detail);
         onExit(result);
       },
+      stop: () => onStop(session.sessionId),
     });
     socketRef.current = socket;
     const input = terminal.onData((data) => {
@@ -343,7 +347,7 @@ function LiveContainerTerminal({
       fitRef.current = undefined;
       terminal.dispose();
     };
-  }, [apiBaseUrl, apiToken, selectionActions, session]);
+  }, [apiBaseUrl, apiToken, onStop, selectionActions, session]);
 
   useEffect(() => {
     activeRef.current = active;
@@ -409,6 +413,7 @@ function LiveContainerTerminal({
   return <div className="container-terminal-live compact-terminal-live">
     {actionHost ? active && createPortal(controls, actionHost) : <header>{controls}</header>}
     <div className="terminal-live-notices">
+      {exit?.outcome === "opened_elsewhere" && <p role="status">{exit.detail}</p>}
       {Boolean(error) && <DiagnosticErrorNotice error={error} fallback="The terminal operation could not be completed." compact />}
       {managementError && <DiagnosticErrorNotice error={managementError} fallback="The terminal could not be stopped." compact />}
       {(auditWarningCount > 0 || auditHealthUnavailable) && <p className="terminal-audit-warning" role="alert"><AlertTriangle size={14} /> {auditHealthUnavailable ? "Terminal audit health is unavailable. Capture failures cannot be ruled out." : `${auditWarningCount} terminal audit warning${auditWarningCount === 1 ? "" : "s"} detected. Review Terminal Audit for classification, truncation, interruption, recovery, or persistence gaps.`}</p>}
@@ -887,6 +892,7 @@ export function ContainerTerminalPanel({
     });
   };
 
+  const stopSession = useCallback((sessionId: string) => api.closeContainerTerminal(engagementId, sessionId), [api, engagementId]);
   const closeTab = async (tab: TerminalTab) => {
     if (tab.kind === "starting") {
       removeTab(tab.key);
@@ -901,7 +907,7 @@ export function ContainerTerminalPanel({
       });
       if (!approved) return;
       try {
-        await api.closeContainerTerminal(engagementId, tab.session.sessionId);
+        await stopSession(tab.session.sessionId);
       } catch (reason) {
         void logCaughtDiagnostic("interface.container_terminal_panel.caught_failure_08", "A handled interface operation failed.", reason, "container_terminal_panel");
         setTabs((current) => current.map((item) => item.key === tab.key && item.kind === "live" ? {
@@ -1066,6 +1072,7 @@ export function ContainerTerminalPanel({
           void refreshCapacity(projectAbortRef.current?.signal);
         }}
         onNewTerminal={addTerminal}
+        onStop={stopSession}
         onSocketState={(socketState) => setTabs((current) => current.map((item) => item.key === tab.key && item.kind === "live" ? { ...item, socketState } : item))}
         onUploadEvidence={onUploadEvidence}
         runtime={tab.runtime}

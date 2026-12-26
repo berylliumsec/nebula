@@ -4,13 +4,17 @@ import { NotebookFileIndexSettings } from "./NotebookFileIndexSettings";
 import ReactMarkdown from "react-markdown";
 import { ChevronDown, CircleStop, NotebookPen, PackageCheck, Bookmark, Play, Plus, RefreshCw, RotateCcw, Save, Plug, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
-import type { NotebookCell, NotebookFile, NotebookListing, NotebookRun, NotebookRunEvent, NotebookRunState, NotebookStatus } from "../api/types";
+import type { NotebookCell, NotebookFile, NotebookListing, NotebookRun, NotebookRunEvent, NotebookStatus } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { CodeMirrorSurface } from "./CodeMirrorSurface";
+import { useConfirmation } from "./DialogSystem";
+import { applyOutputEvents, noOutputs, type LiveOutputs } from "./notebookOutputs";
 import "./notebook.css";
 
 const cellText = (source: string | string[]) => Array.isArray(source) ? source.join("") : source;
 const activeRun = (run?: NotebookRun) => run?.status === "queued" || run?.status === "running";
+
+interface LiveRun { nextSequence: number; output: LiveOutputs }
 
 // Unsaved cell text outlives the open notebook, so switching notebooks or tabs never drops it.
 const cellDrafts = new Map<string, { text: string; baseline: string | undefined }>();
@@ -38,7 +42,7 @@ function Output({ value }: { value: Record<string, unknown> }) {
 
 function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, onStarted, onError }: {
   api: ApiClient; projectId: string; path: string; cell: NotebookCell; file: NotebookFile;
-  run?: NotebookRun; live?: NotebookRunState; active: boolean;
+  run?: NotebookRun; live?: LiveOutputs; active: boolean;
   onChanged: (file: NotebookFile) => void; onStarted: (run: NotebookRun) => void; onError: (message: string) => void;
 }) {
   const source = cellText(cell.source);
@@ -49,21 +53,32 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
   // The text on screen now, for a save that started before it was typed.
   const latest = useRef(draft);
   latest.current = draft;
+  // Set as text is typed; `dirty` follows only with the next render.
+  const typed = useRef(dirty);
   const [saving, setSaving] = useState(false);
   const [preview, setPreview] = useState(cell.cell_type === "markdown");
   const [baseline, setBaseline] = useState(kept ? kept.baseline : file.cell_revisions[cell.id]);
+  const shown = useRef({source, revision: file.cell_revisions[cell.id]});
   const changedElsewhere = dirty && baseline !== file.cell_revisions[cell.id];
   useEffect(() => {
     if (dirty) {
       if (latest.current !== source) return;
       // Core already holds this text, such as a save that finished after the notebook closed.
       cellDrafts.delete(draftKey);
+      typed.current = false;
       setDirty(false);
     }
-    setDraft(source); setBaseline(file.cell_revisions[cell.id]);
+    if (!dirty && typed.current) return;
+    // Without a change in Core there is nothing to show, and text typed since the last paint must stay.
+    const revision = file.cell_revisions[cell.id];
+    if (!dirty && shown.current.source === source && shown.current.revision === revision) return;
+    shown.current = {source, revision};
+    setDraft(source); setBaseline(revision);
   }, [source, file.cell_revisions, cell.id, dirty, draftKey]);
 
   const edit = (value: string) => {
+    latest.current = value;
+    typed.current = value !== source;
     setDraft(value); setDirty(value !== source);
     if (value !== source) cellDrafts.set(draftKey, { text: value, baseline }); else cellDrafts.delete(draftKey);
   };
@@ -79,6 +94,7 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
       const typedSince = latest.current !== draft;
       if (typedSince) cellDrafts.set(draftKey, { text: latest.current, baseline: revision });
       else if (cellDrafts.get(draftKey)?.text === draft) cellDrafts.delete(draftKey);
+      typed.current = typedSince;
       setDirty(typedSince);
       setBaseline(revision);
       onChanged(next);
@@ -91,8 +107,8 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
     try { onStarted(await api.runNotebookCell(projectId, path, cell.id)); }
     catch (error) { onError(logDiagnostic("interface.notebook.cell_run_failed", "Notebook cell could not start.", error)); }
   };
-  const liveOutputs = live?.events.filter(event => event.event_type === "notebook.output").map(event => event.payload) ?? [];
-  const outputs = activeRun(run) && liveOutputs.length ? liveOutputs : (cell.outputs ?? []);
+  const showLive = activeRun(run) && live?.started;
+  const outputs = showLive ? live.outputs : (cell.outputs ?? []);
   return <section className={`notebook-cell ${cell.cell_type}`} aria-label={`${cell.cell_type === "code" ? "Code" : "Markdown"} cell`}>
     <div className="notebook-cell-toolbar">
       <span>{cell.cell_type === "code" ? `In [${cell.execution_count ?? " "}]` : "Markdown"}</span>
@@ -108,19 +124,22 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
       ? <div className="notebook-markdown"><ReactMarkdown>{draft}</ReactMarkdown></div>
       : <CodeMirrorSurface active={active} ariaLabel={`${cell.cell_type} cell editor`} filePath={`${path}.${cell.cell_type === "code" ? "py" : "md"}`} value={draft} onChange={edit} onCursorChange={() => undefined} onSave={() => void save()} minimap={false} stickyScroll={false} />}
     {outputs.length > 0 && <div className="notebook-outputs" aria-live="polite">{outputs.map((output, index) => <Output key={index} value={output} />)}</div>}
-    {run?.status === "failed" && run.detail && <p className="notebook-cell-conflict" role="alert">{run.detail}</p>}
+    {showLive && live.omitted > 0 && <p className="notebook-run-note" role="status">{live.omitted === 1 ? "1 output is" : `${live.omitted} outputs are`} not shown: this cell reached the 20 MB notebook limit.</p>}
+    {run && !activeRun(run) && run.detail && (run.status === "failed"
+      ? <p className="notebook-cell-conflict" role="alert">{run.detail}</p>
+      : <p className="notebook-run-note" role="status">{run.detail}</p>)}
   </section>;
 }
 
 // `after` is the sequence these events directly follow. Events that would leave
 // a gap (a read that began before this state was reset) are dropped; the next
 // refresh reads them again from the current cursor.
-function withRunEvents(live: Record<string, NotebookRunState>, run: NotebookRun, after: number, events: NotebookRunEvent[]): Record<string, NotebookRunState> {
-  const current = live[run.id] ?? {run, events: [], next_sequence: 0};
-  const cursor = current.next_sequence ?? 0;
+function withRunEvents(live: Record<string, LiveRun>, run: NotebookRun, after: number, events: NotebookRunEvent[]): Record<string, LiveRun> {
+  const current = live[run.id] ?? {nextSequence: 0, output: noOutputs};
+  const cursor = current.nextSequence;
   const fresh = events.filter(event => event.sequence > cursor);
   if (after > cursor || !fresh.length) return live;
-  return {...live, [run.id]: {run, events: [...current.events, ...fresh], next_sequence: fresh[fresh.length - 1].sequence}};
+  return {...live, [run.id]: {nextSequence: fresh[fresh.length - 1].sequence, output: applyOutputEvents(current.output, fresh)}};
 }
 
 export function NotebookPanel({api, projectId, active, path, onPathChange, pinnedPath, onPin, onProjectSettings}: {
@@ -128,11 +147,12 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
   onPathChange: (path: string) => void; pinnedPath?: string; onPin?: (path: string | null) => Promise<void>;
   onProjectSettings: () => void;
 }) {
+  const confirm = useConfirmation();
   const [status, setStatus] = useState<NotebookStatus>();
   const [list, setList] = useState<NotebookListing[]>([]);
   const [file, setFile] = useState<NotebookFile>();
   const [runs, setRuns] = useState<NotebookRun[]>([]);
-  const [live, setLive] = useState<Record<string, NotebookRunState>>({});
+  const [live, setLive] = useState<Record<string, LiveRun>>({});
   const [newPath, setNewPath] = useState("");
   const [packageName, setPackageName] = useState("");
   const [packageLookup, setPackageLookup] = useState<{name: string; version: string; summary: string} | null>(null);
@@ -176,7 +196,7 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
       const active = nextRuns.filter(activeRun);
       if (active.length) {
         const reads = await Promise.all(active.map(async run => {
-          const after = currentLive.current[run.id]?.next_sequence ?? 0;
+          const after = currentLive.current[run.id]?.nextSequence ?? 0;
           return {run, after, events: (await api.readNotebookRun(projectId, run.id, after)).events};
         }));
         if (currentProject.current === projectId && currentPath.current === path) setLive(previous => reads.reduce((next, read) => withRunEvents(next, read.run, read.after, read.events), previous));
@@ -219,7 +239,7 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     if (!active || !path || !activeRunIds) return;
     const controllers = runs.filter(activeRun).map(run => {
       const controller = new AbortController();
-      const start = live[run.id]?.next_sequence ?? 0;
+      const start = live[run.id]?.nextSequence ?? 0;
       let received = start;
       void api.watchNotebookRun(projectId, run.id, start, event => {
         const after = received;
@@ -228,7 +248,8 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
         if (event.event_type === "notebook.completed") {
           const result = String(event.payload.status);
           const status: NotebookRun["status"] = result === "succeeded" || result === "interrupted" ? result : "failed";
-          setRuns(current => current.map(item => item.id === run.id ? {...item, status} : item));
+          const detail = typeof event.payload.detail === "string" ? event.payload.detail : "";
+          setRuns(current => current.map(item => item.id === run.id ? {...item, status, detail} : item));
           void api.readNotebook(projectId, path).then(setFile).catch(err => setError(logDiagnostic("interface.notebook.result_load_failed", "Notebook results could not be loaded.", err)));
         }
       }, controller.signal).catch(error => {
@@ -253,6 +274,24 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     try { setFile(await api.saveNotebookCell(projectId, {path, source: "", cellType: type, expectedRevision: file.revision})); }
     catch (err) { setError(logDiagnostic("interface.notebook.cell_add_failed", "Notebook cell could not be added.", err)); }
     finally { setBusy(""); }
+  };
+  const restart = async () => {
+    if (!path) return;
+    const endCells = runs.some(activeRun);
+    if (endCells && !await confirm({
+      title: "Restart the kernel?",
+      message: "This ends the running cell and skips queued cells. The ended cell may already have had effects. Variables are cleared.",
+      confirmLabel: "End cell and restart",
+      tone: "danger",
+    })) return;
+    if (currentProject.current !== projectId || currentPath.current !== path) return;
+    setBusy("restart"); setError(""); setNotice("");
+    try {
+      const result = await api.restartNotebookKernel(projectId, path, endCells);
+      setNotice(result.restarted ? "Kernel restarted; variables were cleared." : "No active kernel; one will start when you run a cell.");
+    } catch (err) { setError(logDiagnostic("interface.notebook.restart_failed", "Notebook kernel could not be restarted.", err)); }
+    finally { setBusy(""); }
+    if (endCells) void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));
   };
   const install = async () => {
     if (!path || !packageName.trim()) return;
@@ -287,8 +326,8 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
       </span>
     </label>{path && onPin && <button className="icon-button subtle" type="button" aria-label={pinnedPath === path ? "Unpin notebook from chat" : "Pin notebook beside chat"} title={pinnedPath === path ? "Unpin from chat" : "Pin beside chat"} onClick={() => void onPin(pinnedPath === path ? null : path).catch(err => setError(logDiagnostic("interface.notebook.pin_failed", "Notebook could not be pinned beside chat.", err)))}><Bookmark size={16} fill={pinnedPath === path ? "currentColor" : "none"} /></button>}</div>
     <form className="notebook-create" onSubmit={event => {event.preventDefault(); void create();}}><input aria-label="New notebook name" placeholder="New notebook name" value={newPath} onChange={event => setNewPath(event.target.value)} /><button className="icon-button subtle" type="submit" disabled={!newPath.trim() || busy === "create"} aria-label="Create notebook" title="Create notebook"><Plus size={17} /></button></form>
-    {file && path && file.path === path ? <div className="notebook-body"><div className="notebook-actions"><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("code")}><Plus size={15} /> Code</button><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("markdown")}><Plus size={15} /> Markdown</button><button className="button quiet" type="button" disabled={Boolean(busy) || runs.some(activeRun)} onClick={() => void api.restartNotebookKernel(projectId, path).then(result => setNotice(result.restarted ? "Kernel restarted; variables were cleared." : "No active kernel; one will start when you run a cell.")).catch(err => setError(logDiagnostic("interface.notebook.restart_failed", "Notebook kernel could not be restarted.", err)))}><RotateCcw size={15} /> Restart</button></div>
-      {file.document.cells.length ? file.document.cells.map(cell => <Cell key={`${path}:${cell.id}`} api={api} projectId={projectId} path={path} cell={cell} file={file} run={latestRun(cell.id)} live={live[latestRun(cell.id)?.id ?? ""]} active={active} onChanged={next => {if (currentProject.current === projectId && currentPath.current === path) setFile(next);}} onStarted={run => {setRuns(current => [run, ...current]); void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}} onError={setError} />) : <div className="notebook-empty"><strong>Empty notebook</strong><p>Add a code cell to try Python.</p><button className="button primary" type="button" onClick={() => void add("code")}><Plus size={15} /> Add code cell</button></div>}
+    {file && path && file.path === path ? <div className="notebook-body"><div className="notebook-actions"><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("code")}><Plus size={15} /> Code</button><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("markdown")}><Plus size={15} /> Markdown</button><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void restart()}><RotateCcw size={15} /> {busy === "restart" ? "Restarting…" : "Restart"}</button></div>
+      {file.document.cells.length ? file.document.cells.map(cell => <Cell key={`${path}:${cell.id}`} api={api} projectId={projectId} path={path} cell={cell} file={file} run={latestRun(cell.id)} live={live[latestRun(cell.id)?.id ?? ""]?.output} active={active} onChanged={next => {if (currentProject.current === projectId && currentPath.current === path) setFile(next);}} onStarted={run => {setRuns(current => [run, ...current]); void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}} onError={setError} />) : <div className="notebook-empty"><strong>Empty notebook</strong><p>Add a code cell to try Python.</p><button className="button primary" type="button" onClick={() => void add("code")}><Plus size={15} /> Add code cell</button></div>}
       <form className="notebook-packages" onSubmit={event => {event.preventDefault(); void searchPackage();}}><label>Project Python packages<input value={packageName} onChange={event => {setPackageName(event.target.value); setPackageLookup(null);}} placeholder="Exact package name, for example numpy" /></label><button className="button quiet" type="submit" disabled={!packageName.trim() || Boolean(busy)}>{busy === "package-search" ? "Finding…" : "Find"}</button><button className="button secondary" type="button" onClick={() => void install()} disabled={!packageName.trim() || Boolean(busy)}><PackageCheck size={15} /> {busy === "package" ? "Installing…" : "Install"}</button>{packageLookup && <p className="notebook-package-result" role="status"><strong>{packageLookup.name} {packageLookup.version}</strong>{packageLookup.summary && <span>{packageLookup.summary}</span>}</p>}</form>
     </div> : <div className="notebook-empty"><strong>No notebook open</strong><p>Create a Python notebook or choose one from this project.</p></div>}
   </section>;

@@ -13,6 +13,7 @@ const socketSpies = vi.hoisted(() => ({
   resize: vi.fn(),
   sendInput: vi.fn(),
   output: undefined as ((data: Uint8Array) => void) | undefined,
+  exit: undefined as ((result: { outcome: string; detail?: string }) => void) | undefined,
 }));
 
 const terminalSpies = vi.hoisted(() => ({
@@ -25,7 +26,8 @@ const terminalSpies = vi.hoisted(() => ({
 
 vi.mock("../api/containerTerminal", () => ({
   ContainerTerminalSocket: class {
-    constructor(private readonly options: { session: unknown; onState?: (state: string) => void; onExit?: (result: { outcome: string }) => void; onOutput?: (data: Uint8Array) => void }) {
+    constructor(private readonly options: { session: unknown; onState?: (state: string) => void; onExit?: (result: { outcome: string; detail?: string }) => void; onOutput?: (data: Uint8Array) => void; stop?: () => Promise<void> }) {
+      socketSpies.exit = options.onExit;
       socketSpies.constructed(options.session);
       socketSpies.output = options.onOutput;
     }
@@ -34,7 +36,10 @@ vi.mock("../api/containerTerminal", () => ({
       this.options.onState?.("ready");
     };
     dispose = socketSpies.dispose;
-    requestClose = () => this.options.onExit?.({ outcome: "closed" });
+    requestClose = () => {
+      void this.options.stop?.();
+      this.options.onExit?.({ outcome: "closed" });
+    };
     resize = socketSpies.resize;
     sendInput = socketSpies.sendInput;
   },
@@ -572,6 +577,38 @@ describe("ContainerTerminalPanel", () => {
     await waitFor(() => expect(closeContainerTerminal).toHaveBeenCalledWith("engagement-1", "terminal-1"));
     expect(screen.queryByRole("tab", { name: /Terminal 1/ })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Terminal 2/ })).toBeVisible();
+  });
+
+  it("stops through Core and says when another tab took a running terminal over", async () => {
+    const user = userEvent.setup();
+    const closeContainerTerminal = vi.fn().mockResolvedValue(undefined);
+    const api = {
+      baseUrl: "http://127.0.0.1:8765/api/v1",
+      getToken: () => "test-token",
+      recoverContainerTerminals: vi.fn().mockResolvedValue({ sessions: [
+        { session: session("terminal-1"), runtime },
+      ] }),
+      containerTerminalCapacity: vi.fn().mockResolvedValue(capacity(1)),
+      terminalCommandHistoryStatus: vi.fn().mockResolvedValue({}),
+      closeContainerTerminal,
+    } as unknown as ApiClient;
+
+    const view = renderPanel(api);
+    await waitFor(() => expect(socketSpies.connect).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "Stop terminal" }));
+    expect(closeContainerTerminal).toHaveBeenCalledWith("engagement-1", "terminal-1");
+    view.unmount();
+    closeContainerTerminal.mockClear();
+
+    renderPanel(api);
+    await waitFor(() => expect(socketSpies.connect).toHaveBeenCalledTimes(2));
+    act(() => socketSpies.exit?.({ outcome: "opened_elsewhere", detail: "This terminal was opened in another tab or window. It is still running there." }));
+    expect(screen.getByText(/still running there/)).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // Closing this view must not stop the shell the other one is using.
+    await user.click(screen.getByRole("button", { name: "Close Terminal 1" }));
+    expect(screen.queryByRole("tab", { name: /Terminal 1/ })).not.toBeInTheDocument();
+    expect(closeContainerTerminal).not.toHaveBeenCalled();
   });
 
   it("preserves a running tab when close is cancelled or stopping fails", async () => {

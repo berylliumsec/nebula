@@ -51,6 +51,7 @@
 .notebook-output-image { max-width: 100%; height: auto; }
 .notebook-html-output { width: 100%; min-height: 200px; border: 0; background: white; }
 .notebook-error, .notebook-consent, .notebook-notice, .notebook-cell-conflict { padding: .7rem 1rem; margin: .4rem 1rem; border-radius: .5rem; }
+.notebook-run-note { margin: .4rem 1rem; color: var(--muted); font-size: .8rem; }
 .notebook-error, .notebook-cell-conflict { background: color-mix(in srgb, #b83434 17%, transparent); }
 .notebook-consent { flex-wrap: wrap; background: color-mix(in srgb, #b88628 20%, transparent); }
 .notebook-notice { background: color-mix(in srgb, #328f63 18%, transparent); }
