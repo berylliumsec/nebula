@@ -114,11 +114,25 @@ class DelegatedMissionService:
 
     async def startup(self) -> None:
         async for run in self.store.iter_readable_entities(AgentRun):
-            if (
-                run.metadata.get("supervisor_mode") == "conversation"
-                and run.status not in _TERMINAL_RUNS
-            ):
-                self._watch(run.id)
+            if run.metadata.get("supervisor_mode") != "conversation":
+                continue
+            if run.status not in _TERMINAL_RUNS:
+                # A stop saved before Core ended is finished, not watched past.
+                self._watch(
+                    run.id, stopping=isinstance(run.metadata.get("stop_request"), dict)
+                )
+            elif run.metadata.get("recovery_detail"):
+                # An earlier Core's startup ended this run without its tasks.
+                try:
+                    await self._sync(run)
+                except Exception as exc:
+                    record_caught_exception(
+                        "missions",
+                        "missions.delegated_supervisor.settle_failed",
+                        "The tasks of an interrupted delegated Mission could not be settled.",
+                        exc,
+                        stage="startup-recovery",
+                    )
 
     async def shutdown(self) -> None:
         watchers = list(self._watchers.values())
@@ -308,12 +322,12 @@ class DelegatedMissionService:
         self._watch(run.id)
         return run
 
-    def _watch(self, run_id: str) -> None:
+    def _watch(self, run_id: str, *, stopping: bool = False) -> None:
         existing = self._watchers.get(run_id)
         if existing is not None and not existing.done():
             return
         task = create_diagnostic_task(
-            self._run_watch(run_id),
+            self._run_watch(run_id, stopping=stopping),
             feature="missions",
             event_code="missions.delegated_supervisor",
             failure_message="A delegated Mission supervisor watcher failed.",
@@ -481,7 +495,14 @@ class DelegatedMissionService:
                 or not run.metadata.get("synthesis_started")
             )
         ):
-            supervisor_status = TaskStatus.RUNNING
+            # Its last step is still to come, unless the Mission ended first.
+            stop = run.metadata.get("stop_request")
+            ended = stop["status"] if isinstance(stop, dict) else run.status
+            supervisor_status = {
+                RunStatus.CANCELLED: TaskStatus.CANCELLED,
+                RunStatus.FAILED: TaskStatus.FAILED,
+                RunStatus.INTERRUPTED: TaskStatus.BLOCKED,
+            }.get(RunStatus(ended), TaskStatus.RUNNING)
         if supervisor.status != supervisor_status:
             (
                 await self.store.update(
@@ -652,9 +673,13 @@ class DelegatedMissionService:
             waits_on.extend(pending)
         return waits_on
 
-    async def _run_watch(self, run_id: str) -> None:
+    async def _run_watch(self, run_id: str, *, stopping: bool = False) -> None:
         clock = DelegatedMissionClock(self.store)
         try:
+            if stopping:
+                # The saved request's own reason and status are the ones kept.
+                await self.stop(run_id, reason="Mission stopped")
+                return
             while True:
                 run = await self.store.get(AgentRun, run_id)
                 if run.status in _TERMINAL_RUNS:

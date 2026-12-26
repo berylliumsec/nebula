@@ -1119,6 +1119,100 @@ async def test_stopping_delegated_mission_stops_supervisor_turn(tmp_path: Path) 
     (await scenario())
 
 
+async def test_restart_finishes_a_saved_delegated_mission_stop_once(
+    tmp_path: Path,
+) -> None:
+    """Core died after saving the operator's stop, with the child still running."""
+
+    provider = RoutedProvider(
+        parent=[
+            _call(
+                "mission-start",
+                "start_subagent",
+                task="Inspect routes.",
+                name="Routes",
+                context=None,
+                capabilities={"tool_names": []},
+            ),
+            _finish("mission-finish"),
+            _response(text="Started a subagent."),
+            _finish("synthesis-finish"),
+            _response(text="Final Mission result."),
+        ],
+        child=[_response(text="Routes inspected.")],
+    )
+    provider.child_gate = asyncio.Event()
+    store, project, profile, chat = await _setup(tmp_path, provider)
+    delegated = DelegatedMissionService(store, chat, None)  # type: ignore[arg-type]
+    run = await delegated.start(
+        engagement_id=project.id,
+        name="Stop review",
+        objective="Review the routes",
+        backend=RunBackend.NATIVE,
+        provider_id=profile.id,
+        harness_profile_id=None,
+        harness_session_id=None,
+        model="model-a",
+        subagent_provider_id=None,
+        subagent_model=None,
+        mcp_server_ids=[],
+        stages=[],
+        budget=RunBudget(max_concurrency=2),
+        tools_enabled=False,
+        allow_cloud_tool_results=False,
+    )
+
+    async def supervisor_answered():
+        turn = await store.get(ChatTurn, run.metadata["supervisor_chat_turn_id"])
+        return turn.status == ChatTurnStatus.COMPLETE
+
+    await _until(supervisor_answered)
+    await delegated.shutdown()
+    saved = await store.get(type(run), run.id)
+    await store.update(
+        type(run),
+        run.id,
+        {
+            "metadata": {
+                **saved.metadata,
+                "stop_request": {"reason": "Wrong target", "status": "cancelled"},
+            }
+        },
+        expected_revision=saved.revision,
+    )
+    await chat.shutdown()
+
+    chat = ChatService(store, provider_factory=lambda _: provider, worker_id="again")
+    await chat.startup()
+    await chat.resume_turns_stopped_by_core()
+    await chat.subagents.reconcile_after_restart()
+    delegated = DelegatedMissionService(store, chat, None)  # type: ignore[arg-type]
+    await delegated.startup()
+
+    async def ended():
+        return (await store.get(type(run), run.id)).status != RunStatus.RUNNING
+
+    await _until(ended)
+    final = await store.get(type(run), run.id)
+    assert final.status == RunStatus.CANCELLED
+    assert final.metadata["final_summary"] == "Wrong target"
+    (child,) = await store.list_entities(ChatSubagent)
+    assert child.status == ChatSubagentStatus.STOPPED
+    tasks = await store.find_entities(Task, {"run_id": run.id})
+    assert [task.status for task in tasks] == [TaskStatus.CANCELLED] * 2
+
+    # Another start, or the operator's own second Stop, changes nothing.
+    await delegated.startup()
+    await delegated.stop(run.id, reason="Stopped again")
+    assert await store.get(type(run), run.id) == final
+    assert await store.get(ChatSubagent, child.id) == child
+    assert await store.find_entities(Task, {"run_id": run.id}) == tasks
+    events = [event.event_type for event in await store.replay_events(run.id)]
+    assert events.count("run.cancelled") == 1
+    await delegated.shutdown()
+    await chat.shutdown()
+
+
 async def test_root_goal_sees_running_grandchild_below_completed_child(
     tmp_path: Path,
 ) -> None:

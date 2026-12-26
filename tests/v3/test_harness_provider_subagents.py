@@ -41,6 +41,7 @@ from nebula.v3.domain import (
     ProviderProfile,
     ProviderVerificationStatus,
     ScopePolicy,
+    AgentRun,
     RunBackend,
     RunBudget,
     RunStatus,
@@ -1904,6 +1905,253 @@ async def test_retry_of_a_harness_turn_follows_the_chats_current_runtime(tmp_pat
         await chat.shutdown()
 
     (await scenario())
+
+
+async def _mission_waiting_for_its_subagent(tmp_path):
+    """A harness Mission whose supervisor answered while its child still works."""
+
+    store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+    child = chat.provider_factory(await store.get(ProviderProfile, "provider"))
+    child.answers = ["Route count complete."]
+    child.gate = asyncio.Event()
+
+    async def script(connection: ScriptedConnection, prompt: str) -> str:
+        if "All delegated work has settled" in prompt:
+            return "Final Mission result."
+        _payload(
+            await connection.call(
+                "subagent.start",
+                task="Count routes",
+                name="Counter",
+                capabilities={"tool_names": []},
+            )
+        )
+        return "Started a subagent."
+
+    adapter.script = script
+    service = DelegatedMissionService(store, chat, runtime)
+    run = await service.start(
+        engagement_id=project.id,
+        name="Harness route review",
+        objective="Review routes",
+        backend=RunBackend.HARNESS,
+        provider_id=None,
+        harness_profile_id=harness.id,
+        harness_session_id=None,
+        model=harness.default_model,
+        subagent_provider_id="provider",
+        subagent_model="model-a",
+        mcp_server_ids=[],
+        stages=[],
+        budget=RunBudget(max_concurrency=2),
+        tools_enabled=False,
+        allow_cloud_tool_results=False,
+    )
+    await _until_saved(
+        store,
+        ChatTurn,
+        run.metadata["supervisor_chat_turn_id"],
+        lambda saved: saved.status == ChatTurnStatus.COMPLETE,
+    )
+    await _until(lambda: bool(child.requests))
+    await _until_saved(
+        store, AgentRun, run.id, lambda saved: saved.metadata["total_tasks"] == 2
+    )
+    return store, chat, adapter, runtime, service, child, run
+
+
+async def _mission_end(store, run_id: str) -> tuple[AgentRun, dict[str, TaskStatus]]:
+    await _until_saved(
+        store,
+        AgentRun,
+        run_id,
+        lambda saved: saved.status != RunStatus.RUNNING,
+        timeout=10,
+    )
+    tasks = await store.find_entities(Task, {"run_id": run_id})
+    return (
+        await store.get(AgentRun, run_id),
+        {task.specialist_role: task.status for task in tasks},
+    )
+
+
+async def _restart_core(tmp_path, store, adapter, child):
+    """A new Core on the same store, starting its services in Core's order."""
+
+    chat = ChatService(store, provider_factory=lambda _: child, worker_id="restarted")
+    runtime = HarnessRuntimeService(
+        store,
+        credential_store=CredentialStore(),
+        workspace_resolver=lambda _: tmp_path,
+        adapter_factory=lambda _: adapter,
+    )
+    adapter.runtime = runtime
+    runtime.bind_provider_subagents(chat.subagents)
+    chat.subagents.bind_harness_runtime(runtime)
+    service = DelegatedMissionService(store, chat, runtime)
+    await chat.startup()
+    await runtime.startup()
+    await chat.resume_turns_stopped_by_core()
+    await chat.subagents.reconcile_after_restart()
+    await service.startup()
+    return chat, runtime, service
+
+
+async def test_restart_keeps_a_harness_mission_waiting_for_its_subagents(tmp_path):
+    (
+        store,
+        chat,
+        adapter,
+        runtime,
+        service,
+        child,
+        run,
+    ) = await _mission_waiting_for_its_subagent(tmp_path)
+    for part in (service, chat, runtime):
+        await part.shutdown()
+    child.gate = None
+    chat, runtime, service = await _restart_core(tmp_path, store, adapter, child)
+
+    final, tasks = await _mission_end(store, run.id)
+
+    assert final.status == RunStatus.COMPLETE, final.metadata
+    assert final.metadata["final_summary"] == "Final Mission result."
+    assert tasks == {
+        "supervisor": TaskStatus.COMPLETE,
+        "subagent": TaskStatus.COMPLETE,
+    }
+    for part in (service, chat, runtime):
+        await part.shutdown()
+
+
+async def test_restart_settles_the_tasks_of_a_harness_mission_core_interrupted(
+    tmp_path,
+):
+    """An earlier Core ended the run at startup; Retry starts it afresh."""
+
+    (
+        store,
+        chat,
+        adapter,
+        runtime,
+        service,
+        child,
+        run,
+    ) = await _mission_waiting_for_its_subagent(tmp_path)
+    await service.shutdown()
+    saved = await store.get(AgentRun, run.id)
+    await store.update(
+        AgentRun,
+        run.id,
+        {
+            "status": RunStatus.INTERRUPTED,
+            "metadata": {**saved.metadata, "recovery_detail": "Core restarted"},
+        },
+        expected_revision=saved.revision,
+    )
+    child.gate.set()
+    (record,) = await store.list_entities(ChatSubagent)
+    await _until_saved(
+        store,
+        ChatSubagent,
+        record.id,
+        lambda saved: saved.status == ChatSubagentStatus.COMPLETED,
+    )
+    for part in (chat, runtime):
+        await part.shutdown()
+    child.gate = None
+    chat, runtime, service = await _restart_core(tmp_path, store, adapter, child)
+
+    prior, tasks = await _mission_end(store, run.id)
+
+    assert prior.status == RunStatus.INTERRUPTED
+    assert tasks == {
+        "supervisor": TaskStatus.BLOCKED,
+        "subagent": TaskStatus.COMPLETE,
+    }
+    # What the retry route passes for such a Mission.
+    child.answers = ["Route count complete."]
+    again = await service.start(
+        engagement_id=prior.engagement_id,
+        name="Harness route review",
+        objective=prior.objective,
+        backend=prior.backend,
+        provider_id=prior.supervisor_provider_id,
+        harness_profile_id=prior.harness_profile_id,
+        harness_session_id=prior.harness_session_id,
+        model=prior.supervisor_model,
+        subagent_provider_id=prior.runtime_snapshot["subagent_provider_id"],
+        subagent_model=prior.runtime_snapshot["subagent_model"],
+        mcp_server_ids=[],
+        stages=[],
+        budget=prior.budget,
+        tools_enabled=False,
+        allow_cloud_tool_results=False,
+        retry_of_run_id=prior.id,
+    )
+    final, tasks = await _mission_end(store, again.id)
+    assert final.status == RunStatus.COMPLETE, final.metadata
+    assert set(tasks.values()) == {TaskStatus.COMPLETE}
+    for part in (service, chat, runtime):
+        await part.shutdown()
+
+
+async def test_stopping_a_mission_that_waits_for_its_subagents_ends_every_task(
+    tmp_path,
+):
+    store, chat, _, runtime, service, _, run = await _mission_waiting_for_its_subagent(
+        tmp_path
+    )
+
+    await service.stop(run.id, reason="Stopped by operator")
+
+    final, tasks = await _mission_end(store, run.id)
+    assert final.status == RunStatus.CANCELLED
+    assert tasks == {
+        "supervisor": TaskStatus.CANCELLED,
+        "subagent": TaskStatus.CANCELLED,
+    }
+    for part in (service, chat, runtime):
+        await part.shutdown()
+
+
+async def test_restart_finishes_a_saved_stop_of_a_harness_mission(tmp_path):
+    """Core died after saving the stop and before it stopped the child."""
+
+    (
+        store,
+        chat,
+        adapter,
+        runtime,
+        service,
+        child,
+        run,
+    ) = await _mission_waiting_for_its_subagent(tmp_path)
+    await service.shutdown()
+    saved = await store.get(AgentRun, run.id)
+    stop = {"reason": "Mission token limit reached", "status": "failed"}
+    await store.update(
+        AgentRun,
+        run.id,
+        {"metadata": {**saved.metadata, "stop_request": stop}},
+        expected_revision=saved.revision,
+    )
+    for part in (chat, runtime):
+        await part.shutdown()
+    chat, runtime, service = await _restart_core(tmp_path, store, adapter, child)
+
+    final, tasks = await _mission_end(store, run.id)
+
+    assert final.status == RunStatus.FAILED
+    assert final.metadata["final_summary"] == "Mission token limit reached"
+    (record,) = await store.list_entities(ChatSubagent)
+    assert record.status == ChatSubagentStatus.STOPPED
+    assert tasks == {
+        "supervisor": TaskStatus.FAILED,
+        "subagent": TaskStatus.CANCELLED,
+    }
+    for part in (service, chat, runtime):
+        await part.shutdown()
 
 
 async def test_harness_message_to_a_just_finished_subagent_returns_its_unread_report(

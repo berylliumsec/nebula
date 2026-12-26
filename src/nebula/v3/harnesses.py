@@ -11169,6 +11169,10 @@ class HarnessRuntimeService:
         """
         from .harness_startup_scope import startup_may_settle
 
+        if run.metadata.get("supervisor_mode") == "conversation":
+            # Its chat turn and children have a separate durable recovery
+            # owner (DelegatedMissionService); it has no stage turns here.
+            return
         if run.id in self._mission_tasks or run.id in self._scheduled_mission_tasks:
             return
         turns = sorted(
