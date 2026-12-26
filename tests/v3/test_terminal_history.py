@@ -17,6 +17,7 @@ from tests.v3.async_test_support import AsyncTestClient as TestClient
 from sqlalchemy.exc import IntegrityError
 
 from nebula.v3.api import create_app
+from nebula.v3 import terminal_history
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.database import Database
 from nebula.v3.domain import Artifact, Engagement
@@ -710,7 +711,7 @@ async def test_durable_spool_recovers_an_interrupted_command_after_core_restart(
         "12",
         base64.b64encode(b"long-running-scan"),
     )
-    parser.feed(start + executed + b"partial result\n")
+    await parser.feed_async(start + executed + b"partial result\n")
 
     restarted = TerminalCommandHistory(
         store.database, store=store, artifact_store=artifacts
@@ -1007,7 +1008,7 @@ async def test_authenticated_terminal_audit_api_is_read_only_and_protects_raw_ou
     )
     output = "Authorization: Bearer super-secret-value\n☃\n".encode()
     now = datetime.now(timezone.utc)
-    record = history.record_capture(
+    record = await history.record_capture(
         engagement_id=project.id,
         session_id="terminal-api",
         operator_id="system",
@@ -1214,7 +1215,7 @@ async def test_spool_writes_coalesce_durable_syncs_across_chunks(tmp_path, monke
         manifest_sha256="b" * 64,
         default_tools=("printf",),
     )
-    parser.feed(
+    await parser.feed_async(
         _audit_frame(
             "Start",
             nonce,
@@ -1243,7 +1244,7 @@ async def test_spool_writes_coalesce_durable_syncs_across_chunks(tmp_path, monke
     monkeypatch.setattr(os, "replace", counting_replace)
     chunk = b"x" * 1024
     for _ in range(64):
-        parser.feed(chunk)
+        await parser.feed_async(chunk)
     monkeypatch.undo()
 
     # Every chunk lands in the spool, but the durable work is coalesced instead
@@ -1254,7 +1255,7 @@ async def test_spool_writes_coalesce_durable_syncs_across_chunks(tmp_path, monke
     assert fsyncs <= 6
     assert metadata_rewrites <= 2
 
-    finished = parser.feed(_audit_frame("End", nonce, "40", b"0"))
+    finished = await parser.feed_async(_audit_frame("End", nonce, "40", b"0"))
     assert len(finished.captures) == 1
     record = await history.record_capture(
         engagement_id=project.id,
@@ -1300,7 +1301,7 @@ async def test_spool_recovery_tolerates_raw_bytes_ahead_of_metadata(tmp_path):
         "41",
         base64.b64encode(b"long-running-scan"),
     )
-    parser.feed(start + executed + b"partial result\n")
+    await parser.feed_async(start + executed + b"partial result\n")
 
     # Core dies after a raw append landed but before the metadata describing it
     # was rewritten: the raw file is ahead of the recorded count and hash.
@@ -1422,3 +1423,37 @@ async def test_a_failed_save_keeps_the_command_but_not_its_unselected_output(
     assert record.command == "cat notes.txt"
     assert record.raw_output_available is False
     assert list(history.spool_root.iterdir()) == []
+
+
+def test_a_loop_syncs_the_spool_only_for_a_newly_seen_tool(tmp_path, monkeypatch):
+    nonce = "terminalloopsync1234"
+    parser = Osc633CommandParser(
+        nonce=nonce,
+        spool_root=tmp_path / "spool",
+        spool_context={
+            "engagement_id": "project",
+            "session_id": "session",
+            "operator_id": "operator-1",
+        },
+        policy_provider=lambda: TerminalRecordingPolicy(
+            revision=1,
+            effective_tools=frozenset({"nmap"}),
+            runtime_image_digest="sha256:" + "a" * 64,
+            manifest_sha256="b" * 64,
+        ),
+    )
+    text = base64.b64encode
+    parser.feed(_audit_frame("Start", nonce, "9", text(b"/workspace"), text(b"loop")))
+    writes = []
+    write = terminal_history._write_spool_metadata
+
+    def counted(path, metadata):
+        writes.append(list(metadata["matched_tools"]))
+        write(path, metadata)
+
+    monkeypatch.setattr(terminal_history, "_write_spool_metadata", counted)
+    for _ in range(50):
+        parser.feed(_audit_frame("Exec", nonce, "9", text(b"echo target")))
+        parser.feed(_audit_frame("Exec", nonce, "9", text(b"nmap target")))
+
+    assert writes == [["nmap"]]

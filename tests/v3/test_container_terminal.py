@@ -7,10 +7,14 @@ from tests.v3.async_test_support import (
 import asyncio
 import base64
 import errno
+import fcntl
 import hashlib
 import os
+import pty
+import select
 import shutil
 import subprocess
+import termios
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -2165,105 +2169,116 @@ async def test_terminal_stream_strips_split_markers_and_persists_audited_result(
     assert any(command.encode() in payload for payload in archived_payloads)
 
 
-@pytest.mark.skipif(
+needs_bash = pytest.mark.skipif(
     any(shutil.which(program) is None for program in ("bash", "base64", "tr")),
     reason="bash, base64, and tr are required for shell integration coverage",
 )
-def test_fixed_bash_prompt_hook_emits_completed_command_markers_only():
-    environment = {
+
+
+def _audited_shell_environment(**changes: str) -> dict[str, str]:
+    return {
         **os.environ,
         "HISTFILE": "/dev/null",
         "PS0": TERMINAL_PS0,
         "PROMPT_COMMAND": TERMINAL_PROMPT_COMMAND,
         "PS1": "",
+        "TERM": "dumb",
+        **changes,
     }
-    completed = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-i"],
-        input=b"  printf 'shell-hook\\n'\nfalse\nexit\n",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=environment,
-        check=False,
-        timeout=10,
-    )
-    parser = Osc633CommandParser(nonce=TERMINAL_AUDIT_PREVIEW_NONCE)
-    parsed = parser.feed(completed.stdout)
-    tail = parser.flush()
 
-    assert [(record.command, record.exit_code) for record in parsed.captures] == [
+
+def _run_terminal_shell(script: bytes, *, cwd=None, **environment: str) -> bytes:
+    """Type ``script`` into an audited bash that owns a terminal, as in Kali."""
+
+    controller, terminal = pty.openpty()
+    try:
+        process = subprocess.Popen(
+            ["bash", "--noprofile", "--norc", "-i"],
+            stdin=terminal,
+            stdout=terminal,
+            stderr=terminal,
+            cwd=cwd,
+            env=_audited_shell_environment(**environment),
+            start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
+        )
+    finally:
+        os.close(terminal)
+    output = bytearray()
+    deadline = time.monotonic() + 30
+    try:
+        os.write(controller, script + b"exit\n")
+        while time.monotonic() < deadline:
+            if not select.select([controller], [], [], 0.1)[0]:
+                continue
+            try:
+                data = os.read(controller, 65_536)
+            except OSError as error:
+                assert error.errno == errno.EIO
+                break
+            if not data:
+                break
+            output.extend(data)
+        else:
+            raise AssertionError(f"the shell did not exit: {bytes(output)!r}")
+        process.wait(timeout=5)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(controller)
+    return bytes(output)
+
+
+def _audited_captures(output: bytes, *tools: str):
+    parser = Osc633CommandParser(
+        nonce=TERMINAL_AUDIT_PREVIEW_NONCE,
+        policy_provider=lambda: TerminalRecordingPolicy(
+            revision=7,
+            effective_tools=frozenset(tools),
+            runtime_image_digest="sha256:" + "a" * 64,
+            manifest_sha256="b" * 64,
+        ),
+    )
+    parsed = parser.feed(output)
+    return parsed.captures, parsed.passthrough + parser.flush().passthrough
+
+
+@needs_bash
+def test_fixed_bash_prompt_hook_emits_completed_command_markers_only():
+    captures, visible = _audited_captures(
+        _run_terminal_shell(b"  printf 'shell-hook\\n'\nfalse\n")
+    )
+
+    assert [(record.command, record.exit_code) for record in captures] == [
         ("  printf 'shell-hook\\n'", 0),
         ("false", 1),
     ]
-    assert b"NebulaCommand" not in parsed.passthrough + tail.passthrough
+    assert b"NebulaCommand" not in visible
 
 
-@pytest.mark.skipif(
-    any(shutil.which(program) is None for program in ("bash", "base64", "tr")),
-    reason="bash, base64, and tr are required for shell integration coverage",
-)
+@needs_bash
 def test_fixed_bash_prompt_starts_on_new_line_after_output_without_newline():
-    environment = {
-        **os.environ,
-        "HISTFILE": "/dev/null",
-        "PS0": TERMINAL_PS0,
-        "PROMPT_COMMAND": TERMINAL_PROMPT_COMMAND,
-        "PS1": "bash-test# ",
-    }
-    completed = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-i"],
-        input=b"printf 'response-without-newline'\nexit\n",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=environment,
-        check=False,
-        timeout=10,
+    _captures, visible = _audited_captures(
+        _run_terminal_shell(b"printf 'response-without-newline'\n", PS1="bash-test# ")
     )
-    parser = Osc633CommandParser(nonce=TERMINAL_AUDIT_PREVIEW_NONCE)
-    parsed = parser.feed(completed.stdout)
-    tail = parser.flush()
-    visible = parsed.passthrough + tail.passthrough
 
-    assert b"response-without-newline\r\nbash-test# " in visible
+    # The terminal turns the shell's own line feed into CR LF.
+    assert b"response-without-newline\r\r\nbash-test# " in visible
 
 
-@pytest.mark.skipif(
-    any(shutil.which(program) is None for program in ("bash", "base64", "tr")),
-    reason="bash, base64, and tr are required for shell integration coverage",
-)
+@needs_bash
 def test_bash_debug_frames_cover_aliases_functions_and_executed_branches_only():
-    environment = {
-        **os.environ,
-        "HISTFILE": "/dev/null",
-        "PS0": TERMINAL_PS0,
-        "PROMPT_COMMAND": TERMINAL_PROMPT_COMMAND,
-        "PS1": "",
-    }
-    completed = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-i"],
-        input=(
+    captures, _visible = _audited_captures(
+        _run_terminal_shell(
             b"alias scan=printf\n"
             b"false && scan skipped\n"
             b"scan 'alias-hit\\n'\n"
             b"scanfn() { printf 'function-hit\\n'; }\n"
             b"scanfn\n"
-            b"exit\n"
         ),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=environment,
-        check=False,
-        timeout=10,
+        "printf",
     )
-    parser = Osc633CommandParser(
-        nonce=TERMINAL_AUDIT_PREVIEW_NONCE,
-        policy_provider=lambda: TerminalRecordingPolicy(
-            revision=7,
-            effective_tools=frozenset({"printf"}),
-            runtime_image_digest="sha256:" + "a" * 64,
-            manifest_sha256="b" * 64,
-        ),
-    )
-    captures = parser.feed(completed.stdout).captures
 
     decisions = {
         capture.command: (capture.capture_decision, capture.matched_tools)
@@ -2276,6 +2291,122 @@ def test_bash_debug_frames_cover_aliases_functions_and_executed_branches_only():
         "not_selected",
         (),
     )
+
+
+@needs_bash
+def test_audit_markers_never_enter_the_operators_files_or_variables(tmp_path):
+    files = {
+        "substitution": ("x=$(uname); printf '%s' \"$x\" > substitution", b"Linux"),
+        "loop": (
+            "for i in 1 2; do uname; echo $i; done > loop",
+            b"Linux\n1\nLinux\n2\n",
+        ),
+        "function": ("show() { uname; }; show > function", b"Linux\n"),
+        "errors": ("show 2> errors >&2", b"Linux\n"),
+        "background": (
+            "true; { uname; echo done; } > background & wait",
+            b"Linux\ndone\n",
+        ),
+    }
+    (tmp_path / "bin").mkdir()
+    program = tmp_path / "bin" / "uname"
+    program.write_text("#!/bin/sh\necho Linux\n")
+    program.chmod(0o755)
+    captures, visible = _audited_captures(
+        _run_terminal_shell(
+            "".join(command + "\n" for command, _ in files.values()).encode(),
+            cwd=tmp_path,
+            PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+        ),
+        "uname",
+    )
+
+    assert {name: (tmp_path / name).read_bytes() for name in files} == {
+        name: expected for name, (_, expected) in files.items()
+    }
+    assert b"NebulaCommand" not in visible
+    # The tool is recognised although none of its output reached the terminal.
+    assert [capture.command for capture in captures] == [
+        command for command, _ in files.values()
+    ]
+    assert {capture.matched_tools for capture in captures} == {("uname",)}
+
+
+@needs_bash
+def test_audit_markers_reach_the_terminal_while_the_shell_writes_to_a_file(tmp_path):
+    captures, _visible = _audited_captures(
+        _run_terminal_shell(
+            b"exec > log\nprintf 'kept\\n'\nfalse\necho status=$?\n", cwd=tmp_path
+        ),
+        "printf",
+    )
+
+    assert (tmp_path / "log").read_bytes() == b"kept\nstatus=1\n"
+    assert [
+        (capture.command, capture.status, capture.exit_code) for capture in captures
+    ] == [
+        ("exec > log", "completed", 0),
+        ("printf 'kept\\n'", "completed", 0),
+        ("false", "completed", 1),
+        ("echo status=$?", "completed", 0),
+    ]
+
+
+@needs_bash
+def test_a_nested_shell_is_audited_and_leaves_the_outer_shell_clean(tmp_path):
+    captures, visible = _audited_captures(
+        _run_terminal_shell(
+            b"bash --noprofile --norc -i\nx=$(uname)\n"
+            b"printf '%s' \"$x\" > nested\nexit 3\nprintf outer > outer\n",
+            cwd=tmp_path,
+        ),
+        "uname",
+    )
+
+    assert b"\x1b" not in (tmp_path / "nested").read_bytes()
+    assert (tmp_path / "outer").read_bytes() == b"outer"
+    assert next(c for c in captures if c.command == "x=$(uname)").matched_tools == (
+        "uname",
+    )
+    assert captures[-1].command == "printf outer > outer"
+    assert b"NebulaCommandExec" not in visible
+
+
+@needs_bash
+def test_the_audit_trap_keeps_exit_statuses_and_survives_errexit(tmp_path):
+    captures, _visible = _audited_captures(
+        _run_terminal_shell(
+            b"exec > log\nfalse\necho a=$?\n(exit 4); echo b=$?\n"
+            b"check() { false; echo c=$?; return 5; }\ncheck; echo d=$?\n"
+            b"false || echo e=$?\nx=$(false; echo $?); echo f=$x\n"
+            b"set -e\nfalse || true\necho alive\n",
+            cwd=tmp_path,
+        )
+    )
+
+    assert (tmp_path / "log").read_text().split() == [
+        *("a=1", "b=4", "c=1", "d=5", "e=1", "f=1", "alive")
+    ]
+    assert next(c for c in captures if c.command == "false").exit_code == 1
+
+
+@needs_bash
+def test_a_shell_without_a_terminal_prints_no_marker_and_no_error():
+    completed = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-i"],
+        input=b'set -e\nx=$(echo value)\necho "[$x]"\nset +e\nfalse\necho status=$?\nexit 7\n',
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_audited_shell_environment(),
+        start_new_session=True,
+        check=False,
+        timeout=20,
+    )
+
+    assert completed.stdout == b"[value]\nstatus=1\n"
+    assert completed.returncode == 7
+    assert b"NebulaCommandE" not in completed.stderr
+    assert b"/dev/tty" not in completed.stderr
 
 
 @async_test

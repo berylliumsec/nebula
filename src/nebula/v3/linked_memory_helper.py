@@ -265,24 +265,25 @@ def extract_json(text: str) -> Any:
 
     cleaned = text.strip()
     cleaned = re.sub(r"^<think>.*?</think>", "", cleaned, flags=re.DOTALL).strip()
+    # The whole answer comes first: a card may itself quote a code fence.
+    texts = [cleaned]
     fence = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL)
     if fence:
-        cleaned = fence.group(1).strip()
-    try:
-        return json.loads(cleaned)
-    except RecursionError as error:
-        raise ValueError("model output is nested too deeply") from error
-    except ValueError:
-        # diagnostic-expected: fall through to the outermost JSON object in the text.
-        pass
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start >= 0 and end > start:
+        texts.append(fence.group(1).strip())
+    # Then the outermost JSON object, inside the fence before the whole text.
+    for text in reversed(texts[:]):
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            texts.append(text[start : end + 1])
+    for text in texts:
         try:
-            return json.loads(cleaned[start : end + 1])
-        except (ValueError, RecursionError):
-            # diagnostic-expected: reported to the caller as invalid model output below.
-            pass
+            return json.loads(text)
+        except RecursionError as error:
+            raise ValueError("model output is nested too deeply") from error
+        except ValueError:
+            # diagnostic-expected: the next text is tried; none left is invalid output.
+            continue
     raise ValueError("model output is not JSON")
 
 

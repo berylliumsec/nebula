@@ -116,8 +116,18 @@ def terminal_ps0(nonce: str) -> str:
 
 
 def terminal_prompt_command(nonce: str) -> str:
-    """Emit the matching command completion marker before drawing the prompt."""
+    """Emit the matching command completion marker before drawing the prompt.
 
+    Markers go to the terminal itself, never to the shell's standard output:
+    the DEBUG trap also runs inside ``$(...)``, functions and redirected loops,
+    where standard output is the operator's variable or file.
+
+    The trap always succeeds. Bash keeps ``$?`` for the next command by itself,
+    and under ``set -e`` a failing trap ends the shell, for example after the
+    first half of ``false || true``.
+    """
+
+    to_terminal = "2>/dev/null >/dev/tty || :"
     return (
         "__nebula_exit=$?; __nebula_in_prompt=1; "
         "HISTCONTROL=; HISTIGNORE=; "
@@ -126,16 +136,16 @@ def terminal_prompt_command(nonce: str) -> str:
         "*__nebula_debug*) __nebula_classifier_ok=1;; esac; "
         'if [ "${__nebula_history_ready:-0}" = 1 ] '
         '&& [ "${HISTCMD:-0}" != "${__nebula_last_histcmd:-0}" ]; then '
-        "printf '\\033]633;NebulaCommandEnd;%s;%s;%s;%s\\007' "
+        "printf '\\033]633;NebulaCommandEnd;%s;%s;%s;%s\\007\\r\\n' "
         f'\'{nonce}\' "${{HISTCMD:-0}}" "$__nebula_exit" '
-        "\"$__nebula_classifier_ok\"; printf '\\r\\n'; fi; "
+        f'"$__nebula_classifier_ok" {to_terminal}; fi; '
         '__nebula_last_histcmd="${HISTCMD:-0}"; '
         "__nebula_history_ready=1; "
         "__nebula_debug() { "
-        'local __nebula_status=$? __nebula_seen="$BASH_COMMAND"; '
+        'local __nebula_seen="$BASH_COMMAND"; '
         'if [ "${__nebula_in_ps0+x}" = x ] '
         '&& [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then '
-        'return "$__nebula_status"; fi; '
+        "return 0; fi; "
         'if [ "${__nebula_in_ps0+x}" = x ]; then unset __nebula_in_ps0; fi; '
         'if [ "${__nebula_in_prompt:-0}" != 1 ] '
         '&& [ "${__nebula_in_debug:-0}" != 1 ]; then '
@@ -144,9 +154,9 @@ def terminal_prompt_command(nonce: str) -> str:
         "| base64 2>/dev/null | tr -d '\\n')\"; "
         'if [ -n "$__nebula_seen_b64" ]; then '
         "printf '\\033]633;NebulaCommandExec;%s;%s;%s\\007' "
-        f'\'{nonce}\' "${{HISTCMD:-0}}" "$__nebula_seen_b64"; fi; '
+        f'\'{nonce}\' "${{HISTCMD:-0}}" "$__nebula_seen_b64" {to_terminal}; fi; '
         "unset __nebula_in_debug __nebula_seen_b64; fi; "
-        'return "$__nebula_status"; }; '
+        "return 0; }; "
         "trap '__nebula_debug' DEBUG; set -o functrace; "
         "unset __nebula_exit __nebula_classifier_ok __nebula_in_prompt"
     )
