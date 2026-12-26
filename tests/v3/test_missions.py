@@ -1,3 +1,4 @@
+from nebula.v3.browser_automation import BrowserAutomationService
 from nebula.v3.async_utils import async_all
 from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
@@ -18,7 +19,6 @@ from nebula.v3.api import (
     create_app,
 )
 from nebula.v3.browser_automation import (
-    BrowserAutomationService,
     BrowserAutonomyRequestModel,
 )
 from nebula.v3.domain import (
@@ -921,7 +921,15 @@ class _IdleHost(HostLoadMonitor):
         )
 
 
-async def test_api_browser_mission_that_fails_releases_its_lease(tmp_path):
+async def test_api_browser_mission_that_fails_releases_its_lease(tmp_path, monkeypatch):
+    revoke = BrowserAutomationService.revoke_run
+
+    async def slow_revoke(*args, **kwargs):
+        # Shutdown starts right after the run is saved as failed.
+        await asyncio.sleep(0.5)
+        return await revoke(*args, **kwargs)
+
+    monkeypatch.setattr(BrowserAutomationService, "revoke_run", slow_revoke)
     store = NebulaStore(tmp_path / "browser-mission-fail.db")
     project, session, profile = await _browser_mission_project(store)
     async with TestClient(

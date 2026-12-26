@@ -3015,16 +3015,24 @@ class SubagentService:
                 profile: Any = await self.store.get(
                     ProviderProfile, str(deep["provider_profile_id"])
                 )
-                allowed = not profile.model_allowlist or deep["model"] in profile.model_allowlist
+                allowed = (
+                    not profile.model_allowlist
+                    or deep["model"] in profile.model_allowlist
+                )
             else:
                 profile = await self.store.get(
                     HarnessProfile, str(deep.get("harness_profile_id") or "")
                 )
                 allowed = deep["model"] in profile.capabilities.models
-        except NotFoundError:  # diagnostic-expected: the deep tier's profile was removed
+        except (
+            NotFoundError
+        ):  # diagnostic-expected: the deep tier's profile was removed
             return None, "the deep tier's profile no longer exists"
         if not routable(profile) or not allowed:
-            return None, f"the deep tier's {profile.name} is disabled, held or no longer offers {deep['model']}"
+            return (
+                None,
+                f"the deep tier's {profile.name} is disabled, held or no longer offers {deep['model']}",
+            )
         return deep, source
 
     def start_output(self, record: ChatSubagent, *, harness: bool) -> dict[str, Any]:
@@ -3285,6 +3293,7 @@ class SubagentService:
                 except RevisionConflict:  # diagnostic-expected: the round's charge or its report's delivery saved first; decide again on that
                     if attempt == REVISE_ATTEMPTS:
                         raise
+            await self._mark_messages(pending, ChatSubagentMessageStatus.DELIVERED)
         except Exception:
             if prepared is not None:
                 (await self.chat.cancel_turn(next_turn.id))
@@ -3294,7 +3303,6 @@ class SubagentService:
                     reason="The subagent changed before this round started.",
                 )
             raise
-        (await self._mark_messages(pending, ChatSubagentMessageStatus.DELIVERED))
         if prepared is not None:
             (await self.chat.start_provider_turn(prepared))
         else:
@@ -5045,11 +5053,18 @@ class SubagentService:
                 await self.store.update(
                     ChatSubagent,
                     record.id,
-                    {"parent_request": {**record.parent_request, BULK_CHECK_IN_KEY: signal}},
+                    {
+                        "parent_request": {
+                            **record.parent_request,
+                            BULK_CHECK_IN_KEY: signal,
+                        }
+                    },
                     expected_revision=record.revision,
                 )
             )
-        except ConflictError:  # diagnostic-expected: a concurrent write; the next step signals
+        except (
+            ConflictError
+        ):  # diagnostic-expected: a concurrent write; the next step signals
             return None
         try:
             (await self._record_bulk_check_in(record, goal_id, signal))

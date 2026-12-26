@@ -728,7 +728,13 @@ class DelegatedMissionService:
                 if root_turn.status in _TERMINAL_TURNS and not core_still_resumes(
                     root_turn
                 ):
-                    if root_turn.status != ChatTurnStatus.COMPLETE:
+                    # The final turn of a Core that stopped before the harness
+                    # saw it is asked for again.
+                    unsent = bool(
+                        run.metadata.get("synthesis_started")
+                        and root_turn.harness_turn_id
+                    ) and await self.harness.never_reached_vendor(root_turn)
+                    if root_turn.status != ChatTurnStatus.COMPLETE and not unsent:
                         status = (
                             RunStatus.INTERRUPTED
                             if root_turn.status == ChatTurnStatus.INTERRUPTED
@@ -745,7 +751,9 @@ class DelegatedMissionService:
                     if all(child.status in _TERMINAL_CHILDREN for child, _ in children):
                         # A child may have finished after the parent response. A
                         # fresh supervisor turn incorporates those late reports.
-                        if children and not run.metadata.get("synthesis_started"):
+                        if children and (
+                            unsent or not run.metadata.get("synthesis_started")
+                        ):
                             if await is_held(
                                 self.store,
                                 run.engagement_id,
@@ -871,8 +879,9 @@ class DelegatedMissionService:
                 max_tool_calls=calls_left,
                 max_artifact_queries=queries_left,
             )
-            (await self.harness.start_chat_turn(harness_turn.id))
+            # Linked first: a stop after the start would have it written twice.
             await self._link_synthesis(run.id, turn)
+            (await self.harness.start_chat_turn(harness_turn.id))
 
     async def _link_synthesis(
         self, run_id: str, turn: ChatTurn, *, admit: bool = False

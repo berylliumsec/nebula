@@ -94,11 +94,17 @@ async def _peer_write(store, sender, tmp_path, parent_id, key):
 
 
 async def _send_with_peer_write(store, sender, tmp_path, parent, gate, send, key):
-    task = asyncio.create_task(send)
-    await asyncio.wait_for(gate["paused"].wait(), 30)
-    await _peer_write(store, sender, tmp_path, parent.id, key)
-    gate["resume"].set()
-    return await task
+    async def peer():
+        await asyncio.wait_for(gate["paused"].wait(), 30)
+        await _peer_write(store, sender, tmp_path, parent.id, key)
+        gate["resume"].set()
+
+    # The send runs in this task: a saved turn is closed when the task that
+    # prepared it ends without starting it.
+    writing = asyncio.create_task(peer())
+    prepared = await asyncio.wait_for(send, 60)
+    await writing
+    return prepared
 
 
 async def _user_messages(store, chat_id):

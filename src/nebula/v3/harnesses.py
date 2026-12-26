@@ -85,7 +85,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
+from contextlib import (
+    AsyncExitStack,
+    aclosing,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -476,6 +482,9 @@ _GOAL_CAPACITY_RECOVERY_INSTRUCTION = (
     "Do not repeat a completed action. If an effect is uncertain, stop and report "
     "the exact hold. Otherwise continue one safe next step toward the goal."
 )
+# How often Core tries again to close a turn that never started, for example
+# while the database is away.
+UNSTARTED_CLOSE_RETRY_SECONDS = 5.0
 _MAX_GOAL_CAPACITY_RETRIES = 1
 _HARNESS_GOAL_RETRY_INSTRUCTION = (
     "The previous Core-owned goal turn was cut off by a transient harness or "
@@ -10733,6 +10742,7 @@ class HarnessRuntimeService:
             str, asyncio.Future[HarnessPermissionDecision]
         ] = {}
         self._interaction_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._interaction_resolvers: set[asyncio.Task[HarnessInteraction]] = set()
         self._mission_tasks: dict[str, asyncio.Task[None]] = {}
         self._scheduled_mission_tasks: dict[str, asyncio.Task[None]] = {}
         # Duration limit of each executing Mission, by run.
@@ -10745,6 +10755,12 @@ class HarnessRuntimeService:
         # arrives meanwhile waits for the close and resumes, not forks.
         self._handoff_detaching: dict[str, asyncio.Event] = {}
         self._chat_turn_tasks: dict[str, asyncio.Task[None]] = {}
+        # Saved turns whose start is still to come, with the task that owes it
+        # and the callback that closes the turn if that task ends without it.
+        self._unstarted_turns: dict[
+            str, tuple[asyncio.Task[Any], Callable[[asyncio.Task[Any]], None]]
+        ] = {}
+        self._unstarted_closers: set[asyncio.Task[None]] = set()
         # An explicit goal resume can spend longer than a recovery tick
         # preparing its harness session before it saves the next turn claim.
         self._dispatching_goal_sessions: set[str] = set()
@@ -11493,6 +11509,99 @@ class HarnessRuntimeService:
             )
         )
 
+    def _expect_start(self, turn_id: str) -> None:
+        """Close this turn if the current task ends without starting it.
+
+        ``prepare_chat`` registers every turn before it saves it, so no caller
+        can leave one queued: it would hold its chat, its goal and a project
+        handoff until Core restarts.
+        """
+
+        task = asyncio.current_task()
+        assert task is not None
+
+        def ended(_task: asyncio.Task[Any]) -> None:
+            if self._closed:
+                # Shutdown, or the next startup, closes it.
+                return
+            self._unstarted_turns.pop(turn_id, None)
+            self._close_unstarted_later(turn_id)
+
+        self._unstarted_turns[turn_id] = (task, ended)
+        task.add_done_callback(ended)
+
+    def _start_owned(self, turn_id: str) -> None:
+        """A producer, or a failed start's cleanup, owns this turn now."""
+
+        expected = self._unstarted_turns.pop(turn_id, None)
+        if expected is not None:
+            expected[0].remove_done_callback(expected[1])
+
+    def _close_unstarted_later(self, turn_id: str) -> None:
+        async def close() -> None:
+            while not self._closed and not await self._close_unstarted(turn_id):
+                await asyncio.sleep(UNSTARTED_CLOSE_RETRY_SECONDS)
+
+        closer = create_diagnostic_task(
+            close(),
+            feature="harnesses",
+            event_code="harnesses.unstarted_turn_close",
+            failure_message="A harness turn that never started could not be closed.",
+            name=f"harness-unstarted-{turn_id}",
+        )
+        self._unstarted_closers.add(closer)
+        closer.add_done_callback(self._unstarted_closers.discard)
+
+    async def _close_unstarted(self, turn_id: str) -> bool:
+        """End a queued turn nothing will start; False when it must be retried."""
+
+        try:
+            turn = await self.store.get(HarnessTurn, turn_id)
+            await self._settle_orphaned_queued_turn(
+                turn,
+                "The response was interrupted before the harness turn started.",
+                reason="start_interrupted",
+            )
+            if turn.chat_turn_id:
+                # An earlier attempt may have ended only the harness turn.
+                await self._settle_orphaned_chat_turn(
+                    await self.store.get(ChatTurn, turn.chat_turn_id)
+                )
+        except NotFoundError:  # diagnostic-expected: the turn was never saved
+            return True
+        except Exception as exc:
+            record_caught_exception(
+                "harnesses",
+                "harnesses.unstarted_turn_not_closed",
+                "A harness turn that never started could not be closed yet.",
+                exc,
+                stage="turn-start",
+                metadata={"entity_type": "harness_turn", "entity_id": turn_id},
+            )
+            return False
+        return True
+
+    async def _start_failed(self, turn_id: str) -> None:
+        self._start_owned(turn_id)
+        if not await self._close_unstarted(turn_id):
+            self._close_unstarted_later(turn_id)
+
+    async def never_reached_vendor(self, chat_turn: ChatTurn) -> bool:
+        """Whether an interrupted turn ended before anything of it could act.
+
+        Its request may then be sent again as it was. A turn with hooks is
+        left out: they run before the vendor is reached.
+        """
+
+        if (
+            chat_turn.status != ChatTurnStatus.INTERRUPTED
+            or not chat_turn.harness_turn_id
+            or chat_turn.request_snapshot.get("hook_snapshots")
+        ):
+            return False
+        turn = await self.store.get(HarnessTurn, chat_turn.harness_turn_id)
+        return turn.started_at is None and "interrupted_reason" in turn.metadata
+
     async def _interrupt_owner_for_missing_schedule(self, run: AgentRun) -> None:
         (
             await self.store.update(
@@ -11605,6 +11714,12 @@ class HarnessRuntimeService:
             for turn_id in self._chat_turn_tasks
             if all(item.turn_id != turn_id for _, item in active)
         ]
+        # Saved turns whose caller had not started them yet end here too.
+        unstarted_chat_turn_ids += list(self._unstarted_turns)
+        for turn_id in list(self._unstarted_turns):
+            self._start_owned(turn_id)
+        for closer in list(self._unstarted_closers):
+            closer.cancel()
         for closer in self._superseded_session_closers.values():
             closer.cancel()
         self._superseded_session_closers.clear()
@@ -14661,6 +14776,7 @@ class HarnessRuntimeService:
             keys=HARNESS_REQUEST_SNAPSHOT_PART_KEYS,
         )
         chat_turn = chat_turn.model_copy(update={"request_snapshot": compact_snapshot})
+        self._expect_start(harness_turn.id)
         async with self.store.transaction(immediate=True) as transaction:
             (
                 await transaction.assert_project_workspace(
@@ -14771,29 +14887,35 @@ class HarnessRuntimeService:
                 "skill_selections": skill_selections or [],
             },
         }
-        chat = await revise_latest(
-            self.store,
-            ChatSession,
-            chat.id,
-            lambda latest: {"metadata": {**latest.metadata, **chat_tool_selection}},
-        )
-        guarded_commands = allowed_tool_names is not None or any(
-            {"tool.before", "tool.after"}.intersection(item.manifest.events)
-            for item in hook_snapshots
-        )
-        (
-            await revise_latest(
+        try:
+            chat = await revise_latest(
                 self.store,
-                HarnessSession,
-                session.id,
-                lambda latest: {
-                    "metadata": {
-                        **latest.metadata,
-                        "core_guarded_tools": guarded_commands,
-                    }
-                },
+                ChatSession,
+                chat.id,
+                lambda latest: {"metadata": {**latest.metadata, **chat_tool_selection}},
             )
-        )
+            guarded_commands = allowed_tool_names is not None or any(
+                {"tool.before", "tool.after"}.intersection(item.manifest.events)
+                for item in hook_snapshots
+            )
+            (
+                await revise_latest(
+                    self.store,
+                    HarnessSession,
+                    session.id,
+                    lambda latest: {
+                        "metadata": {
+                            **latest.metadata,
+                            "core_guarded_tools": guarded_commands,
+                        }
+                    },
+                )
+            )
+        except (
+            Exception
+        ):  # diagnostic-expected: re-raised once the saved turn is closed
+            await self._start_failed(harness_turn.id)
+            raise
         return chat, chat_turn, harness_turn
 
     async def _verified_provider_subagent(
@@ -15063,7 +15185,12 @@ class HarnessRuntimeService:
     async def start_chat_turn(self, turn_id: str) -> asyncio.Task[None]:
         """Start a chat harness producer that survives viewer disconnections."""
 
-        turn = await self.store.get(HarnessTurn, turn_id)
+        try:
+            turn = await self.store.get(HarnessTurn, turn_id)
+        except Exception:  # diagnostic-expected: re-raised once the turn is closed
+            if turn_id in self._unstarted_turns:
+                await self._start_failed(turn_id)
+            raise
         if turn.origin != HarnessTurnOrigin.CHAT:
             raise HarnessStateError("only chat harness turns use detached producers")
         existing = self._chat_turn_tasks.get(turn.id)
@@ -15075,36 +15202,36 @@ class HarnessRuntimeService:
         # turn's attachment may have been removed or replaced since it ran.
         from .browser_companion_tools import attached_session
 
-        companion_id = await attached_session(
-            self.store, turn.engagement_id, turn.chat_session_id
-        )
-        session = await self.store.get(HarnessSession, turn.harness_session_id)
-        if session.metadata.get("browser_companion_session_id") != companion_id:
-            (
-                await self.store.update(
-                    HarnessSession,
-                    session.id,
-                    {
-                        "metadata": {
-                            **session.metadata,
-                            "browser_companion_session_id": companion_id,
+        try:
+            companion_id = await attached_session(
+                self.store, turn.engagement_id, turn.chat_session_id
+            )
+            for model, record_id in (
+                (HarnessSession, turn.harness_session_id),
+                (HarnessTurn, turn.id),
+            ):
+                await revise_latest(
+                    self.store,
+                    model,
+                    record_id,
+                    lambda latest: (
+                        None
+                        if latest.metadata.get("browser_companion_session_id")
+                        == companion_id
+                        else {
+                            "metadata": {
+                                **latest.metadata,
+                                "browser_companion_session_id": companion_id,
+                            }
                         }
-                    },
-                    expected_revision=session.revision,
+                    ),
                 )
-            )
-        if turn.metadata.get("browser_companion_session_id") != companion_id:
-            turn = await self.store.update(
-                HarnessTurn,
-                turn.id,
-                {
-                    "metadata": {
-                        **turn.metadata,
-                        "browser_companion_session_id": companion_id,
-                    }
-                },
-                expected_revision=turn.revision,
-            )
+        except (
+            Exception
+        ):  # diagnostic-expected: re-raised once the saved turn is closed
+            await self._start_failed(turn.id)
+            raise
+        self._start_owned(turn.id)
         task = create_diagnostic_task(
             self._drive_chat_turn(turn.id),
             feature="harnesses",
@@ -15627,11 +15754,11 @@ class HarnessRuntimeService:
     ) -> HarnessTurn:
         from .harness_failover import TURN_MARK
 
-        return await self.store.update(
+        return await revise_latest(
+            self.store,
             HarnessTurn,
             harness_turn.id,
-            {"metadata": {**harness_turn.metadata, TURN_MARK: failover_of}},
-            expected_revision=harness_turn.revision,
+            lambda latest: {"metadata": {**latest.metadata, TURN_MARK: failover_of}},
         )
 
     async def dispatch_failover_chat_turn(
@@ -15842,31 +15969,27 @@ class HarnessRuntimeService:
                     "harness_cyber_access_program"
                 ],
             )
-            if automatic_capacity_retry_of is not None:
-                harness_turn = await self.store.update(
-                    HarnessTurn,
-                    harness_turn.id,
-                    {
-                        "metadata": {
-                            **harness_turn.metadata,
-                            "retry_of_turn_id": automatic_capacity_retry_of,
-                            "automatic_capacity_retry_attempt": 1,
-                        }
-                    },
-                    expected_revision=harness_turn.revision,
-                )
-            if failover_of is not None:
-                harness_turn = await self._mark_failover_turn(harness_turn, failover_of)
             try:
+                if automatic_capacity_retry_of is not None:
+                    harness_turn = await revise_latest(
+                        self.store,
+                        HarnessTurn,
+                        harness_turn.id,
+                        lambda latest: {
+                            "metadata": {
+                                **latest.metadata,
+                                "retry_of_turn_id": automatic_capacity_retry_of,
+                                "automatic_capacity_retry_attempt": 1,
+                            }
+                        },
+                    )
+                if failover_of is not None:
+                    harness_turn = await self._mark_failover_turn(
+                        harness_turn, failover_of
+                    )
                 (await self.start_chat_turn(harness_turn.id))
             except Exception:
-                (
-                    await self._fail_turn(
-                        harness_turn.id,
-                        HarnessTurnStatus.INTERRUPTED,
-                        "The harness goal turn could not start.",
-                    )
-                )
+                await self._start_failed(harness_turn.id)
                 raise
             return turn.id
         except (
@@ -16172,6 +16295,51 @@ class HarnessRuntimeService:
         return turn
 
     async def stream_turn(self, turn_id: str) -> AsyncIterator[HarnessEvent]:
+        """Run a queued turn; it never stays queued once this has ended."""
+
+        self._start_owned(turn_id)
+        try:
+            async with aclosing(self._stream_queued_turn(turn_id)) as events:
+                async for event in events:
+                    yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            await self._end_if_still_queued(turn_id, None)
+            raise
+        except Exception as exc:  # diagnostic-expected: re-raised to the turn's driver
+            await self._end_if_still_queued(turn_id, exc)
+            raise
+
+    async def _end_if_still_queued(self, turn_id: str, error: Exception | None) -> None:
+        """Close a turn whose run stopped before it reached the harness."""
+
+        try:
+            turn = await self.store.get(HarnessTurn, turn_id)
+            if (
+                turn.status != HarnessTurnStatus.QUEUED
+                # A Mission's own recovery owns its stages.
+                or turn.origin == HarnessTurnOrigin.MISSION
+            ):
+                return
+            if error is not None:
+                await self._fail_turn(
+                    turn_id, HarnessTurnStatus.INTERRUPTED, _safe_error(error)
+                )
+                return
+        except NotFoundError:  # diagnostic-expected: its project was removed
+            return
+        except Exception as exc:
+            record_caught_exception(
+                "harnesses",
+                "harnesses.unstarted_turn_not_closed",
+                "A harness turn that never started could not be closed yet.",
+                exc,
+                stage="turn-start",
+                metadata={"entity_type": "harness_turn", "entity_id": turn_id},
+            )
+        if not self._closed:
+            await self._start_failed(turn_id)
+
+    async def _stream_queued_turn(self, turn_id: str) -> AsyncIterator[HarnessEvent]:
         turn = await self.store.get(HarnessTurn, turn_id)
         if turn.status != HarnessTurnStatus.QUEUED:
             raise HarnessStateError(f"harness turn is not queued ({turn.status.value})")
@@ -17530,6 +17698,9 @@ class HarnessRuntimeService:
                         expected_revision=latest.revision,
                     )
                 )
+                await self._cancel_queued_mission_turns(
+                    run, "The mission ended before this stage started."
+                )
                 raise HarnessConfigurationError(
                     "browser automation runtime is unavailable"
                 )
@@ -17554,57 +17725,77 @@ class HarnessRuntimeService:
                         expected_revision=latest.revision,
                     )
                 )
+                await self._cancel_queued_mission_turns(
+                    run, "The mission ended before this stage started."
+                )
                 raise HarnessConfigurationError(
                     f"browser automation lease could not be created: {_safe_error(exc)}"
                 ) from exc
-        for chat in await self._attached_chats(session.id):
+        try:
+            for chat in await self._attached_chats(session.id):
+                (
+                    await self._append_chat_handoff(
+                        chat,
+                        role=ChatRole.USER,
+                        content=run.objective,
+                        run_id=run.id,
+                        usage=None,
+                    )
+                )
             (
-                await self._append_chat_handoff(
-                    chat,
-                    role=ChatRole.USER,
-                    content=run.objective,
-                    run_id=run.id,
-                    usage=None,
+                await self.store.append_event(
+                    run.id,
+                    "run.queued",
+                    {
+                        "backend": "harness",
+                        "harness_profile_id": profile.id,
+                        "harness_session_id": session.id,
+                        "harness_turn_id": turns[0].id,
+                        "harness_turn_ids": [turn.id for turn in turns],
+                        "stage_count": len(turns),
+                        "model": session.model,
+                    },
+                    actor_id=actor_id,
+                    idempotency_key="run:queued",
                 )
             )
-        (
-            await self.store.append_event(
-                run.id,
-                "run.queued",
-                {
-                    "backend": "harness",
-                    "harness_profile_id": profile.id,
-                    "harness_session_id": session.id,
-                    "harness_turn_id": turns[0].id,
-                    "harness_turn_ids": [turn.id for turn in turns],
-                    "stage_count": len(turns),
-                    "model": session.model,
-                },
-                actor_id=actor_id,
-                idempotency_key="run:queued",
+        except Exception as exc:
+            # The Mission is saved and shown, and a restart would run it. A
+            # missing note must not leave it queued until then.
+            record_caught_exception(
+                "harnesses",
+                "harnesses.mission.start_note_failed",
+                "A saved harness Mission's start could not be noted; it runs.",
+                exc,
+                stage="mission-start",
+                metadata={"entity_type": "run", "entity_id": run.id},
             )
-        )
+        finally:
+            if not self._closed:
+                self._launch_mission(run.id, [turn.id for turn in turns], scheduled_for)
+        return run
+
+    def _launch_mission(
+        self, run_id: str, turn_ids: list[str], scheduled_for: datetime | None
+    ) -> None:
         if scheduled_for is not None and scheduled_for > utc_now():
             task = create_diagnostic_task(
-                self._scheduled_mission_execute(
-                    run.id, [turn.id for turn in turns], scheduled_for
-                ),
+                self._scheduled_mission_execute(run_id, turn_ids, scheduled_for),
                 feature="harnesses",
                 event_code="harnesses.scheduled_mission",
                 failure_message="A scheduled harness Mission failed before start.",
-                name=f"scheduled-harness-mission-{run.id}",
+                name=f"scheduled-harness-mission-{run_id}",
             )
-            self._scheduled_mission_tasks[run.id] = task
+            self._scheduled_mission_tasks[run_id] = task
         else:
             task = create_diagnostic_task(
-                self._execute_mission(run.id, [turn.id for turn in turns]),
+                self._execute_mission(run_id, turn_ids),
                 feature="harnesses",
                 event_code="harnesses.mission",
                 failure_message="A harness mission task stopped unexpectedly.",
-                name=f"harness-mission-{run.id}",
+                name=f"harness-mission-{run_id}",
             )
-            self._mission_tasks[run.id] = task
-        return run
+            self._mission_tasks[run_id] = task
 
     async def _scheduled_mission_execute(
         self, run_id: str, turn_ids: list[str], scheduled_for: datetime
@@ -18386,16 +18577,13 @@ class HarnessRuntimeService:
                         chat.id, lifted_pause, settling_turn_id=original_chat_turn.id
                     )
                 raise
-            replacement = await self.store.update(
+            replacement = await revise_latest(
+                self.store,
                 HarnessTurn,
                 replacement.id,
-                {
-                    "metadata": {
-                        **replacement.metadata,
-                        "retry_of_turn_id": original.id,
-                    }
+                lambda latest: {
+                    "metadata": {**latest.metadata, "retry_of_turn_id": original.id}
                 },
-                expected_revision=replacement.revision,
             )
             if left_out:
                 await self._persist_activity(
@@ -18528,6 +18716,16 @@ class HarnessRuntimeService:
         except (NotFoundError, ConflictError):
             # diagnostic-expected: a removed or changed request is not deliverable.
             related_turn = None
+        except (
+            BaseException
+        ):  # diagnostic-expected: re-raised once the waiter is released
+            # Nothing delivers this saved decision again before a restart, so
+            # the harness may not go on waiting for it.
+            waiter = self._approval_futures.pop(approval.id, None)
+            if waiter is not None:
+                waiter.cancel()
+            self._broker_approval_ids.discard(approval.id)
+            raise
         future = self._approval_futures.pop(approval.id, None)
         if related_turn is None:
             if future is not None and not future.done():
@@ -18558,7 +18756,7 @@ class HarnessRuntimeService:
             return
         try:
             (await self._deliver_approval(approval, related_turn, future))
-        except Exception:
+        except BaseException:
             # A failed activity/record write must not orphan the original waiter.
             # Once the future is fulfilled, never claim that delivery failed or
             # retry execution: the pending durable intent is reconciled at restart.
@@ -23747,6 +23945,7 @@ class HarnessRuntimeService:
                     interaction_id, action="expire", response={}
                 )
             except (
+                ConflictError,
                 HarnessStateError,
                 NotFoundError,
             ):  # diagnostic-expected: the operator answered first; the harness no longer reads it
@@ -23764,7 +23963,7 @@ class HarnessRuntimeService:
         ):  # diagnostic-expected: a removed request has no card to retire
             approval = None
         if approval is not None and approval.status == ApprovalStatus.PENDING:
-            (
+            try:
                 await self.store.update(
                     Approval,
                     approval.id,
@@ -23776,7 +23975,10 @@ class HarnessRuntimeService:
                     },
                     expected_revision=approval.revision,
                 )
-            )
+            except (
+                ConflictError
+            ):  # diagnostic-expected: the operator decided first; that decision stays
+                pass
             if approval.tool_call_id:
                 call = await self.store.get(ToolCall, approval.tool_call_id)
                 if call.status == ToolCallStatus.WAITING_APPROVAL:
@@ -23807,12 +24009,34 @@ class HarnessRuntimeService:
         action: Literal["answer", "decline", "cancel", "expire"],
         response: dict[str, Any],
     ) -> HarnessInteraction:
+        """Save an answer and hand it to the waiting harness.
+
+        Both happen in one task of Core's own: a caller cancelled in between
+        would leave the answer saved and the harness waiting for it for ever.
+        """
+
+        resolving = asyncio.create_task(
+            self._resolve_interaction(interaction_id, action=action, response=response)
+        )  # diagnostic-expected: shielded and joined below; its failure is the caller's
+        self._interaction_resolvers.add(resolving)
+        resolving.add_done_callback(self._interaction_resolvers.discard)
+        return await asyncio.shield(resolving)
+
+    async def _resolve_interaction(
+        self,
+        interaction_id: str,
+        *,
+        action: Literal["answer", "decline", "cancel", "expire"],
+        response: dict[str, Any],
+    ) -> HarnessInteraction:
         interaction = await self.store.get(HarnessInteraction, interaction_id)
         if interaction.status != HarnessInteractionStatus.PENDING:
             raise HarnessStateError(
                 f"harness interaction is already {interaction.status.value}"
             )
-        future = self._interaction_futures.pop(interaction.id, None)
+        # Taken only once the answer is saved, so one that could not be saved
+        # can be given again.
+        future = self._interaction_futures.get(interaction.id)
         if future is None or future.done():
             raise HarnessStateError("harness interaction is no longer active")
         safe_response = _bounded(response, limit=MAX_TOOL_ARGUMENT_TEXT)
@@ -23839,12 +24063,14 @@ class HarnessRuntimeService:
             },
             expected_revision=interaction.revision,
         )
-        future.set_result(
-            {
-                "action": action,
-                "response": response if action == "answer" else {},
-            }
-        )
+        self._interaction_futures.pop(interaction.id, None)
+        if not future.done():
+            future.set_result(
+                {
+                    "action": action,
+                    "response": response if action == "answer" else {},
+                }
+            )
         return updated
 
     async def _grok_gateway_tool_offered(

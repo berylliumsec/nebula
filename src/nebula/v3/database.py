@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, TypeVar, cast
 from weakref import WeakKeyDictionary
 
+import aiosqlite
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import (
@@ -206,6 +207,19 @@ class _SqliteConnection(sqlite3.Connection):
             # diagnostic-expected: already closed or unusable; closing goes on.
             pass
         super().close()
+
+
+def _open_sqlite(*args: Any, **kwargs: Any) -> aiosqlite.Connection:
+    """Open a connection whose worker thread never keeps the process alive.
+
+    A connection still open at exit, because a stopped task held it, otherwise
+    leaves Python waiting for its thread for ever. SQLAlchemy marks the
+    connection itself, which stopped being the thread in aiosqlite 0.22.
+    """
+
+    connection = aiosqlite.connect(*args, **kwargs)
+    getattr(connection, "_thread", connection).daemon = True
+    return connection
 
 
 CURRENT_SCHEMA_VERSION = 5
@@ -1613,7 +1627,11 @@ class Database:
             pool_timeout=self._pool_settings.timeout if self._pool_settings else 30,
         )
         if self.url.startswith("sqlite"):
-            options["connect_args"] = {"timeout": 30, "factory": _SqliteConnection}
+            options["connect_args"] = {
+                "timeout": 30,
+                "factory": _SqliteConnection,
+                "async_creator_fn": _open_sqlite,
+            }
         engine = create_async_engine(self.url, **options)
         event.listen(engine.sync_engine.pool, "reset", _reset_returned)
         install_nul_replacement(engine.sync_engine)
