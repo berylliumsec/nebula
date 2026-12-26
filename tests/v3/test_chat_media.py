@@ -1,9 +1,16 @@
 import io
+import random
 
 import pytest
 from PIL import Image, ImageFile
 
-from nebula.v3.chat_media import ChatImageError, validate_chat_image
+from nebula.v3.chat_media import (
+    MAX_MODEL_IMAGE_BYTES,
+    MAX_MODEL_IMAGE_EDGE,
+    ChatImageError,
+    fit_model_image,
+    validate_chat_image,
+)
 
 
 def _png(size: tuple[int, int], mode: str = "RGB") -> bytes:
@@ -126,3 +133,37 @@ def test_a_png_with_a_broken_chunk_is_refused_as_an_image_error():
 
     with pytest.raises(ChatImageError, match="could not be decoded"):
         validate_chat_image(bytes(data), "image/png")
+
+
+def _size(data: bytes) -> tuple[int, int]:
+    with Image.open(io.BytesIO(data)) as image:
+        return image.size
+
+
+def test_a_preview_is_scaled_to_what_a_vision_route_takes():
+    page = io.BytesIO()
+    Image.new("RGB", (1200, 12000), "white").save(page, format="PNG")
+    tall = validate_chat_image(page.getvalue(), "image/png")
+    assert max(_size(tall.preview)) == MAX_MODEL_IMAGE_EDGE
+    # The operator's own file and its reported size stay as they were.
+    assert tall.original == page.getvalue()
+    assert (tall.width, tall.height) == (1200, 12000)
+
+    noise = random.Random(1).randbytes(1900 * 1400 * 3)
+    noisy = io.BytesIO()
+    Image.frombytes("RGB", (1900, 1400), noise).convert("RGBA").save(
+        noisy, format="PNG", compress_level=1
+    )
+    heavy = validate_chat_image(noisy.getvalue(), "image/png")
+    assert len(heavy.preview) <= MAX_MODEL_IMAGE_BYTES
+    assert heavy.preview_media_type == "image/jpeg"
+    assert _size(heavy.preview) == (1900, 1400)
+
+
+def test_a_stored_preview_that_is_too_large_is_fitted_the_same_way_each_time():
+    page = io.BytesIO()
+    Image.new("RGB", (1200, 12000), "white").save(page, format="JPEG")
+    fitted, media_type = fit_model_image(page.getvalue(), "image/jpeg")
+    assert max(_size(fitted)) == MAX_MODEL_IMAGE_EDGE
+    assert fit_model_image(page.getvalue(), "image/jpeg") == (fitted, media_type)
+    assert fit_model_image(fitted, media_type)[0] is fitted

@@ -191,6 +191,9 @@ class _References:
 
     def __init__(self) -> None:
         self.provider_ids: set[str] = set()
+        # A compaction keeps the ID of the provider that wrote it, and does not
+        # stop that provider from being deleted later.
+        self.compactor_provider_ids: set[str] = set()
         self.harness_profile_ids: set[str] = set()
         # Drafts keep the ID of the runtime that wrote them, and do not stop
         # its harness profile from being deleted later.
@@ -266,7 +269,7 @@ class _References:
             self.harness_profile_ids.add(entity.harness_profile_id)
             self.mcp_profile_ids.update(entity.mcp_server_ids)
         elif isinstance(entity, (ContextSnapshot, ContextSegment)):
-            self.provider_ids.add(entity.provider_profile_id)
+            self.compactor_provider_ids.add(entity.provider_profile_id)
         elif isinstance(entity, ChatMessage):
             if entity.provider_profile_id:
                 self.provider_ids.add(entity.provider_profile_id)
@@ -565,6 +568,12 @@ class _Export:
             self._project_pages(ProviderProfile),
             await self._outside(
                 ProviderProfile, references.provider_ids, source="engagement data"
+            )
+            + await self._outside(
+                ProviderProfile,
+                references.compactor_provider_ids - references.provider_ids,
+                source="compacted context",
+                required=False,
             ),
         )
         await self._write_entities(

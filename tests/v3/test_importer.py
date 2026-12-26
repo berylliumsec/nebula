@@ -314,3 +314,28 @@ async def test_legacy_urls_the_scope_rejects_are_skipped_with_a_warning(tmp_path
     assert len(skipped) == len(unusable)
     assert any("my_host.example.com" in item for item in report.warnings)
     assert "hunter2" not in " ".join(report.warnings)
+
+
+async def test_chroma_documents_still_in_the_write_ahead_log_are_imported(tmp_path):
+    """2.x was killed before SQLite moved its last writes into the database."""
+
+    source = tmp_path / "legacy"
+    _make_legacy_engagement(source)
+    writer = sqlite3.connect(source / "chroma.sqlite3")
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute(
+            "INSERT INTO embedding_metadata(id, key, string_value) "
+            "VALUES (2, 'chroma:document', 'late finding')"
+        )
+        writer.commit()
+        before = _checksums(source)
+        store = NebulaStore(tmp_path / "nebula.db")
+        report = await LegacyEngagementImporter(
+            store, ArtifactStore(tmp_path / "artifacts")
+        ).import_engagement(source)
+        assert report.status == "completed", report.errors
+        assert report.imported_counts["chroma_documents"] == 2
+        assert _checksums(source) == before
+    finally:
+        writer.close()

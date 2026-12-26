@@ -633,6 +633,12 @@ class ModelRequest(BaseModel):
     messages: list[ModelMessage]
     model: str | None = None
     instructions: str | None = None
+    # What the last step of a tool turn is told, sent after the tool results
+    # so that ``instructions`` and ``tools`` stay as the earlier steps had them
+    # (``thinks_with_bound_prefix``).
+    closing_instructions: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Keep this out of metadata: Responses forwards metadata to the vendor.
     # Explicit payload builders omit it; request snapshots preserve it.
     core_tools_section: InstructionSectionProvenance | None = Field(
@@ -663,6 +669,17 @@ class ModelRequest(BaseModel):
         if self.tool_choice == ToolChoice.REQUIRED and not self.tools:
             raise ValueError("tool_choice=required requires at least one tool")
         return self
+
+    @property
+    def all_instructions(self) -> str | None:
+        """Both instruction texts, for a route without the bound-prefix rule."""
+
+        return (
+            "\n\n".join(
+                text for text in (self.closing_instructions, self.instructions) if text
+            )
+            or None
+        )
 
 
 _TOOL_CALL_NAME = r"^[a-z][a-z0-9_.-]{1,127}$"
@@ -1822,6 +1839,7 @@ async def _stream_with_retry(
     json: dict[str, Any],
     operation: str,
     opened: dict[str, Any] | None = None,
+    amended: Callable[[ProviderError], dict[str, Any] | None] | None = None,
 ) -> AsyncIterator[AsyncIterator[str]]:
     """Open a streaming provider response and hand over its SSE data frames,
     retrying before the first token.
@@ -1833,7 +1851,8 @@ async def _stream_with_retry(
     restarted underneath the operator. A timed-out or torn connection before
     any output is resent the same way. Transport failures are raised as
     provider errors that name the failure, since httpx's own text is often
-    empty.
+    empty. ``amended`` may answer a refusal with a changed payload to send
+    instead, which costs no attempt; it returns ``None`` once it has no other.
     """
 
     policy = retry_policy(config)
@@ -1902,7 +1921,11 @@ async def _stream_with_retry(
             # A consumed stream already returned, so only an error reaches here.
             assert error is not None
             if not isinstance(error, ProviderOverloadedError):
-                raise error
+                changed = amended(error) if amended is not None else None
+                if changed is None:
+                    raise error
+                json = changed
+                continue
             if attempt >= policy.attempts:
                 if attempt == 1:
                     raise error
@@ -1956,7 +1979,15 @@ _CONTEXT_ERROR_MARKERS = (
 )
 # A 429 carrying one of these is spent quota or billing, not a busy upstream.
 _QUOTA_ERROR_CODES = frozenset(
-    {"insufficient_quota", "billing_not_active", "billing_hard_limit_reached"}
+    {
+        "insufficient_quota",
+        "billing_not_active",
+        "billing_hard_limit_reached",
+        # Anthropic: HTTP 402's ``type``, and the ``details.error_code`` of a
+        # 429 for a workspace that reached its monthly spend limit.
+        "billing_error",
+        "enforced_spend_limit_reached",
+    }
 )
 # String error codes (``code`` or ``type``) that name a transient upstream
 # failure where no HTTP status is given, as in OpenRouter's mid-stream frames.
@@ -2039,7 +2070,13 @@ def _quota_exhausted(body: Any, detail: str | None, error_code: str | None) -> b
 
     error = body.get("error") if isinstance(body, dict) else None
     kind = error.get("type") if isinstance(error, dict) else None
-    codes = {error_code, kind.casefold() if isinstance(kind, str) else None}
+    details = error.get("details") if isinstance(error, dict) else None
+    detailed = details.get("error_code") if isinstance(details, dict) else None
+    codes = {
+        value.casefold()
+        for value in (error_code, kind, detailed)
+        if isinstance(value, str)
+    }
     return (
         bool(codes & _QUOTA_ERROR_CODES)
         or "insufficient_quota" in str(detail or "").casefold()
@@ -2071,6 +2108,9 @@ def _safe_error(response: httpx.Response) -> ProviderError:
     body: Any = None
     try:
         body = response.json()
+        if isinstance(body, list) and body and isinstance(body[0], dict):
+            # Google's gateways wrap the error object in a list.
+            body = body[0]
         detail, error_code = _error_detail(body)
     except (ValueError, AttributeError) as caught_error:
         record_caught_exception(
@@ -2097,12 +2137,14 @@ def _safe_error(response: httpx.Response) -> ProviderError:
         return ProviderContextLengthError(message)
     if response.status_code in {400, 422} and _tool_call_refused(detail, error_code):
         return ProviderToolCallError(message)
-    if response.status_code == 429 and _quota_exhausted(body, detail, error_code):
+    if response.status_code == 402 or (
+        response.status_code == 429 and _quota_exhausted(body, detail, error_code)
+    ):
         # Retrying spent quota only burns attempts and then mislabels the
         # billing cause as a transient overload.
         return ProviderQuotaError(
-            f"provider quota or billing limit reached (HTTP 429){suffix}"
-            + (f": {detail}" if detail else "")
+            f"provider quota or billing limit reached (HTTP {response.status_code})"
+            f"{suffix}" + (f": {detail}" if detail else "")
         )
     if response.status_code in _RETRYABLE_STATUS_CODES:
         return ProviderOverloadedError(
@@ -2150,10 +2192,19 @@ def _stream_error_frame(data: Any) -> ProviderError | None:
 # re-ask a safeguard that had already refused.
 _CONTEXT_WINDOW_STOP_REASON = "model_context_window_exceeded"
 _GEMINI_BLOCKED_FINISH_REASONS = frozenset(
-    {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}
+    {
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+    }
 )
 _GEMINI_MALFORMED_CALL_FINISH_REASONS = frozenset(
-    {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}
+    {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS"}
 )
 _GEMINI_UNSPECIFIED_BLOCK_REASONS = frozenset(
     {"BLOCK_REASON_UNSPECIFIED", "BLOCKED_REASON_UNSPECIFIED"}
@@ -2201,9 +2252,51 @@ def _anthropic_refusal(data: dict[str, Any]) -> ProviderRefusalError:
     return ProviderRefusalError(reason)
 
 
+def _gemini_candidate(data: dict[str, Any]) -> dict[str, Any]:
+    candidates = data.get("candidates")
+    first = candidates[0] if isinstance(candidates, list) and candidates else None
+    return first if isinstance(first, dict) else {}
+
+
+def _gemini_answer_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """The answer's parts; Gemini sends null or nothing where there are none."""
+
+    content = _gemini_candidate(data).get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    return [
+        part
+        for part in (parts if isinstance(parts, list) else [])
+        if isinstance(part, dict)
+    ]
+
+
+def _gemini_malformed(data: dict[str, Any]) -> ProviderError | None:
+    """An answer Gemini ended for a reason of its own, with nothing in it."""
+
+    reason = _gemini_candidate(data).get("finishReason")
+    if any(
+        part.get("functionCall") or part.get("text")
+        for part in _gemini_answer_parts(data)
+        if part.get("thought") is not True
+    ):
+        return None
+    if reason == "OTHER":
+        return ProviderOverloadedError("provider ended the answer early (OTHER)")
+    if reason == "MISSING_THOUGHT_SIGNATURE":
+        # The request itself lacks one, so the same request fails again.
+        return ProviderResponseError(
+            "provider refused the replayed tool calls (MISSING_THOUGHT_SIGNATURE)"
+        )
+    return None
+
+
+def _gemini_body_failure(response: httpx.Response) -> ProviderError | None:
+    return _native_body_failure(response, _gemini_malformed)
+
+
 def _raise_gemini_outcome(request: ModelRequest, data: dict[str, Any]) -> None:
-    candidates = data.get("candidates") or [{}]
-    finish_reason = candidates[0].get("finishReason")
+    candidate = _gemini_candidate(data)
+    finish_reason = candidate.get("finishReason")
     feedback = data.get("promptFeedback")
     block_reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
     if (
@@ -2215,7 +2308,7 @@ def _raise_gemini_outcome(request: ModelRequest, data: dict[str, Any]) -> None:
     if finish_reason in _GEMINI_BLOCKED_FINISH_REASONS:
         blocked = [
             str(rating.get("category"))
-            for rating in candidates[0].get("safetyRatings") or []
+            for rating in candidate.get("safetyRatings") or []
             if isinstance(rating, dict) and rating.get("blocked")
         ]
         raise ProviderRefusalError(
@@ -2969,6 +3062,264 @@ def _replayed_batches(
     return replayed
 
 
+# Claude binds each thinking block to what came before it: ``system``, ``tools``,
+# every earlier message, and the thinking block before it. A later request that
+# changed any of those is answered with HTTP 400, or, on some 5.5 models, lets
+# the model go on from reasoning about content that is gone. Core rewrites its
+# own requests on purpose (cleared results, a checkpoint, a compaction, a tool
+# list that shrank), so each response records what it was bound to and a replay
+# leaves out the thinking that no longer fits.
+# https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+_BOUND_THINKING_REFUSAL = "the block is bound to a different conversation"
+_THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
+def thinks_with_bound_prefix(model: str) -> bool:
+    """Claude models that check a thinking block against its prefix.
+
+    Fable and Mythos 5.1+, and Opus, Sonnet and Haiku 5.5+.
+    """
+
+    claude = _claude_model(model)
+    if claude is None:
+        return False
+    family, version = claude
+    return version is not None and version >= (
+        (5, 1) if family in {"fable", "mythos"} else (5, 5)
+    )
+
+
+def _wire_digest(value: Any) -> str:
+    """A digest of wire content; Bedrock's image bytes count by their hash."""
+
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=lambda item: (
+            hashlib.sha256(item).hexdigest() if isinstance(item, bytes) else str(item)
+        ),
+    )
+    return hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+@dataclass
+class _ThinkingRun:
+    """The replayed thinking one request sends, and what it binds the next to."""
+
+    # Indexes of the replayed responses whose thinking goes back.
+    kept: frozenset[int] = frozenset()
+    # Digest of everything sent, thinking aside, and of the last thinking sent.
+    prefix: str | None = None
+    after: str | None = None
+    # The route refused the replayed thinking, so all of it was left out.
+    refused: bool = False
+
+    def state_fields(self, thinking: Any) -> dict[str, Any]:
+        """What the response's replay state keeps about its own binding."""
+
+        fields: dict[str, Any] = {}
+        if thinking and self.prefix is not None:
+            fields["binding"] = {"prefix": self.prefix, "after": self.after}
+        if self.refused:
+            # Also kept without new thinking: the choice holds for the turn.
+            fields["thinking_reset"] = True
+        return fields
+
+
+def _thinking_run(
+    config: ProviderConfig,
+    model: str,
+    fixed: Any,
+    messages: list[dict[str, Any]],
+    replayed: list[tuple[int, dict[str, Any] | None, Any]],
+) -> _ThinkingRun:
+    """Which replayed thinking still follows what it was produced after.
+
+    ``messages`` is the request without thinking and ``fixed`` its system text
+    and tools; ``replayed`` gives each replayed response's message index, state
+    and thinking. The thinking sent must be an unbroken run, so the newest
+    block that still fits is kept, then the one recorded before it, and so on:
+    the oldest, the newest or all may be missing, never one in between. A
+    block saved before bindings were recorded is taken to fit.
+    """
+
+    checked = thinks_with_bound_prefix(model)
+    prefixes: list[str] = []
+    if checked:
+        running = _wire_digest(fixed)
+        for message in messages:
+            prefixes.append(running)
+            running = _wire_digest([running, message])
+        prefixes.append(running)
+    kept: set[int] = set()
+    after: str | None = None
+    # The thinking the block kept last was produced after; unknown at first.
+    expected: str | None = None
+    known = False
+    present = 0
+    reset = False
+    for position in reversed(range(len(replayed))):
+        index, state, thinking = replayed[position]
+        if state is None:
+            continue
+        if thinking:
+            present += 1
+            identity = _wire_digest(thinking)
+            binding = state.get("binding") if checked else None
+            binding = binding if isinstance(binding, dict) else None
+            fits = binding is None or binding.get("prefix") == prefixes[index]
+            if not reset and fits and (not known or identity == expected):
+                kept.add(position)
+                after = after or identity
+                known = binding is not None
+                expected = binding.get("after") if binding is not None else None
+        if state.get("thinking_reset"):
+            reset = True
+    if len(kept) < present:
+        record_diagnostic(
+            "debug",
+            "providers",
+            "providers.thinking.left_out",
+            "Core changed what came before some of the turn's replayed "
+            "thinking, so the request was sent without it.",
+            outcome="success",
+            stage="providers",
+            metadata={
+                "provider_id": config.id,
+                "model": model,
+                "count": present - len(kept),
+                "item_count": present,
+            },
+        )
+    return _ThinkingRun(
+        kept=frozenset(kept), prefix=prefixes[-1] if checked else None, after=after
+    )
+
+
+def _bound_thinking_refused(error: BaseException | None) -> bool:
+    return (
+        isinstance(error, ProviderError)
+        and _BOUND_THINKING_REFUSAL in str(error).casefold()
+    )
+
+
+def _record_thinking_refused(config: ProviderConfig, model: str) -> None:
+    record_diagnostic(
+        "warning",
+        "providers",
+        "providers.thinking.binding_refused",
+        "The route refused the turn's replayed thinking as bound to a different "
+        "conversation; Core sent the request once more without it.",
+        outcome="fallback",
+        stage="providers",
+        retryable=False,
+        safe_failure_cause="Content before a replayed thinking block had changed.",
+        metadata={"provider_id": config.id, "model": model},
+    )
+
+
+def _without_thinking(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """``messages`` with no replayed thinking; ``None`` when there was none.
+
+    Every form is covered: Messages ``thinking`` blocks, Converse
+    ``reasoningContent`` and OpenRouter's reasoning fields. Taking the blocks
+    out works on every route, where the API's own ``drop_block`` needs a beta
+    header a gateway may not pass on and adaptive thinking to be on.
+    """
+
+    stripped: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == "assistant":
+            message = {
+                key: value
+                for key, value in message.items()
+                if key not in {"reasoning", "reasoning_details"}
+            }
+            if isinstance(message.get("content"), list):
+                message["content"] = [
+                    block
+                    for block in message["content"]
+                    if not isinstance(block, dict)
+                    or (
+                        block.get("type") not in _THINKING_BLOCK_TYPES
+                        and "reasoningContent" not in block
+                    )
+                ]
+        stripped.append(message)
+    return None if stripped == messages else stripped
+
+
+def _interleaved_layout(kinds: list[tuple[str, Any]]) -> list[list[Any]] | None:
+    """The response's block order, when thinking came after something else.
+
+    A replay is otherwise the thinking, the prose, then the calls. ``kinds``
+    are ``("thinking", None)``, ``("text", length)`` and ``("call", id)``.
+    """
+
+    thinking = [index for index, (kind, _) in enumerate(kinds) if kind == "thinking"]
+    if not thinking or thinking[-1] == len(thinking) - 1:
+        return None
+    return [list(item) for item in kinds]
+
+
+def _replayed_blocks(
+    batch: list[ModelToolResult],
+    state: dict[str, Any] | None,
+    thinking: list[dict[str, Any]],
+    text_block: Callable[[str], dict[str, Any]],
+    call_block: Callable[[ModelToolResult], dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any]]]]:
+    """An assistant message's blocks without thinking, and where thinking goes.
+
+    Each thinking block comes with its index in the whole message. A response
+    whose recorded order can no longer be rebuilt (a call that was not kept,
+    changed prose) is replayed without thinking, which could not go back to its
+    place.
+    """
+
+    text = batch[0].response_text or ""
+    plain = [
+        *([text_block(text)] if text else []),
+        *(call_block(result) for result in batch),
+    ]
+    layout = state.get("layout") if state else None
+    if not isinstance(layout, list) or not thinking:
+        return plain, list(enumerate(thinking))
+    calls = {result.call_id: result for result in batch}
+    ordered: list[dict[str, Any]] = []
+    placed: list[tuple[int, dict[str, Any]]] = []
+    offset = 0
+    for kind, value in layout:
+        if kind == "thinking":
+            if len(placed) == len(thinking):
+                return plain, []
+            placed.append((len(ordered) + len(placed), thinking[len(placed)]))
+        elif kind == "text":
+            if value:
+                ordered.append(text_block(text[offset : offset + value]))
+            offset += value
+        elif value in calls:
+            ordered.append(call_block(calls.pop(value)))
+        else:
+            return plain, []
+    if calls or offset != len(text) or len(placed) != len(thinking):
+        return plain, []
+    return ordered, placed
+
+
+def _insert_thinking(
+    blocks: list[dict[str, Any]], placed: list[tuple[int, dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    whole = list(blocks)
+    for index, block in placed:
+        whole.insert(index, block)
+    return whole
+
+
 def _call_metadata(
     result: ModelToolResult, state: dict[str, Any] | None, key: str
 ) -> Any:
@@ -2985,6 +3336,20 @@ def _result_text(result: ModelToolResult) -> str:
         if isinstance(result.output, dict)
         else result.output
     )
+
+
+def _bound_reasoning_fields(
+    fields: dict[str, Any], run: _ThinkingRun
+) -> dict[str, Any]:
+    """An OpenRouter response's reasoning with what it was bound to."""
+
+    details = fields.get("reasoning_details")
+    return {
+        **fields,
+        **run.state_fields(
+            _openrouter_replay_details(details) if isinstance(details, list) else None
+        ),
+    }
 
 
 def _openai_reasoning_fields(
@@ -3786,8 +4151,8 @@ class OpenAIResponsesProvider(ModelProvider):
                         else {}
                     ),
                 }
-        if request.instructions:
-            payload["instructions"] = request.instructions
+        if request.all_instructions:
+            payload["instructions"] = request.all_instructions
         if request.max_output_tokens:
             payload["max_output_tokens"] = request.max_output_tokens
         if request.temperature is not None and not _openai_reasoning_model(model):
@@ -4506,6 +4871,13 @@ class OpenAICompatibleProvider(ModelProvider):
         return _host_in(self.config.base_url, _JSON_OBJECT_ONLY_HOSTS)
 
     def _payload(self, request: ModelRequest, model: str) -> dict[str, Any]:
+        return self._bound_payload(request, model)[0]
+
+    def _bound_payload(
+        self, request: ModelRequest, model: str
+    ) -> tuple[dict[str, Any], _ThinkingRun]:
+        """The request body, and the replayed Claude thinking it carries."""
+
         vllm_grammar = self.config.flavor == ProviderFlavor.VLLM
         strict = self._strict_contract(model)
         json_object = bool(request.response_schema) and self._json_object_only(model)
@@ -4555,6 +4927,10 @@ class OpenAICompatibleProvider(ModelProvider):
                 payload["messages"].append(
                     _openai_chat_message(ModelMessage(role="user", content=attachments))
                 )
+        if request.closing_instructions:
+            payload["messages"].append(
+                {"role": "user", "content": request.closing_instructions}
+            )
         instructions = request.instructions
         if json_object and request.response_schema:
             # JSON mode has no schema field, so the schema travels with the
@@ -4736,6 +5112,33 @@ class OpenAICompatibleProvider(ModelProvider):
                     )
                     if "response_format" in payload and not structured <= supported:
                         payload.pop("response_format")
+        run = _ThinkingRun()
+        if openrouter:
+            places = {
+                id(message): index for index, message in enumerate(payload["messages"])
+            }
+            run = _thinking_run(
+                self.config,
+                model,
+                payload.get("tools"),
+                payload["messages"],
+                [
+                    (
+                        places[id(message)],
+                        state,
+                        _openrouter_replay_details(details)
+                        if isinstance(
+                            details := (state or {}).get("reasoning_details"), list
+                        )
+                        else None,
+                    )
+                    for message, state in replayed
+                ],
+            )
+            replayed = [
+                (message, state if position in run.kept else None)
+                for position, (message, state) in enumerate(replayed)
+            ]
         _replay_reasoning(payload, replayed, self.config.flavor, model)
         if self.config.flavor == ProviderFlavor.MISTRAL or _MISTRAL_MODEL.search(model):
             _mistral_tool_call_ids(payload["messages"])
@@ -4744,11 +5147,11 @@ class OpenAICompatibleProvider(ModelProvider):
         cache_key = _prompt_cache_key(self.config, request)
         if cache_key:
             payload["prompt_cache_key"] = cache_key
-        return payload
+        return payload, run
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         model = self.require(request)
-        payload = self._payload(request, model)
+        payload, run = self._bound_payload(request, model)
         # The whole generation arrives as one response, as it does for the
         # native adapters, so it gets their long read timeout.
         async with self._client(
@@ -4761,6 +5164,26 @@ class OpenAICompatibleProvider(ModelProvider):
                 operation="chat_completions",
                 inspect=_chat_completion_body_failure,
             )
+            refusal = (
+                _safe_error(response)
+                if response.is_error
+                else _chat_completion_body_failure(response)
+            )
+            if _bound_thinking_refused(refusal):
+                stripped = _without_thinking(payload["messages"])
+                if stripped is None:
+                    assert refusal is not None
+                    raise refusal
+                _record_thinking_refused(self.config, model)
+                payload = {**payload, "messages": stripped}
+                run = _ThinkingRun(prefix=run.prefix, refused=True)
+                response = await self._post(
+                    client,
+                    self._path("/v1/chat/completions"),
+                    payload,
+                    operation="chat_completions",
+                    inspect=_chat_completion_body_failure,
+                )
             retry = _refused_reasoning_off_retry(payload, response)
             if retry is not None:
                 _record_reasoning_off_refused(self.config, model)
@@ -4872,9 +5295,12 @@ class OpenAICompatibleProvider(ModelProvider):
             reasoning_state=_reasoning_state(
                 self.config.id,
                 model,
-                _openai_reasoning_fields(
-                    message,
-                    openrouter=self.config.flavor == ProviderFlavor.OPENROUTER,
+                _bound_reasoning_fields(
+                    _openai_reasoning_fields(
+                        message,
+                        openrouter=self.config.flavor == ProviderFlavor.OPENROUTER,
+                    ),
+                    run,
                 ),
                 calls,
             ),
@@ -5538,8 +5964,20 @@ async def _stream_openai_compatible(
     """Stream Chat Completions SSE for vLLM and compatible runtimes."""
 
     model = provider.require(request)
-    payload = provider._payload(request, model)
+    payload, run = provider._bound_payload(request, model)
     payload.update({"stream": True, "stream_options": {"include_usage": True}})
+
+    def without_bound_thinking(error: ProviderError) -> dict[str, Any] | None:
+        nonlocal run
+        if run.refused or not _bound_thinking_refused(error):
+            return None
+        stripped = _without_thinking(payload["messages"])
+        if stripped is None:
+            return None
+        _record_thinking_refused(provider.config, model)
+        run = _ThinkingRun(prefix=run.prefix, refused=True)
+        return {**payload, "messages": stripped}
+
     yield ModelStreamEvent(type=StreamEventType.STARTED)
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -5573,6 +6011,7 @@ async def _stream_openai_compatible(
                 json=payload,
                 operation="chat_completions_stream",
                 opened=opened,
+                amended=without_bound_thinking,
             ) as frames:
                 async for frame in _frames_until_finished_close(
                     frames, lambda: finish_reason is not None, provider.config
@@ -5707,7 +6146,10 @@ async def _stream_openai_compatible(
             reasoning_state=_reasoning_state(
                 provider.config.id,
                 model,
-                _openai_reasoning_fields(replay_message, openrouter=openrouter),
+                _bound_reasoning_fields(
+                    _openai_reasoning_fields(replay_message, openrouter=openrouter),
+                    run,
+                ),
                 calls,
             ),
         )
@@ -5791,7 +6233,7 @@ def _claude_model(model: str) -> tuple[str, tuple[int, int] | None] | None:
 
 
 def _claude_rejects_sampling(model: str) -> bool:
-    """Opus 4.7+, Sonnet 5+, Fable and Mythos return 400 for ``temperature``."""
+    """Claude 4.7 and later, of any family, return 400 for ``temperature``."""
 
     claude = _claude_model(model)
     if claude is None:
@@ -5799,11 +6241,7 @@ def _claude_rejects_sampling(model: str) -> bool:
     family, version = claude
     if family in {"fable", "mythos"}:
         return True
-    if version is None:
-        return False
-    return (family == "opus" and version >= (4, 7)) or (
-        family == "sonnet" and version >= (5, 0)
-    )
+    return version is not None and version >= (4, 7)
 
 
 def rejects_forced_tool_choice(model: str) -> bool:
@@ -5825,12 +6263,12 @@ def rejects_forced_tool_choice(model: str) -> bool:
 
 
 def _claude_thinks_by_default(model: str) -> bool:
-    """Opus 5 and Sonnet 5 think by default and accept ``thinking: disabled``."""
+    """Opus, Sonnet and Haiku 5 think by default and can be told not to."""
 
     claude = _claude_model(model)
     return (
         claude is not None
-        and claude[0] in {"opus", "sonnet"}
+        and claude[0] in {"opus", "sonnet", "haiku"}
         and claude[1] is not None
         and claude[1] >= (5, 0)
     )
@@ -5968,6 +6406,64 @@ def _claude_thinking_on(fields: dict[str, Any]) -> bool:
     }
 
 
+def _native_body_failure(
+    response: httpx.Response,
+    malformed: Callable[[dict[str, Any]], ProviderError | None],
+) -> ProviderError | None:
+    """The failure an Anthropic or Gemini HTTP 200 body reports, if any.
+
+    A cut or empty body and one without the documented shape say nothing about
+    the request, so they are transient like a 5xx; an error object keeps its
+    own classification. A page in place of JSON is a wrong address or a portal,
+    named as on the Chat Completions route.
+    """
+
+    content_type = response.headers.get("content-type", "").split(";")[0].strip()
+    try:
+        data = response.json()
+    except ValueError:  # diagnostic-expected: named below as an unreadable answer
+        if content_type and "json" not in content_type.casefold():
+            return ProviderResponseError(
+                "provider returned a response that is not JSON (content-type "
+                f"{content_type[:100]})"
+            )
+        return ProviderOverloadedError(
+            "provider returned an answer that was cut off or is not JSON"
+        )
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0] if data[0].get("error") else data
+    if not isinstance(data, dict):
+        return ProviderOverloadedError(
+            "provider returned an answer that is not a JSON object"
+        )
+    failure = _stream_error_frame(data)
+    if failure is not None:
+        detail, _code = _error_detail(data)
+        failure.args = (
+            "provider returned an error instead of a reply"
+            + (f": {detail}" if detail else ""),
+        )
+        return failure
+    return malformed(data)
+
+
+def _anthropic_malformed(data: dict[str, Any]) -> ProviderError | None:
+    content = data.get("content")
+    if isinstance(content, list) and all(isinstance(block, dict) for block in content):
+        return None
+    if content is None and data.get("stop_reason") in {
+        "refusal",
+        _CONTEXT_WINDOW_STOP_REASON,
+    }:
+        # The stop reason says why there is no content.
+        return None
+    return ProviderOverloadedError("provider returned an answer without its content")
+
+
+def _anthropic_body_failure(response: httpx.Response) -> ProviderError | None:
+    return _native_body_failure(response, _anthropic_malformed)
+
+
 class AnthropicProvider(ModelProvider):
     def _headers(self) -> dict[str, str]:
         key = self.config.resolve_api_key()
@@ -5994,11 +6490,27 @@ class AnthropicProvider(ModelProvider):
             ],
         }
         conversation_end = len(payload["messages"])
+        replayed: list[
+            tuple[int, dict[str, Any] | None, list[tuple[int, dict[str, Any]]]]
+        ] = []
         for batch, state in _replayed_batches(request, self.config.id, model):
-            # Thinking goes back unchanged ahead of the calls it led to, and
+            # Thinking goes back unchanged where the response had it, and
             # all of a batch's results in one user message: split results
             # teach Claude to stop making parallel calls.
             thinking = state.get("thinking_blocks") if state else None
+            blocks, placed = _replayed_blocks(
+                batch,
+                state,
+                thinking if isinstance(thinking, list) else [],
+                lambda text: {"type": "text", "text": text},
+                lambda result: {
+                    "type": "tool_use",
+                    "id": result.call_id,
+                    "name": wire_names.get(result.name, result.name),
+                    "input": result.arguments,
+                },
+            )
+            replayed.append((len(payload["messages"]), state, placed))
             results: list[dict[str, Any]] = []
             for result in batch:
                 content: str | list[dict[str, Any]] = _result_text(result)
@@ -6019,29 +6531,17 @@ class AnthropicProvider(ModelProvider):
                 )
             payload["messages"].extend(
                 [
-                    {
-                        "role": "assistant",
-                        "content": [
-                            *(thinking if isinstance(thinking, list) else []),
-                            *(
-                                [{"type": "text", "text": batch[0].response_text}]
-                                if batch[0].response_text
-                                else []
-                            ),
-                            *(
-                                {
-                                    "type": "tool_use",
-                                    "id": result.call_id,
-                                    "name": wire_names.get(result.name, result.name),
-                                    "input": result.arguments,
-                                }
-                                for result in batch
-                            ),
-                        ],
-                    },
+                    {"role": "assistant", "content": blocks},
                     {"role": "user", "content": results},
                 ]
             )
+        if request.closing_instructions:
+            closing = {"type": "text", "text": request.closing_instructions}
+            if replayed:
+                # Text follows the tool results inside their message.
+                payload["messages"][-1]["content"].append(closing)
+            else:
+                payload["messages"].append({"role": "user", "content": [closing]})
         systems = [str(m.content) for m in request.messages if m.role == "system"]
         if request.instructions:
             systems.append(request.instructions)
@@ -6095,6 +6595,20 @@ class AnthropicProvider(ModelProvider):
                 for name in _replayed_wire_names(request, wire_names)
             ]
             payload["tool_choice"] = {"type": "none"}
+        run = _thinking_run(
+            self.config,
+            model,
+            [payload.get("system"), payload.get("tools")],
+            payload["messages"],
+            [
+                (index, state, [block for _, block in placed])
+                for index, state, placed in replayed
+            ],
+        )
+        for position in run.kept:
+            index, _, placed = replayed[position]
+            message = payload["messages"][index]
+            message["content"] = _insert_thinking(message["content"], placed)
         if _anthropic_caches(self.config, model):
             _mark_anthropic_cache(payload, request, conversation_end)
         async with self._client(
@@ -6105,7 +6619,22 @@ class AnthropicProvider(ModelProvider):
                 self._path("/v1/messages"),
                 payload,
                 operation="messages",
+                inspect=_anthropic_body_failure,
             )
+            if response.is_error and _bound_thinking_refused(_safe_error(response)):
+                stripped = _without_thinking(payload["messages"])
+                if stripped is None:
+                    raise _safe_error(response)
+                _record_thinking_refused(self.config, model)
+                payload = {**payload, "messages": stripped}
+                run = _ThinkingRun(prefix=run.prefix, refused=True)
+                response = await self._post(
+                    client,
+                    self._path("/v1/messages"),
+                    payload,
+                    operation="messages",
+                    inspect=_anthropic_body_failure,
+                )
             retry = _refused_reasoning_off_retry(payload, response)
             if retry is not None:
                 _record_reasoning_off_refused(self.config, model)
@@ -6114,22 +6643,32 @@ class AnthropicProvider(ModelProvider):
                     self._path("/v1/messages"),
                     retry,
                     operation="messages",
+                    inspect=_anthropic_body_failure,
                 )
         if response.is_error:
             raise _safe_error(response)
+        failure = _anthropic_body_failure(response)
+        if failure is not None:
+            raise failure
         data = response.json()
+        blocks = data.get("content") or []
         if data.get("stop_reason") == _CONTEXT_WINDOW_STOP_REASON:
             raise _context_window_stop(_CONTEXT_WINDOW_STOP_REASON)
         text_parts: list[str] = []
         thoughts: list[str] = []
         calls: list[ToolCall] = []
         thinking_blocks: list[dict[str, Any]] = []
-        for block in data.get("content", []):
+        kinds: list[tuple[str, Any]] = []
+        for block in blocks:
             if block.get("type") == "text":
-                text_parts.append(block.get("text", ""))
-            elif block.get("type") in {"thinking", "redacted_thinking"}:
+                text = block.get("text")
+                text = text if isinstance(text, str) else ""
+                text_parts.append(text)
+                kinds.append(("text", len(text)))
+            elif block.get("type") in _THINKING_BLOCK_TYPES:
                 # Kept exactly as sent: an edited block fails its signature.
                 thinking_blocks.append(block)
+                kinds.append(("thinking", None))
                 # A summarized thought is readable; an omitted or redacted
                 # one has no text to show.
                 thought = block.get("thinking")
@@ -6151,6 +6690,8 @@ class AnthropicProvider(ModelProvider):
                         },
                     )
                 )
+                kinds.append(("call", calls[-1].id))
+        layout = _interleaved_layout(kinds)
         if data.get("stop_reason") == "refusal":
             # Claude's safeguards refuse with HTTP 200. A refusal Claude
             # explained is its answer; no call from a refused turn runs.
@@ -6181,7 +6722,11 @@ class AnthropicProvider(ModelProvider):
             reasoning_state=_reasoning_state(
                 self.config.id,
                 model,
-                {"thinking_blocks": thinking_blocks} if thinking_blocks else {},
+                {
+                    **({"thinking_blocks": thinking_blocks} if thinking_blocks else {}),
+                    **({"layout": layout} if layout else {}),
+                    **run.state_fields(thinking_blocks),
+                },
             ),
         )
 
@@ -6486,8 +7031,8 @@ class GeminiProvider(ModelProvider):
             )
         payload: dict[str, Any] = {"contents": contents}
         system_parts = [str(m.content) for m in request.messages if m.role == "system"]
-        if request.instructions:
-            system_parts.append(request.instructions)
+        if request.all_instructions:
+            system_parts.append(request.all_instructions)
         if system_parts:
             payload["systemInstruction"] = {
                 "parts": [{"text": "\n".join(system_parts)}]
@@ -6537,19 +7082,23 @@ class GeminiProvider(ModelProvider):
                 self._model_path(model, "generateContent"),
                 payload,
                 operation="generate_content",
+                inspect=_gemini_body_failure,
             )
         if response.is_error:
             raise _safe_error(response)
+        failure = _gemini_body_failure(response)
+        if failure is not None:
+            raise failure
         data = response.json()
         _raise_gemini_outcome(request, data)
-        candidate = (data.get("candidates") or [{}])[0]
-        parts = candidate.get("content", {}).get("parts", [])
+        candidate = _gemini_candidate(data)
+        parts = _gemini_answer_parts(data)
         # ``thought: true`` marks a thought summary, not the answer
         # (pi-mono ``isThinkingPart``).
         text_parts = [
-            part.get("text", "")
+            part["text"]
             for part in parts
-            if "text" in part and part.get("thought") is not True
+            if isinstance(part.get("text"), str) and part.get("thought") is not True
         ]
         thoughts = [
             part["text"]
@@ -6608,11 +7157,11 @@ class GeminiProvider(ModelProvider):
             ),
             tool_calls=calls,
             usage=ModelUsage(
-                input_tokens=usage.get("promptTokenCount", 0),
+                input_tokens=_token_count(usage.get("promptTokenCount")),
                 output_tokens=(
                     _token_count(usage.get("candidatesTokenCount")) + thinking_tokens
                 ),
-                total_tokens=usage.get("totalTokenCount", 0),
+                total_tokens=_token_count(usage.get("totalTokenCount")),
                 # Implicit cache hits, already part of promptTokenCount.
                 cached_input_tokens=_token_count(usage.get("cachedContentTokenCount")),
                 reasoning_tokens=thinking_tokens,
@@ -6756,8 +7305,27 @@ def _bedrock_alternating(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
     return merged
 
 
+def _bedrock_signed_thinking(block: dict[str, Any]) -> dict[str, Any] | None:
+    """A Converse reasoning block as replay state, when it can go back."""
+
+    content = block.get("reasoningContent")
+    if not isinstance(content, dict):
+        return None
+    text = content.get("reasoningText")
+    redacted = content.get("redactedContent")
+    if isinstance(text, dict) and text.get("signature"):
+        return {"reasoningText": text}
+    if isinstance(redacted, bytes) and redacted:
+        return {"redacted_base64": base64.b64encode(redacted).decode()}
+    return None
+
+
 def _bedrock_reasoning_state(
-    provider_id: str, model: str, blocks: list[dict[str, Any]]
+    provider_id: str,
+    model: str,
+    blocks: list[dict[str, Any]],
+    run: _ThinkingRun,
+    layout: list[list[Any]] | None,
 ) -> dict[str, Any] | None:
     """A Claude response's signed thinking, kept to go back with its tool calls.
 
@@ -6768,19 +7336,19 @@ def _bedrock_reasoning_state(
 
     if _claude_model(model) is None:
         return None
-    thinking: list[dict[str, Any]] = []
-    for block in blocks:
-        content = block.get("reasoningContent")
-        if not isinstance(content, dict):
-            continue
-        text = content.get("reasoningText")
-        redacted = content.get("redactedContent")
-        if isinstance(text, dict) and text.get("signature"):
-            thinking.append({"reasoningText": text})
-        elif isinstance(redacted, bytes) and redacted:
-            thinking.append({"redacted_base64": base64.b64encode(redacted).decode()})
+    thinking = [
+        kept
+        for kept in (_bedrock_signed_thinking(block) for block in blocks)
+        if kept is not None
+    ]
+    fields: dict[str, Any] = {
+        **({"reasoning_content": thinking} if thinking else {}),
+        **({"layout": layout} if layout else {}),
+    }
     return _reasoning_state(
-        provider_id, model, {"reasoning_content": thinking} if thinking else {}
+        provider_id,
+        model,
+        {**fields, **run.state_fields(_bedrock_replayed_thinking(fields))},
     )
 
 
@@ -6818,35 +7386,30 @@ class BedrockProvider(ModelProvider):
             ],
         }
         conversation_end = len(kwargs["messages"])
+        replayed: list[
+            tuple[int, dict[str, Any] | None, list[tuple[int, dict[str, Any]]]]
+        ] = []
         for batch, state in _replayed_batches(request, self.config.id, model):
-            # One assistant message with the batch's calls, after the signed
+            # One assistant message with the batch's calls and the signed
             # thinking that led to them, then one user message with all of
             # their results.
+            blocks, placed = _replayed_blocks(
+                batch,
+                state,
+                _bedrock_replayed_thinking(state),
+                lambda text: {"text": text},
+                lambda result: {
+                    "toolUse": {
+                        "toolUseId": result.call_id,
+                        "name": wire_names.get(result.name, result.name),
+                        "input": result.arguments,
+                    }
+                },
+            )
+            replayed.append((len(kwargs["messages"]), state, placed))
             kwargs["messages"].extend(
                 [
-                    {
-                        "role": "assistant",
-                        "content": [
-                            *_bedrock_replayed_thinking(state),
-                            *(
-                                [{"text": batch[0].response_text}]
-                                if batch[0].response_text
-                                else []
-                            ),
-                            *(
-                                {
-                                    "toolUse": {
-                                        "toolUseId": result.call_id,
-                                        "name": wire_names.get(
-                                            result.name, result.name
-                                        ),
-                                        "input": result.arguments,
-                                    }
-                                }
-                                for result in batch
-                            ),
-                        ],
-                    },
+                    {"role": "assistant", "content": blocks},
                     {
                         "role": "user",
                         "content": [
@@ -6868,6 +7431,11 @@ class BedrockProvider(ModelProvider):
                         ],
                     },
                 ]
+            )
+        if request.closing_instructions:
+            # Merged into the message of the last tool results below.
+            kwargs["messages"].append(
+                {"role": "user", "content": [{"text": request.closing_instructions}]}
             )
         systems = [str(m.content) for m in request.messages if m.role == "system"]
         if request.instructions:
@@ -6954,6 +7522,20 @@ class BedrockProvider(ModelProvider):
             inference["temperature"] = request.temperature
         if inference:
             kwargs["inferenceConfig"] = inference
+        run = _thinking_run(
+            self.config,
+            model,
+            [kwargs.get("system"), (kwargs.get("toolConfig") or {}).get("tools")],
+            kwargs["messages"],
+            [
+                (index, state, [block for _, block in placed])
+                for index, state, placed in replayed
+            ],
+        )
+        for position in run.kept:
+            index, _, placed = replayed[position]
+            message = kwargs["messages"][index]
+            message["content"] = _insert_thinking(message["content"], placed)
         if _bedrock_caches(self.config, model):
             _mark_bedrock_cache(kwargs, request, conversation_end)
         kwargs["messages"] = _bedrock_alternating(kwargs["messages"])
@@ -6993,6 +7575,13 @@ class BedrockProvider(ModelProvider):
                     stage="providers",
                 )
                 failure = _bedrock_failure(exc)
+                if _bound_thinking_refused(failure) and not run.refused:
+                    stripped = _without_thinking(kwargs["messages"])
+                    if stripped is not None:
+                        _record_thinking_refused(self.config, model)
+                        kwargs["messages"] = stripped
+                        run = _ThinkingRun(prefix=run.prefix, refused=True)
+                        continue
                 if not isinstance(failure, ProviderOverloadedError):
                     raise failure from exc
                 delay = _retry_delay(policy, attempt, None)
@@ -7013,7 +7602,12 @@ class BedrockProvider(ModelProvider):
         _raise_bedrock_outcome(request, data)
         blocks = data.get("output", {}).get("message", {}).get("content", [])
         calls: list[ToolCall] = []
+        kinds: list[tuple[str, Any]] = []
         for block in blocks:
+            if _bedrock_signed_thinking(block) is not None:
+                kinds.append(("thinking", None))
+            elif "text" in block:
+                kinds.append(("text", len(block["text"] or "")))
             if "toolUse" not in block:
                 continue
             tool_use = block["toolUse"]
@@ -7033,6 +7627,7 @@ class BedrockProvider(ModelProvider):
                     },
                 )
             )
+            kinds.append(("call", calls[-1].id))
         usage = data.get("usage") or {}
         thoughts: list[str] = []
         reasoned = False
@@ -7071,7 +7666,9 @@ class BedrockProvider(ModelProvider):
             provider_request_id=(data.get("ResponseMetadata") or {}).get("RequestId"),
             http_status=_bedrock_http_status(data),
             raw=data,
-            reasoning_state=_bedrock_reasoning_state(self.config.id, model, blocks),
+            reasoning_state=_bedrock_reasoning_state(
+                self.config.id, model, blocks, run, _interleaved_layout(kinds)
+            ),
         )
 
     async def health(self) -> ProviderHealth:

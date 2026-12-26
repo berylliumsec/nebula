@@ -9,7 +9,9 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -274,12 +276,35 @@ def _chroma_files(chroma_root: Path, engagement_root: Path) -> Iterable[Path]:
 
 
 def _read_chroma_documents(database_path: Path) -> list[tuple[str, dict[str, Any]]]:
-    """Read legacy Chroma document metadata through an immutable SQLite handle."""
+    """Read legacy Chroma document metadata without touching the source.
+
+    A database left with a write-ahead log or a hot journal is read from a
+    private copy: an immutable handle ignores both, which loses committed
+    documents, and any other handle would write beside the source.
+    """
 
     if not database_path.is_file():
         return []
+    sidecars = [
+        sidecar
+        for suffix in ("-wal", "-journal")
+        if (sidecar := Path(f"{database_path}{suffix}")).is_file()
+        and sidecar.stat().st_size
+    ]
+    if sidecars:
+        with tempfile.TemporaryDirectory(prefix="nebula-chroma-") as private:
+            for path in (database_path, *sidecars):
+                shutil.copyfile(path, Path(private) / path.name)
+            return _chroma_documents(
+                sqlite3.connect(Path(private) / database_path.name)
+            )
     uri = f"{database_path.resolve().as_uri()}?mode=ro&immutable=1"
-    connection = sqlite3.connect(uri, uri=True)
+    return _chroma_documents(sqlite3.connect(uri, uri=True))
+
+
+def _chroma_documents(
+    connection: sqlite3.Connection,
+) -> list[tuple[str, dict[str, Any]]]:
     try:
         tables = {
             row[0]
