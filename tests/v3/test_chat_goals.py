@@ -1781,12 +1781,12 @@ async def test_parent_pause_skips_draft_children_and_commits_with_the_parent(tmp
         stopped.session_id,
         GoalWrite(expected_revision=stopped.revision, action="resume"),
     )
-    real_list_children = service.list_children
+    real_descendants = service._descendants
 
-    async def list_children_while_another_device_writes(
-        session_id: str,
+    async def descendants_while_another_device_writes(
+        goal: ChatGoal,
     ) -> list[ChatGoal]:
-        children = await real_list_children(session_id)
+        children = await real_descendants(goal)
         (
             await store.update(
                 ChatGoal,
@@ -1797,7 +1797,7 @@ async def test_parent_pause_skips_draft_children_and_commits_with_the_parent(tmp
         )
         return children
 
-    service.list_children = list_children_while_another_device_writes  # type: ignore[method-assign]
+    service._descendants = descendants_while_another_device_writes  # type: ignore[method-assign]
     with pytest.raises(ConflictError):
         (
             await service.write(

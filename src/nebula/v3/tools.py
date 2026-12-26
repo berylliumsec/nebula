@@ -51,7 +51,7 @@ from .domain import (
 from .policy import PolicyDecision, PolicyEffect, PolicyEngine, PolicyRequest
 from .redaction import redacted_display
 from .sandbox import SandboxRunner
-from .storage import ConflictError, NebulaStore, NotFoundError
+from .storage import ConflictError, NebulaStore, NotFoundError, RevisionConflict
 from .tool_results import (
     MAX_CAPTURE_BYTES,
     MAX_EXCERPT_BYTES,
@@ -849,16 +849,31 @@ class StoreToolLedger:
             ToolCallStatus.CANCELLED,
         }:
             changes["completed_at"] = utc_now()
-        updated, _ = await self.store.update_with_event(
-            PersistedToolCall,
-            call.id,
-            changes,
-            expected_revision=call.revision,
-            run_id=call.run_id,
-            event_type=f"tool.{status.value}",
-            event_payload={"tool_call_id": call.id, "status": status.value},
-            idempotency_key=(f"tool:{call.id}:{call.revision + 1}:{status.value}"),
-        )
+        try:
+            updated, _ = await self.store.update_with_event(
+                PersistedToolCall,
+                call.id,
+                changes,
+                expected_revision=call.revision,
+                run_id=call.run_id,
+                event_type=f"tool.{status.value}",
+                event_payload={"tool_call_id": call.id, "status": status.value},
+                # Starting is the claim to run the tool: of two brokers holding the
+                # same revision, one gets it and the other a revision conflict. A
+                # shared key would answer both with the first one's event.
+                idempotency_key=(
+                    None
+                    if status == ToolCallStatus.RUNNING
+                    else f"tool:{call.id}:{call.revision + 1}:{status.value}"
+                ),
+            )
+        except RevisionConflict as exc:
+            # diagnostic-expected: another broker started or settled the call.
+            if status != ToolCallStatus.RUNNING:
+                raise
+            raise AmbiguousToolState(
+                f"tool call {call.id} was started elsewhere; it was not run again"
+            ) from exc
         return updated
 
     async def request_approval(

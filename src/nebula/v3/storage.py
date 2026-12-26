@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import AsyncIterator
+from typing import AsyncIterator, Awaitable
 
 from .advisory_keys import per_id_key
 from .diagnostics import record_caught_exception
@@ -1193,6 +1193,8 @@ class NebulaStore:
     def __init__(self, database: Database | str | Path) -> None:
         self.application_model_service: ApplicationModelService | None = None
         self.runtime_switch_service: RuntimeSwitchService | None = None
+        # Set by the chat service: stops a provider response, as Stop does.
+        self.provider_response_stopper: Callable[[str], Awaitable[object]] | None = None
         self.database = (
             database if isinstance(database, Database) else Database(database)
         )

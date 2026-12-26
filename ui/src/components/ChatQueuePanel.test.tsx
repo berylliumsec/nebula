@@ -51,6 +51,12 @@ it("removes a dispatched follow-up from the visible queue once Core links its tu
   expect(screen.getByRole("button", { name: "Inspect conversation" })).toBeVisible();
 });
 
+it("says why a queued message waits", () => {
+  const waiting = { ...row("a", "First"), detail: "Waiting for Core to resume the interrupted response" };
+  render(<ChatQueuePanel queue={controller("queued", undefined, undefined, [waiting])} onRefreshConversation={vi.fn()} />);
+  expect(screen.getByText(waiting.detail)).toBeVisible();
+});
+
 it("sends a waiting message now, reorders and removes it", () => {
   const queue = controller("queued", undefined, undefined, [row("a", "First"), row("b", "Second")]);
   const onSendNow = vi.fn();

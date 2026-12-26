@@ -204,6 +204,7 @@ async def _pause(store: NebulaStore, session_id: str, reason: str) -> None:
                 GoalWrite(
                     expected_revision=goal.revision, action="pause", reason=reason
                 ),
+                automatic=True,
             )
             return
         except ConflictError:  # diagnostic-expected: reread a concurrent goal update
