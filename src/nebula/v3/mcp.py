@@ -10,6 +10,7 @@ from .diagnostics import (
     create_diagnostic_task,
     gather_diagnostic,
     record_caught_exception,
+    record_diagnostic,
 )
 
 import asyncio
@@ -926,31 +927,63 @@ class McpProbeService:
 
     @classmethod
     async def _all_tools(cls, client: _McpClient) -> dict[str, Any]:
-        """Read every ``tools/list`` page; the caller bounds the whole read."""
+        """Read every ``tools/list`` page; the caller bounds the whole read.
+
+        A server that ignores ``cursor`` answers with a page already read, so
+        paging stops there and keeps the tools it has.
+        """
 
         result = await cls._optional_list(client, "tools/list")
-        tools = result.get("tools")
-        if not isinstance(tools, list):
+        page = result.get("tools")
+        if not isinstance(page, list):
             return result
-        tools = list(tools)
+        tools = list(page)
+        names = {cls._tool_name(raw) for raw in page}
         seen: set[str] = set()
         # Some servers mark the last page with an empty cursor instead of none.
         while cursor := result.get("nextCursor"):
-            if not isinstance(cursor, str) or cursor in seen:
-                raise McpProbeError(
-                    "MCP tools/list returned an invalid or repeated nextCursor"
-                )
+            if not isinstance(cursor, str):
+                raise McpProbeError("MCP tools/list returned an invalid nextCursor")
+            if cursor in seen:
+                cls._record_stopped_paging("repeated_cursor", len(tools))
+                break
             seen.add(cursor)
             result = await client.request("tools/list", {"cursor": cursor})
             page = result.get("tools") if isinstance(result, dict) else None
             if not isinstance(page, list):
                 raise McpProbeError("MCP tools/list returned an invalid page")
-            tools.extend(page)
+            # Only names from earlier pages are skipped; a name listed twice
+            # in one page stays an error.
+            added = [raw for raw in page if cls._tool_name(raw) not in names]
+            if page and not added:
+                cls._record_stopped_paging("no_new_tools", len(tools))
+                break
+            tools.extend(added)
+            names.update(cls._tool_name(raw) for raw in added)
             if len(tools) > MAX_MCP_TOOLS:
                 raise McpProbeError(
                     f"MCP server offers more than {MAX_MCP_TOOLS} tools"
                 )
         return {"tools": tools}
+
+    @staticmethod
+    def _tool_name(raw: Any) -> str:
+        if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+            raise McpProbeError("MCP tools/list returned an invalid tool")
+        return raw["name"]
+
+    @staticmethod
+    def _record_stopped_paging(reason: str, tool_count: int) -> None:
+        record_diagnostic(
+            "warning",
+            "harnesses",
+            "harnesses.mcp.tools_paging_stopped",
+            "An MCP server repeated a tools/list page or cursor; the tools read "
+            "so far were kept, and any it lists later are missing.",
+            outcome="degraded",
+            stage="mcp",
+            metadata={"reason": reason, "tool_count": tool_count},
+        )
 
     @staticmethod
     def _tools(result: dict[str, Any]) -> list[McpToolSnapshot]:
@@ -960,9 +993,7 @@ class McpProbeService:
         tools: list[McpToolSnapshot] = []
         names: set[str] = set()
         for raw in raw_tools:
-            if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
-                raise McpProbeError("MCP tools/list returned an invalid tool")
-            name = raw["name"]
+            name = McpProbeService._tool_name(raw)
             if name in names:
                 raise McpProbeError(f"MCP tools/list returned duplicate tool {name!r}")
             names.add(name)
