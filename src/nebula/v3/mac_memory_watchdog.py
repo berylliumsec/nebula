@@ -658,20 +658,26 @@ class Watchdog:
                 raise RunnerError("invalid", "stdin, stdout and stderr are required")
             with self.lock:
                 job = self._job(request.get("job_id"))
-                if not os.path.isdir(cwd):
-                    cwd = "/"
                 environment = dict(environment)
                 environment[JOB_MARKER] = job.group
-                process = subprocess.Popen(
-                    argv,
-                    stdin=fds[0],
-                    stdout=fds[1],
-                    stderr=fds[2],
-                    close_fds=True,
-                    cwd=cwd,
-                    env=environment,
-                    start_new_session=True,
-                )
+                try:
+                    process = subprocess.Popen(
+                        argv,
+                        stdin=fds[0],
+                        stdout=fds[1],
+                        stderr=fds[2],
+                        close_fds=True,
+                        cwd=cwd,
+                        env=environment,
+                        start_new_session=True,
+                    )
+                except OSError as error:
+                    # The child names the folder when entering it failed.
+                    if error.filename != cwd:
+                        raise
+                    raise RunnerError(
+                        "folder", f"The command was not run: cannot enter {cwd}"
+                    ) from error
                 # Tracked before it can fork: its own session and group are
                 # its pid, and every later descendant is found from it.
                 proc = self.table.read(process.pid)
@@ -1012,6 +1018,13 @@ def _relay(source: int, target: int) -> None:
         os.close(source)
 
 
+# Like sshd: a login whose home directory cannot be entered starts in "/". A
+# command for a named folder enters it itself and stops when it cannot.
+LOGIN_COMMAND = (
+    'cd -- "${HOME:-/}" 2>/dev/null || :; unset OLDPWD; exec /bin/sh -c "$1"'
+)
+
+
 def _client_spawn(state: Path, request: Dict[str, Any]) -> int:
     command = request.get("command")
     if not isinstance(command, str) or not command or "\0" in command:
@@ -1024,8 +1037,8 @@ def _client_spawn(state: Path, request: Dict[str, Any]) -> int:
     message = {
         "op": "spawn",
         "job_id": request.get("job_id"),
-        "argv": ["/bin/sh", "-c", command],
-        "cwd": environment.get("HOME") or "/",
+        "argv": ["/bin/sh", "-c", LOGIN_COMMAND, "sh", command],
+        "cwd": "/",
         "env": environment,
     }
     try:

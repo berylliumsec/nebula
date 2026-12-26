@@ -7,6 +7,7 @@ from .async_utils import MaybeAsync
 
 from .async_utils import call_async
 
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -174,13 +175,16 @@ class ScopeImportService:
             profile = await self.store.get(ProviderProfile, provider_id)
             (await self._validate_provider(engagement, profile, model, cloud_confirmed))
         clean_name = safe_filename(filename)
-        extracted = extract_document(data, filename=clean_name, media_type=media_type)
+        extracted = await asyncio.to_thread(
+            extract_document, data, filename=clean_name, media_type=media_type
+        )
         extracted_size = sum(len(section.text) for section in extracted.sections)
         if extracted_size > MAX_SCOPE_TEXT:
             raise DocumentTooLargeError(
                 "scope import text exceeds the 400,000 character limit"
             )
-        stored = self.artifact_store.put_bytes_with_status(
+        stored = await asyncio.to_thread(
+            self.artifact_store.put_bytes_with_status,
             data,
             engagement_id=engagement.id,
             filename=clean_name,

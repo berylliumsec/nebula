@@ -6258,11 +6258,12 @@ export class ApiClient {
 
   updateDiagnosticsSettings(
     settings: DiagnosticSettings,
+    expected?: DiagnosticSettings,
     signal?: AbortSignal,
   ): Promise<DiagnosticSettings> {
     return this.request<DiagnosticSettings>("diagnostics/settings", {
       method: "PUT",
-      body: JSON.stringify(settings),
+      body: JSON.stringify({ ...settings, expected }),
       signal,
     });
   }
@@ -7276,10 +7277,10 @@ export class ApiClient {
     return this.request<Record<string, unknown>>("integrations/web-search/test", { method: "POST" }).then(mapWebSearchRuntime);
   }
 
-  setWebSearchEngines(engines: import("./types").WebSearchEngine[]): Promise<import("./types").WebSearchRuntime> {
+  setWebSearchEngines(engines: import("./types").WebSearchEngine[], expected?: import("./types").WebSearchEngine[]): Promise<import("./types").WebSearchRuntime> {
     return this.request<Record<string, unknown>>("integrations/web-search/engines", {
       method: "PUT",
-      body: JSON.stringify({ engines }),
+      body: JSON.stringify({ engines, expected_engines: expected }),
     }).then(mapWebSearchRuntime);
   }
 
@@ -7410,8 +7411,13 @@ export class ApiClient {
     return this.request(`engagements/${encodeURIComponent(projectId)}/notebooks`, {method: "POST", body: JSON.stringify({path})});
   }
 
-  readNotebook(projectId: string, path: string): Promise<import("./types").NotebookFile> {
-    return this.request(`engagements/${encodeURIComponent(projectId)}/notebooks/file?path=${encodeURIComponent(path)}`);
+  /** Read a notebook. A poll passes the file it shows and gets that same object back when nothing changed. */
+  async readNotebook(projectId: string, path: string, known?: import("./types").NotebookFile): Promise<import("./types").NotebookFile> {
+    const answer = await this.requestIfChanged<import("./types").NotebookFile>(
+      `engagements/${encodeURIComponent(projectId)}/notebooks/file?path=${encodeURIComponent(path)}`,
+      known && `"notebook-${known.revision}"`,
+    );
+    return answer ? answer.value : known!;
   }
 
   saveNotebookCell(projectId: string, body: {path: string; cellId?: string; source: string; cellType: "code" | "markdown"; expectedRevision?: string; expectedSourceHash?: string}): Promise<import("./types").NotebookFile & {cell_id: string}> {

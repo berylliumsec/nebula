@@ -2548,7 +2548,8 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
   const elapsed = boardElapsed(item.section !== "active" || item.state === "idle" || item.state === "failed" ? item.updatedAt : item.turnStartedAt ?? item.updatedAt, clock);
   const ran = cardRuntime(item, profileName);
   const runtime = [ran.label, showProject ? item.project.name : undefined, item.isSubagent ? "Subagent" : undefined, item.proposedBy ? "Proposed by Butler" : item.startedBy ? "Started by Butler" : undefined].filter(Boolean).join(" · ");
-  const goal = item.goal ? `Goal ${Math.min(item.goal.currentStep + 1, Math.max(item.goal.planLength, 1))}/${Math.max(item.goal.planLength, 1)} · ${item.goal.status}` : undefined;
+  const goalStep = item.goal?.activePlanIndex !== undefined && item.goal.activePlanIndex < item.goal.planLength ? ` ${item.goal.activePlanIndex + 1}/${item.goal.planLength}` : "";
+  const goal = item.goal ? `Goal${goalStep} · ${item.goal.status}` : undefined;
   const pendingApproval = item.attention?.kind === "approval" && approval?.id === item.attention.actionId ? approval : undefined;
   // The section's name is in the label too: the dot's colour and shape are not the only cue.
   const high = item.priority === "high";

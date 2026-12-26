@@ -4146,6 +4146,14 @@ class ChatGoal(Entity):
             )
         return elapsed
 
+    def pause_reason(self, reason: str) -> str:
+        """``reason``, saying what helps when a spent limit refuses the resume it asks for."""
+
+        spent = self.spent_limit_reason()
+        if spent is None or "resume the goal" not in reason.lower():
+            return reason
+        return f"{reason} {spent.removesuffix('.')}: raise that limit before resuming."
+
     def spent_limit_reason(self, now: datetime | None = None) -> str | None:
         """Why the goal can take no further turn, or None while its limits hold."""
 

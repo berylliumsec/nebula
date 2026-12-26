@@ -62,6 +62,7 @@ from nebula.v3.sandbox import (
     SandboxExecutionKind,
     SandboxNetwork,
     SandboxRootFilesystem,
+    SandboxUnavailable,
     SandboxWorkspaceAccess,
 )
 from nebula.v3.storage import NebulaStore
@@ -1807,6 +1808,57 @@ async def test_project_terminal_listing_and_conditional_stop_api(tmp_path):
         assert stopped.headers["Cache-Control"] == "private, no-store"
         assert stopped.json() == {"engagement_id": project.id, "sessions": []}
         assert (await client.get(path, headers=headers)).json()["sessions"] == []
+
+
+async def test_a_terminal_that_cannot_start_tells_its_view_why(tmp_path):
+    """A refused handshake would leave the browser retrying without a reason."""
+
+    store, engagement, runner, _platform, service = await continuity_fixture(tmp_path)
+
+    async def refuse(*_args, **_kwargs):
+        raise SandboxUnavailable("Interactive terminals are held on this Core.")
+
+    runner.open_terminal = refuse
+    app = create_app(store, auth_token="test-token", container_terminal_service=service)
+    headers = {"Authorization": "Bearer test-token"}
+    encoded_token = base64.urlsafe_b64encode(b"test-token").decode().rstrip("=")
+    async with TestClient(app) as client:
+        preview = (
+            await client.post(
+                "/api/v1/container-terminal/preflight",
+                headers=headers,
+                json={"engagement_id": engagement.id},
+            )
+        ).json()
+        session = (
+            await client.post(
+                "/api/v1/container-terminal/sessions",
+                headers=headers,
+                json={
+                    "engagement_id": engagement.id,
+                    "preview_token": preview["preview_token"],
+                    "preview_fingerprint": preview["preview_fingerprint"],
+                    "client_idempotency_key": "cannot-start",
+                },
+            )
+        ).json()
+        async with client.websocket_connect(
+            session["websocket_path"],
+            subprotocols=[
+                "nebula.container-terminal.v1",
+                f"nebula.auth.{encoded_token}",
+                f"nebula.ticket.{session['websocket_ticket']}",
+            ],
+        ) as socket:
+            error = await socket.receive_json()
+            assert error["type"] == "error"
+            assert error["code"] == "runner_unavailable"
+            assert "held on this Core" in error["detail"]
+            assert await socket.receive_json() == {
+                "type": "exit",
+                "exit_code": None,
+                "outcome": "failed",
+            }
 
 
 async def test_container_terminal_websocket_reconnects_to_the_same_process(tmp_path):

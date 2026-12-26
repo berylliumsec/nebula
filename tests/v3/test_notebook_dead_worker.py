@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import json
 import queue
 import sys
 from pathlib import Path
@@ -163,6 +164,51 @@ async def test_a_silent_cell_waits_while_its_kernel_lives(monkeypatch, alive):
         assert not errors
     else:
         assert "outcome is unknown" in errors[0]["evalue"]
+
+
+async def test_a_large_burst_of_printed_text_arrives_whole(monkeypatch):
+    module = _worker_module(monkeypatch)
+    printed = "\u00e9\x01line\n" * 400_000
+    messages = [
+        ("stream", {"name": "stdout", "text": printed}),
+        ("status", {"execution_state": "idle"}),
+    ]
+
+    class Client:
+        def execute(self, *_args, **_options):
+            return "message"
+
+        async def get_iopub_msg(self, timeout):
+            kind, content = messages.pop(0)
+            return {
+                "parent_header": {"msg_id": "message"},
+                "msg_type": kind,
+                "content": content,
+            }
+
+        async def get_shell_msg(self):
+            return {
+                "parent_header": {"msg_id": "message"},
+                "content": {"status": "ok"},
+            }
+
+    frames = []
+
+    async def send(frame):
+        frames.append(frame)
+
+    worker = module.Worker()
+    worker.kernel = SimpleNamespace()
+    worker.client = Client()
+    worker.send = send
+    await worker.run("run", "print(open('big.log').read())")
+
+    pieces = [frame["event"] for frame in frames if frame["type"] == "event"]
+    assert "".join(piece["content"]["text"] for piece in pieces) == printed
+    assert {piece["content"]["name"] for piece in pieces} == {"stdout"}
+    # Each frame stays under the line length Core reads.
+    assert max(len(json.dumps(frame)) for frame in frames) < 2_000_000
+    assert frames[-1]["status"] == "succeeded"
 
 
 async def test_worker_restart_ends_a_busy_kernel_only_when_asked(monkeypatch):

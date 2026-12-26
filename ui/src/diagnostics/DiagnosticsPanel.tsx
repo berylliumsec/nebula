@@ -12,6 +12,7 @@ import {
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
+import { ApiError } from "../api/client";
 import type { HealthResponse, SetupStatus } from "../api/types";
 import { ModalSurface, useConfirmation } from "../components/DialogSystem";
 import { announceSettingsSaved } from "../components/SettingsSaveFeedback";
@@ -70,6 +71,25 @@ function formatBytes(value: number): string {
   if (value < 1_024) return `${value} B`;
   if (value < 1_048_576) return `${(value / 1_024).toFixed(1)} KiB`;
   return `${(value / 1_048_576).toFixed(1)} MiB`;
+}
+
+/** The operator's changes to `base`, made to `next` instead. */
+function rebaseSettings(draft: DiagnosticSettings, base: DiagnosticSettings, next: DiagnosticSettings): DiagnosticSettings {
+  const featureLevels = { ...next.feature_levels };
+  for (const feature of diagnosticFeatures) {
+    const level = draft.feature_levels[feature];
+    if (level === base.feature_levels[feature]) continue;
+    if (level) featureLevels[feature] = level;
+    else delete featureLevels[feature];
+  }
+  return {
+    ...next,
+    global_level: draft.global_level === base.global_level ? next.global_level : draft.global_level,
+    feature_levels: featureLevels,
+    sensitive_detail_capture: draft.sensitive_detail_capture === base.sensitive_detail_capture
+      ? next.sensitive_detail_capture
+      : draft.sensitive_detail_capture,
+  };
 }
 
 function mergeErrors(...groups: DiagnosticRecord[][]): DiagnosticRecord[] {
@@ -339,13 +359,13 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
   const confirm = useConfirmation();
   const [settings, setSettings] = useState<DiagnosticSettings>();
   const [draft, setDraft] = useState<DiagnosticSettings>();
-  // The settings the draft started from; a refresh replaces only an unedited draft.
-  const draftBaseRef = useRef("");
+  // The settings the draft started from; newer ones keep what the operator changed.
+  const draftBaseRef = useRef<DiagnosticSettings | undefined>(undefined);
   const adoptSettings = useCallback((next: DiagnosticSettings) => {
     const base = draftBaseRef.current;
-    draftBaseRef.current = JSON.stringify(next);
+    draftBaseRef.current = next;
     setSettings(next);
-    setDraft((current) => !current || JSON.stringify(current) === base ? next : current);
+    setDraft((current) => current && base ? rebaseSettings(current, base, next) : next);
   }, []);
   const [status, setStatus] = useState<DiagnosticStatus>();
   const [liveHealth, setLiveHealth] = useState<HealthResponse>();
@@ -604,15 +624,17 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
     try {
       const updated = native
         ? await updateNativeDiagnosticSettings(draft)
-        : await api?.updateDiagnosticsSettings(draft);
+        : await api?.updateDiagnosticsSettings(draft, settings);
       if (!updated) throw new Error("Nebula Core is not connected.");
       const normalizedSettings = normalizeDiagnosticSettings(updated);
       setDiagnosticSettings(normalizedSettings);
-      draftBaseRef.current = JSON.stringify(normalizedSettings);
+      draftBaseRef.current = normalizedSettings;
       setSettings(normalizedSettings);
       setDraft(normalizedSettings);
       announceSettingsSaved("Diagnostic logging preferences updated.");
     } catch (error) {
+      // Another window saved first: take its settings and keep these changes.
+      if (error instanceof ApiError && error.status === 409) await refresh();
       setFailure(error);
       void logDiagnostic({
         level: "error",

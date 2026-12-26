@@ -79,6 +79,25 @@ class NotebookError(ValueError):
     status_code = 422
 
 
+def _source_worker() -> Path:
+    """The worker of a source checkout or of a release built from one."""
+
+    return Path(__file__).resolve().parents[3] / "packaging" / "notebook" / "worker.py"
+
+
+def _runtime_manifest(resource: Path) -> tuple[dict[str, Any], str]:
+    try:
+        data = (resource / "nebula-notebook-runtime.json").read_bytes()
+        manifest = json.loads(data)
+        if manifest["schema"] != 1:
+            raise ValueError("invalid notebook runtime manifest")
+    except (OSError, ValueError, KeyError) as exc:
+        raise NotebookRuntimeUnavailable(
+            "bundled notebook runtime manifest is invalid"
+        ) from exc
+    return manifest, _digest(data)[:32]
+
+
 def _environment_complete(environment: Path) -> bool:
     """Whether ``venv --system-site-packages`` finished building here.
 
@@ -1081,6 +1100,17 @@ class NotebookService:
         (await self.store.get(Engagement, engagement_id))
         return await self.documents.read(engagement_id, path)
 
+    async def current_revision(self, engagement_id: str, path: str) -> str | None:
+        """The file's revision without parsing it; None if it cannot be read."""
+
+        (await self.store.get(Engagement, engagement_id))
+        file = await self.documents.path(engagement_id, path)
+        try:
+            return await asyncio.to_thread(lambda: _digest(file.read_bytes()))
+        except OSError:
+            # diagnostic-expected: the full read that follows reports the problem.
+            return None
+
     async def create(self, engagement_id: str, path: str) -> dict[str, Any]:
         (await self.store.get(Engagement, engagement_id))
         result = await self.documents.create(engagement_id, path)
@@ -1799,14 +1829,47 @@ class NotebookService:
                     "/nebula-notebook-env",
                 ]
             )
+        source = await asyncio.to_thread(self._container_worker_source)
         return [
             *backend.runner._runtime_argv(),
             "exec",
             "--interactive",
             backend.container_name,
             "/nebula-notebook-env/bin/python",
-            "/usr/local/lib/nebula-notebook-worker.py",
+            # -P: a project file must not stand in for a module the worker imports.
+            *(
+                ("-P", "-c", source)
+                if source is not None
+                else ("/usr/local/lib/nebula-notebook-worker.py",)
+            ),
         ]
+
+    @staticmethod
+    def _container_worker_source() -> str | None:
+        """This Core's own worker, sent to the container when it starts.
+
+        The prepared image keeps the worker it was built with, and it is only
+        built again when its recipe changes. None leaves that copy in charge: a
+        Core installed without the worker has no other.
+        """
+
+        configured = os.environ.get("NEBULA_NOTEBOOK_RUNTIME_DIR")
+        if configured:
+            runtime = Path(configured)
+            manifest, _ = _runtime_manifest(runtime)
+            try:
+                data = (runtime / "worker.py").read_bytes()
+            except OSError as exc:
+                raise NotebookRuntimeUnavailable(
+                    "bundled notebook runtime is incomplete; repair the Nebula installation"
+                ) from exc
+            if _digest(data) != manifest.get("worker_sha256"):
+                raise NotebookRuntimeUnavailable(
+                    "bundled notebook worker failed verification"
+                )
+            return data.decode("utf-8")
+        worker = _source_worker()
+        return worker.read_text(encoding="utf-8") if worker.is_file() else None
 
     async def _host_environment(
         self, engagement_id: str
@@ -1828,12 +1891,7 @@ class NotebookService:
             )
         else:
             base_python = Path(sys.executable)
-            worker = (
-                Path(__file__).resolve().parents[3]
-                / "packaging"
-                / "notebook"
-                / "worker.py"
-            )
+            worker = _source_worker()
             uv_location = shutil.which("uv")
             uv = Path(uv_location) if uv_location else None
         python = self._host_environment_python(engagement_id)
@@ -1856,17 +1914,7 @@ class NotebookService:
         return self.data_root / "notebooks" / "envs" / key / "host" / "bin" / "python"
 
     async def _staged_runtime(self, resource: Path) -> Path:
-        manifest_path = resource / "nebula-notebook-runtime.json"
-        try:
-            manifest_bytes = manifest_path.read_bytes()
-            manifest = json.loads(manifest_bytes)
-            if manifest["schema"] != 1:
-                raise ValueError("invalid notebook runtime manifest")
-            identity = _digest(manifest_bytes)[:32]
-        except (OSError, ValueError, KeyError) as exc:
-            raise NotebookRuntimeUnavailable(
-                "bundled notebook runtime manifest is invalid"
-            ) from exc
+        manifest, identity = _runtime_manifest(resource)
         destination = self.data_root / "notebooks" / "runtimes" / identity
         if not destination.is_dir():
             destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

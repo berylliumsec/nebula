@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { NotebookFileIndexSettings } from "./NotebookFileIndexSettings";
 import ReactMarkdown from "react-markdown";
 import { ChevronDown, CircleStop, NotebookPen, PackageCheck, Bookmark, Play, Plus, RefreshCw, RotateCcw, Save, Plug, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
+import { isProjectRuntimeUnavailable } from "../api/projectRuntime";
 import type { NotebookCell, NotebookFile, NotebookListing, NotebookRun, NotebookRunEvent, NotebookStatus } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { CodeMirrorSurface } from "./CodeMirrorSurface";
 import { useConfirmation } from "./DialogSystem";
-import { applyOutputEvents, noOutputs, type LiveOutputs } from "./notebookOutputs";
+import { applyOutputEvents, noOutputs, readableOutputs, type LiveOutputs } from "./notebookOutputs";
 import "./notebook.css";
 
 const cellText = (source: string | string[]) => Array.isArray(source) ? source.join("") : source;
@@ -24,10 +25,20 @@ function logDiagnostic(code: string, message: string, error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function Output({ value }: { value: Record<string, unknown> }) {
+// While its cell runs, printed text keeps its newest line in view unless the reader scrolled up.
+function PrintedText({ text, running }: { text: string; running: boolean }) {
+  const element = useRef<HTMLPreElement>(null);
+  const atEnd = useRef(true);
+  useLayoutEffect(() => {
+    if (running && atEnd.current && element.current) element.current.scrollTop = element.current.scrollHeight;
+  }, [running, text]);
+  return <pre ref={element} className="notebook-output-text" onScroll={event => {const {scrollHeight, scrollTop, clientHeight} = event.currentTarget; atEnd.current = scrollHeight - scrollTop - clientHeight < 8;}}>{text}</pre>;
+}
+
+function Output({ value, running }: { value: Record<string, unknown>; running: boolean }) {
   const kind = String(value.output_type ?? value.kind ?? "");
   const content = (value.content && typeof value.content === "object" ? value.content : value) as Record<string, unknown>;
-  if (kind === "stream") return <pre className="notebook-output-text">{String(content.text ?? "")}</pre>;
+  if (kind === "stream") return <PrintedText text={String(content.text ?? "")} running={running} />;
   if (kind === "error") return <pre className="notebook-output-error" role="alert">{Array.isArray(content.traceback) ? content.traceback.join("\n") : `${content.ename ?? "Error"}: ${content.evalue ?? ""}`}</pre>;
   const data = content.data && typeof content.data === "object" ? content.data as Record<string, unknown> : {};
   if (typeof data["image/png"] === "string" && data["image/png"].length < 12_000_000) return <img className="notebook-output-image" src={`data:image/png;base64,${data["image/png"]}`} alt="Notebook cell output" />;
@@ -107,24 +118,27 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
     try { onStarted(await api.runNotebookCell(projectId, path, cell.id)); }
     catch (error) { onError(logDiagnostic("interface.notebook.cell_run_failed", "Notebook cell could not start.", error)); }
   };
+  const [interruptSent, setInterruptSent] = useState("");
   const showLive = activeRun(run) && live?.started;
-  const outputs = showLive ? live.outputs : (cell.outputs ?? []);
+  const received = showLive ? live.outputs : cell.outputs;
+  const outputs = useMemo(() => readableOutputs((received ?? []) as Record<string, unknown>[]), [received]);
   return <section className={`notebook-cell ${cell.cell_type}`} aria-label={`${cell.cell_type === "code" ? "Code" : "Markdown"} cell`}>
     <div className="notebook-cell-toolbar">
       <span>{cell.cell_type === "code" ? `In [${cell.execution_count ?? " "}]` : "Markdown"}</span>
       {cell.cell_type === "markdown" && <button type="button" className="button quiet" onClick={() => setPreview(value => !value)}>{preview ? "Edit" : "Preview"}</button>}
       {dirty && <button className="icon-button subtle" type="button" aria-label="Save cell" title="Save cell" disabled={saving || changedElsewhere} onClick={() => void save()}><Save size={16} /></button>}
       {cell.cell_type === "code" && (activeRun(run)
-        ? <button className="icon-button subtle" type="button" aria-label="Interrupt cell" title="Interrupt cell" onClick={() => {if (run) void api.interruptNotebookRun(projectId, run.id).catch(error => onError(logDiagnostic("interface.notebook.interrupt_failed", "Notebook cell could not be interrupted.", error)));}}><CircleStop size={16} /></button>
-        : <button className="icon-button subtle" type="button" aria-label="Run cell" title="Run cell" disabled={saving} onClick={() => void execute()}><Play size={16} /></button>)}
+        ? <button className="icon-button subtle" type="button" aria-label="Interrupt cell" title="Interrupt cell" onClick={() => {if (run) void api.interruptNotebookRun(projectId, run.id).then(() => setInterruptSent(run.id), error => onError(logDiagnostic("interface.notebook.interrupt_failed", "Notebook cell could not be interrupted.", error)));}}><CircleStop size={16} /></button>
+        : <button className="icon-button subtle" type="button" aria-label="Run cell" title="Run cell" aria-disabled={saving} onClick={() => {if (!saving) void execute();}}><Play size={16} /></button>)}
       {run && <span className={`notebook-run-status ${run.status}`} role="status">{run.status}</span>}
     </div>
     {changedElsewhere && <p className="notebook-cell-conflict" role="alert">Cell changed elsewhere. Your draft is kept here; copy it before reloading.</p>}
     {cell.cell_type === "markdown" && preview
       ? <div className="notebook-markdown"><ReactMarkdown>{draft}</ReactMarkdown></div>
       : <CodeMirrorSurface active={active} ariaLabel={`${cell.cell_type} cell editor`} filePath={`${path}.${cell.cell_type === "code" ? "py" : "md"}`} value={draft} onChange={edit} onCursorChange={() => undefined} onSave={() => void save()} minimap={false} stickyScroll={false} />}
-    {outputs.length > 0 && <div className="notebook-outputs" aria-live="polite">{outputs.map((output, index) => <Output key={index} value={output} />)}</div>}
+    {outputs.length > 0 && <div className="notebook-outputs" aria-live={showLive ? "off" : "polite"}>{outputs.map((output, index) => <Output key={index} value={output} running={Boolean(showLive)} />)}</div>}
     {showLive && live.omitted > 0 && <p className="notebook-run-note" role="status">{live.omitted === 1 ? "1 output is" : `${live.omitted} outputs are`} not shown: this cell reached the 20 MB notebook limit.</p>}
+    {run?.status === "running" && interruptSent === run.id && <p className="notebook-run-note" role="status">Interrupt sent. The cell is still running; if it does not stop, Restart ends it.</p>}
     {run && !activeRun(run) && run.detail && (run.status === "failed"
       ? <p className="notebook-cell-conflict" role="alert">{run.detail}</p>
       : <p className="notebook-run-note" role="status">{run.detail}</p>)}
@@ -158,6 +172,8 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
   const [packageLookup, setPackageLookup] = useState<{name: string; version: string; summary: string} | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  // A failed background read; the next one that works clears it.
+  const [readError, setReadError] = useState("");
   const [notice, setNotice] = useState("");
   const [listing, setListing] = useState(false);
   const [indexOpen, setIndexOpen] = useState(false);
@@ -169,6 +185,10 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
   currentPath.current = path;
   const currentLive = useRef(live);
   currentLive.current = live;
+  // The file on screen; another project or path starts without one.
+  const currentFile = useRef(file);
+  currentFile.current = file;
+  useEffect(() => { currentFile.current = undefined; }, [projectId, path]);
 
   const refreshInventory = useCallback((force = false): Promise<void> => {
     if (inventoryInFlight.current?.projectId === projectId) return inventoryInFlight.current.promise;
@@ -190,9 +210,11 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     const key = `${projectId}:${path}`;
     if (detailsInFlight.current?.key === key) return detailsInFlight.current.promise;
     const promise = (async () => {
-      const [nextFile, nextRuns] = await Promise.all([api.readNotebook(projectId, path), api.listNotebookRuns(projectId, path)]);
+      const known = currentFile.current;
+      const [nextFile, nextRuns] = await Promise.all([api.readNotebook(projectId, path, known), api.listNotebookRuns(projectId, path)]);
       if (currentProject.current !== projectId || currentPath.current !== path) return;
-      setFile(nextFile); setRuns(nextRuns);
+      if (nextFile !== known) setFile(nextFile);
+      setRuns(nextRuns);
       const active = nextRuns.filter(activeRun);
       if (active.length) {
         const reads = await Promise.all(active.map(async run => {
@@ -218,21 +240,38 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     if (failure?.status === "rejected") throw failure.reason;
   }, [api, projectId, refreshInventory, refreshDetails]);
 
+  const [awaitingProject, setAwaitingProject] = useState(false);
+  const readFailed = useCallback((code: string, message: string, err: unknown) => {
+    // diagnostic-expected: the workbench says that the project is starting, and these reads repeat.
+    if (isProjectRuntimeUnavailable(err)) { setAwaitingProject(true); return; }
+    setReadError(logDiagnostic(code, message, err));
+  }, []);
   useEffect(() => {
     if (!active) return;
     let current = true;
-    void api.notebookStatus(projectId).then(nextStatus => {if (current) setStatus(nextStatus);}).catch(err => {if (current) setError(logDiagnostic("interface.notebook.status_failed", "Notebook status could not be loaded.", err));});
-    void refreshInventory().catch(err => {if (current) setError(logDiagnostic("interface.notebook.list_failed", "Notebooks could not be listed.", err));});
-    return () => {current = false;};
-  }, [active, api, projectId, refreshInventory]);
+    const read = () => {
+      void api.notebookStatus(projectId).then(nextStatus => {if (current) { setStatus(nextStatus); setAwaitingProject(false); }}).catch(err => {
+        // diagnostic-expected: readFailed records it, unless the project is only starting.
+        if (current) readFailed("interface.notebook.status_failed", "Notebook status could not be loaded.", err);
+      });
+      void refreshInventory().catch(err => {
+        // diagnostic-expected: the workbench says that the project is starting, and this read repeats.
+        if (!current || isProjectRuntimeUnavailable(err)) return;
+        setError(logDiagnostic("interface.notebook.list_failed", "Notebooks could not be listed.", err));
+      });
+    };
+    read();
+    const timer = awaitingProject ? window.setInterval(read, 1400) : undefined;
+    return () => {current = false; window.clearInterval(timer);};
+  }, [active, api, projectId, refreshInventory, readFailed, awaitingProject]);
   useEffect(() => { setList([]); setStatus(undefined); }, [projectId]);
-  useEffect(() => { setFile(undefined); setRuns([]); setLive({}); }, [projectId, path]);
-  useEffect(() => { if (!active) return; void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err))); }, [active, refreshDetails]);
+  useEffect(() => { setFile(undefined); setRuns([]); setLive({}); setReadError(""); }, [projectId, path]);
+  useEffect(() => { if (!active) return; void refreshDetails().then(() => setReadError(""), err => readFailed("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)); }, [active, readFailed, refreshDetails]);
   useEffect(() => {
     if (!active) return;
-    const timer = window.setInterval(() => { void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err))); }, runs.some(activeRun) ? 450 : 1400);
+    const timer = window.setInterval(() => { void refreshDetails().then(() => setReadError(""), err => readFailed("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)); }, runs.some(activeRun) ? 450 : 1400);
     return () => window.clearInterval(timer);
-  }, [active, refreshDetails, runs]);
+  }, [active, readFailed, refreshDetails, runs]);
 
   const activeRunIds = runs.filter(activeRun).map(run => run.id).join(",");
   useEffect(() => {
@@ -253,12 +292,13 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
           void api.readNotebook(projectId, path).then(setFile).catch(err => setError(logDiagnostic("interface.notebook.result_load_failed", "Notebook results could not be loaded.", err)));
         }
       }, controller.signal).catch(error => {
-        if (!controller.signal.aborted) setError(`Live notebook updates stopped: ${logDiagnostic("interface.notebook.events_failed", "Live notebook events stopped.", error)}`);
+        // diagnostic-expected: readFailed records it. The periodic read keeps showing the output, so its next success clears this.
+        if (!controller.signal.aborted) readFailed("interface.notebook.events_failed", "Live notebook events stopped.", error);
       });
       return controller;
     });
     return () => controllers.forEach(controller => controller.abort());
-  }, [active, activeRunIds, api, path, projectId]);
+  }, [active, activeRunIds, api, path, projectId, readFailed]);
 
   const create = async () => {
     const name = newPath.trim().endsWith(".ipynb") ? newPath.trim() : `${newPath.trim()}.ipynb`;
@@ -311,7 +351,7 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
 
   return <section className="notebook-panel" aria-label="Project notebook" tabIndex={0}>
     <header className="notebook-header"><div><NotebookPen size={18} /><strong>Notebook</strong>{status && <small>{status.executionMode === "host" ? "Host" : "Docker"} Python</small>}</div><button className="icon-button subtle" type="button" aria-label="Refresh notebook" title="Refresh notebook" onClick={() => void refresh().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)))}><RefreshCw size={16} /></button></header>
-    {error && <p className="notebook-error" role="alert">{error} <button className="button quiet" type="button" onClick={() => {setError(""); void refresh().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}}>Retry</button></p>}
+    {(error || readError) && <p className="notebook-error" role="alert">{error || readError} <button className="button quiet" type="button" onClick={() => {setError(""); setReadError(""); void refresh().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}}>Retry</button></p>}
     {notice && <p className="notebook-notice" role="status">{notice}<button className="icon-button subtle" type="button" aria-label="Dismiss notice" onClick={() => setNotice("")}><X size={14} /></button></p>}
     <details className="notebook-index-control" onToggle={event => setIndexOpen(event.currentTarget.open)}><summary>File index</summary>{indexOpen && <NotebookFileIndexSettings key={projectId} api={api} projectId={projectId} listing={listing} onChanged={() => {void refreshInventory(true).catch(err => setError(logDiagnostic("interface.notebook.list_failed", "Notebooks could not be listed.", err)));}} />}</details>
     {status?.consentRequired && <div className="notebook-consent"><Plug size={17} /><span>Host execution needs one-time project approval.</span><button className="button secondary" type="button" onClick={onProjectSettings}>Review Host access</button></div>}
@@ -329,6 +369,6 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     {file && path && file.path === path ? <div className="notebook-body"><div className="notebook-actions"><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("code")}><Plus size={15} /> Code</button><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void add("markdown")}><Plus size={15} /> Markdown</button><button className="button quiet" type="button" disabled={Boolean(busy)} onClick={() => void restart()}><RotateCcw size={15} /> {busy === "restart" ? "Restarting…" : "Restart"}</button></div>
       {file.document.cells.length ? file.document.cells.map(cell => <Cell key={`${path}:${cell.id}`} api={api} projectId={projectId} path={path} cell={cell} file={file} run={latestRun(cell.id)} live={live[latestRun(cell.id)?.id ?? ""]?.output} active={active} onChanged={next => {if (currentProject.current === projectId && currentPath.current === path) setFile(next);}} onStarted={run => {setRuns(current => [run, ...current]); void refreshDetails().catch(err => setError(logDiagnostic("interface.notebook.refresh_failed", "Notebook could not be refreshed.", err)));}} onError={setError} />) : <div className="notebook-empty"><strong>Empty notebook</strong><p>Add a code cell to try Python.</p><button className="button primary" type="button" onClick={() => void add("code")}><Plus size={15} /> Add code cell</button></div>}
       <form className="notebook-packages" onSubmit={event => {event.preventDefault(); void searchPackage();}}><label>Project Python packages<input value={packageName} onChange={event => {setPackageName(event.target.value); setPackageLookup(null);}} placeholder="Exact package name, for example numpy" /></label><button className="button quiet" type="submit" disabled={!packageName.trim() || Boolean(busy)}>{busy === "package-search" ? "Finding…" : "Find"}</button><button className="button secondary" type="button" onClick={() => void install()} disabled={!packageName.trim() || Boolean(busy)}><PackageCheck size={15} /> {busy === "package" ? "Installing…" : "Install"}</button>{packageLookup && <p className="notebook-package-result" role="status"><strong>{packageLookup.name} {packageLookup.version}</strong>{packageLookup.summary && <span>{packageLookup.summary}</span>}</p>}</form>
-    </div> : <div className="notebook-empty"><strong>No notebook open</strong><p>Create a Python notebook or choose one from this project.</p></div>}
+    </div> : path ? <div className="notebook-empty" role="status"><strong>{readError ? `${path} is not loaded` : `Opening ${path}…`}</strong></div> : <div className="notebook-empty"><strong>No notebook open</strong><p>Create a Python notebook or choose one from this project.</p></div>}
   </section>;
 }

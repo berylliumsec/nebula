@@ -50,6 +50,11 @@ and then pausing them one by one. It did not hold:
 | Provider chat resume after an approval decision | The decision stays recorded and the turn stays parked. The recovery pass resumes it after release. |
 | Mission resume after an approval decision | Refused (409). The decision stays recorded; posting it again after release resumes the Mission. |
 
+Work that waits for a release starts no project worker and keeps none: after a
+Core restart, a due Mission or an interrupted response of a held project gets
+its worker once the hold is released. A Mission that already runs, and a
+response that a worker still has to stop, count as before.
+
 ## Chat holds
 
 When priorities shift inside a project, the operator holds the research in

@@ -2947,7 +2947,8 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 
 /* Terminal controls share the companion toolbar; only actionable notices sit
    above the terminal canvas. Runtime metadata is available on demand. */
-.terminal-companion-toolbar { gap: 4px; padding: 0 4px 0 0; }
+/* Its rows never shrink: on a short screen they would slide under the notices below. */
+.terminal-companion-toolbar { flex-shrink: 0; gap: 4px; padding: 0 4px 0 0; }
 .terminal-toolbar-host { min-width: 0; flex: 1 1 auto; }
 .terminal-toolbar-host > .terminal-tab-bar { border: 0; background: transparent; }
 .terminal-toolbar-host .terminal-tab-strip { align-items: center; padding-block: 2px; }

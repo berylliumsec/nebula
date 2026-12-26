@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as diagnostics from "../diagnostics";
 import { TopBar } from "./TopBar";
 
 const workspace = vi.hoisted(() => ({
@@ -131,6 +132,25 @@ describe("TopBar public IP", () => {
     const ip = await screen.findByRole("button", { name: /Terminal container public IP 203\.0\.113\.42/ });
     expect(ready.nextElementSibling).toBe(ip);
     expect(ip).toHaveTextContent("IP203.0.113.42");
+  });
+
+  it("reports a failed read of the address, but not a project that has none", async () => {
+    const report = vi.spyOn(diagnostics, "logCaughtDiagnostic").mockReturnValue(undefined as never);
+    const bar = () => render(<MemoryRouter><TopBar activityOpen={false} approvalsCount={0} onToggleActivity={vi.fn()} onToggleSidebar={vi.fn()} onOpenPalette={vi.fn()} setToolbarHost={vi.fn()} sidebarCollapsed={false} /></MemoryRouter>);
+    const read = workspace.api.engagementContainerTerminalPublicIp;
+    for (const expected of [{status: 503, code: "project_runtime_unavailable"}, {status: 404, code: "public_ip_unavailable"}]) {
+      read.mockRejectedValue(Object.assign(new Error("no address"), expected));
+      const view = bar();
+      await waitFor(() => expect(read).toHaveBeenCalled());
+      await act(async () => undefined);
+      expect(report).not.toHaveBeenCalled();
+      view.unmount();
+      read.mockClear();
+    }
+    read.mockRejectedValue(Object.assign(new Error("broken"), {status: 500, code: "internal_error"}));
+    bar();
+    await waitFor(() => expect(report).toHaveBeenCalledWith("interface.container_terminal.public_ip_load_failed", expect.any(String), expect.any(Error), "container_terminal"));
+    report.mockRestore();
   });
 
   it.each([false, true])("keeps the complete address available in a focused disclosure (copy failure %s)", async (failure) => {

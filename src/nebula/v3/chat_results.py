@@ -1,6 +1,7 @@
 """Bounded chat projections; never synthesize artifacts from model claims."""
 
 import re
+import asyncio
 from hashlib import sha256
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import select
@@ -34,8 +35,9 @@ def results_router(store, artifacts):
             raise HTTPException(413, "Select a smaller source or a bounded excerpt")
         from .knowledge import extract_document
 
-        document = extract_document(
-            artifacts.read(artifact),
+        document = await asyncio.to_thread(
+            extract_document,
+            await asyncio.to_thread(artifacts.read, artifact),
             filename=artifact.filename or source.name,
             media_type=artifact.media_type,
         )

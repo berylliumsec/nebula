@@ -215,6 +215,11 @@ def build_source_bundle(
 ) -> tuple[ReleaseManifest, str]:
     destination.mkdir(parents=True, exist_ok=False)
     _copy_tree(source_package, destination / "python/nebula")
+    # Notebooks look for their worker beside the package, as in a checkout.
+    worker = source_package.parent.parent / "packaging/notebook/worker.py"
+    if worker.is_file():
+        (destination / "packaging/notebook").mkdir(parents=True)
+        shutil.copy2(worker, destination / "packaging/notebook/worker.py")
     _copy_tree(ui_directory, destination / "ui")
     (destination / "bin").mkdir()
     executable = destination / "bin/nebula-core"

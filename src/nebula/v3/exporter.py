@@ -129,10 +129,13 @@ _CONFIGURATION_MODELS = (ProviderProfile, HarnessProfile, McpServerProfile)
 
 
 def _export_entity(entity: Entity) -> dict[str, Any]:
-    return clean(
-        entity.model_dump(mode="json"),
-        configuration=isinstance(entity, _CONFIGURATION_MODELS),
-    )
+    record = entity.model_dump(mode="json")
+    exported = clean(record, configuration=isinstance(entity, _CONFIGURATION_MODELS))
+    if isinstance(entity, Report):
+        # The operator names a report's form fields (table_header, cookie), so
+        # those names say nothing about recorded headers.
+        exported["field_values"] = record["field_values"]
+    return exported
 
 
 # What a chat step stores only to replay it to its provider: opaque model

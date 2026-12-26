@@ -123,6 +123,7 @@ from .storage import (
     StoreTransaction,
 )
 from .credentials import CredentialStore
+from .tools import GuidedToolError
 
 
 MAX_COMMAND_CHARACTERS = 200_000
@@ -181,6 +182,24 @@ class AutomationRuntimeError(RuntimeError):
 
 class AutomationRuntimeUnavailable(AutomationRuntimeError):
     """The pinned local runtime cannot currently be used."""
+
+
+class CommandFolderUnavailable(AutomationRuntimeUnavailable, GuidedToolError):
+    """The command's folder cannot be entered, so the command did not run."""
+
+    def __init__(self, folder: str) -> None:
+        detail = f"The command was not run: cannot enter {folder}"
+        GuidedToolError.__init__(
+            self,
+            detail,
+            code="command_folder_unavailable",
+            category="unavailable_resource",
+            problem=redact_text(detail)[:500],
+            next_action="Check the folder, then run the command with a cwd that "
+            "exists and that Nebula's account may enter.",
+            field="cwd",
+            before_execution=True,
+        )
 
 
 class AutomationPolicyDenied(AutomationRuntimeError):
@@ -505,11 +524,15 @@ class HostRuntimeSession(RuntimeBackendSession):
         directory = Path(cwd).expanduser()
         if not directory.is_absolute():
             directory = self.workspace / directory
-        directory = directory.resolve(strict=True)
-        if not directory.is_dir():
-            raise AutomationRuntimeUnavailable(
-                "command working directory is not a directory"
-            )
+        requested = str(directory)
+        try:
+            directory = directory.resolve(strict=True)
+            entered = directory.is_dir() and os.access(directory, os.X_OK)
+        except (OSError, RuntimeError) as error:
+            # RuntimeError: a symlink loop, before Python 3.13.
+            raise CommandFolderUnavailable(requested) from error
+        if not entered:
+            raise CommandFolderUnavailable(requested)
         environment = {
             key: value
             for key, value in os.environ.items()
@@ -666,6 +689,19 @@ class ManagedHostRuntimeProcess(RuntimeBackendProcess):
         await self._release_pipes()
 
 
+# An installed runner may be older than this Core and start a command in "/"
+# when it cannot enter the folder. The runner also drops supplementary groups,
+# so a folder Core may enter only through one stays closed to the command.
+_ENTER_FOLDER = """cd -- "$1" 2>/dev/null || {
+  printf 'The command was not run: cannot enter %s\\n' "$1" >&2
+  exit 126
+}
+unset OLDPWD
+shift
+exec "$@"
+"""
+
+
 class ManagedHostRuntimeSession(HostRuntimeSession):
     """Host execution as Core's OS user; each command in its own protected group.
 
@@ -736,7 +772,10 @@ class ManagedHostRuntimeSession(HostRuntimeSession):
         directory, environment = self._prepare(cwd, extra_env)
         process = await self.runner.spawn(
             job.job_id,
-            ["/bin/bash", "--noprofile", "--norc", "-c", command],
+            [
+                *("/bin/sh", "-c", _ENTER_FOLDER, "nebula-command", str(directory)),
+                *("/bin/bash", "--noprofile", "--norc", "-c", command),
+            ],
             str(directory),
             self._marked_environment(process_id, environment),
         )

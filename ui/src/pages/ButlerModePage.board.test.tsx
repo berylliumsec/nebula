@@ -220,6 +220,22 @@ it("shows a goal a model refusal paused with its own badge and count", async () 
   expect(within(paused).queryByText(/Model refusal/)).toBeNull();
 });
 
+it("shows the plan step being worked on, not the number of turns", async () => {
+  const planned = wire("Planned", research, "active", "working", "running");
+  const unplanned = wire("Unplanned", research, "active", "working", "running");
+  requestIfChanged.mockImplementation(async (path: string) => {
+    if (path.startsWith("butler/threads")) return { value: { items: [] }, etag: '"t"' };
+    return { value: { ...poll, items: [
+      { ...planned, goal: { ...planned.goal, current_step: 12, plan_length: 5, active_plan_index: 1 } },
+      { ...unplanned, goal: { ...unplanned.goal, current_step: 12, plan_length: 0, active_plan_index: null } },
+    ] }, etag: '"s"' };
+  });
+  mount();
+  const board = screen.getByRole("region", { name: "Status board" });
+  expect(await within(board).findByText(/^Goal 2\/5 · running/)).toBeVisible();
+  expect(within(board).getByText(/^Goal · running/)).toBeVisible();
+});
+
 it("groups goal chats by project into Active, Idle and a collapsed Completed", async () => {
   mount();
   const board = screen.getByRole("region", { name: "Status board" });

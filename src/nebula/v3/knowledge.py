@@ -39,7 +39,14 @@ import httpx
 from pypdf import PdfReader
 
 from .artifacts import ArtifactIntegrityError, ArtifactStore
-from .domain import Artifact, Engagement, KnowledgeSource, LibraryItem, utc_now
+from .domain import (
+    Artifact,
+    Engagement,
+    KnowledgeSource,
+    LibraryItem,
+    Observation,
+    utc_now,
+)
 from .async_utils import finish_cleanup
 from .database import RuntimeIndexStateRow, database_unavailable
 from .knowledge_index import (
@@ -68,6 +75,9 @@ MAX_RENDER_RESOURCE_BYTES = 50 * 1024 * 1024
 MAX_RENDER_TOTAL_BYTES = 50 * 1024 * 1024
 RENDER_SETTLE_MILLISECONDS = 1_500
 GLOBAL_LIBRARY_ARTIFACT_OWNER = "global-library"
+# The knowledge source of a 2.x import, and the observations holding its documents.
+LEGACY_CHROMA = "legacy_chroma"
+LEGACY_KNOWLEDGE_DOCUMENT = "legacy_knowledge_document"
 
 
 class KnowledgeIngestionError(ValueError):
@@ -803,8 +813,12 @@ async def ingest_document(
 
     (await store.get(Engagement, engagement_id))
     clean_name = safe_filename(filename)
-    extracted = extract_document(data, filename=clean_name, media_type=media_type)
-    stored = artifact_store.put_bytes_with_status(
+    # Reading a long document takes seconds; Core answers other requests meanwhile.
+    extracted = await asyncio.to_thread(
+        extract_document, data, filename=clean_name, media_type=media_type
+    )
+    stored = await asyncio.to_thread(
+        artifact_store.put_bytes_with_status,
         data,
         engagement_id=engagement_id,
         filename=clean_name,
@@ -823,7 +837,8 @@ async def ingest_document(
         status="indexing" if knowledge_index is not None else "ready",
         citation=citation or clean_name,
     )
-    chunks = build_chunks(
+    chunks = await asyncio.to_thread(
+        build_chunks,
         extracted,
         source_id=source.id,
         artifact_id=stored.artifact.id,
@@ -832,7 +847,8 @@ async def ingest_document(
         update={
             "document_count": len(chunks),
             "metadata": {
-                **_index_metadata(
+                **await asyncio.to_thread(
+                    _index_metadata,
                     stored.artifact,
                     chunks=chunks if knowledge_index is None else None,
                     index_chunks=chunks,
@@ -1317,6 +1333,136 @@ def _saved_document(
     )
 
 
+def _imported_documents(
+    documents: list[str], *, source_id: str, artifact_id: str
+) -> tuple[ExtractedDocument, list[dict[str, Any]]]:
+    extracted = ExtractedDocument(
+        source_type=LEGACY_CHROMA,
+        media_type="application/vnd.sqlite3",
+        sections=tuple(
+            ExtractedSection(text=text, location=f"document {number}")
+            for number, text in enumerate(documents, start=1)
+            if text.strip()
+        ),
+    )
+    return extracted, build_chunks(
+        extracted, source_id=source_id, artifact_id=artifact_id
+    )
+
+
+def imported_knowledge(
+    documents: list[str], *, source_id: str, artifact: Artifact
+) -> tuple[int, dict[str, Any]]:
+    """The chunk count and inline index of a 2.x knowledge import."""
+
+    if not any(text.strip() for text in documents):
+        return 0, {}
+    _, chunks = _imported_documents(
+        documents, source_id=source_id, artifact_id=artifact.id
+    )
+    return len(chunks), _index_metadata(
+        artifact, chunks=chunks, indexed_at=utc_now().isoformat()
+    )
+
+
+async def saved_document(
+    store: NebulaStore,
+    artifact_store: ArtifactStore,
+    artifact: Artifact,
+    record: KnowledgeSource | LibraryItem,
+) -> tuple[ExtractedDocument, list[dict[str, Any]]]:
+    """Read a saved document again.
+
+    A 2.x import keeps its documents as observations; its artifact is a
+    database file, which is not a document.
+    """
+
+    if isinstance(record, KnowledgeSource) and record.source_type == LEGACY_CHROMA:
+        documents = [
+            observation.body
+            for observation in await store.find_entities(
+                Observation,
+                {"observation_type": LEGACY_KNOWLEDGE_DOCUMENT},
+                engagement_id=record.engagement_id,
+            )
+        ]
+        return await asyncio.to_thread(
+            _imported_documents,
+            documents,
+            source_id=record.id,
+            artifact_id=artifact.id,
+        )
+    return await asyncio.to_thread(_saved_document, artifact_store, artifact, record)
+
+
+async def index_imported_knowledge(
+    store: NebulaStore,
+    artifact_store: ArtifactStore,
+    knowledge_index: KnowledgeIndex | None,
+) -> int:
+    """Make 2.x knowledge that was imported without an index searchable.
+
+    Runs once per source, as Core starts and before interrupted indexes are
+    resumed: with a ready index the source joins those and is indexed in the
+    background, otherwise it gets inline chunks.
+    """
+
+    indexed = knowledge_index is not None and knowledge_index.status.state == "ready"
+    prepared = 0
+    async for source in store.iter_readable_entities(
+        KnowledgeSource, {"source_type": LEGACY_CHROMA, "status": "ready"}
+    ):
+        inline = "chunks" in source.metadata
+        if (
+            "index_backend" in source.metadata
+            or not source.document_count
+            or not source.artifact_id
+            or (inline and not indexed)
+        ):
+            continue
+        try:
+            if indexed:
+                # The background index reads the documents again.
+                metadata = {k: v for k, v in source.metadata.items() if k != "chunks"}
+                changes: dict[str, Any] = {"status": "indexing", "metadata": metadata}
+            else:
+                artifact = await store.get(Artifact, source.artifact_id)
+                _, chunks = await saved_document(
+                    store, artifact_store, artifact, source
+                )
+                changes = {
+                    "document_count": len(chunks),
+                    "metadata": {
+                        **source.metadata,
+                        **_index_metadata(
+                            artifact, chunks=chunks, indexed_at=utc_now().isoformat()
+                        ),
+                    },
+                }
+            await store.update(
+                KnowledgeSource, source.id, changes, expected_revision=source.revision
+            )
+        except (ConflictError, NotFoundError, InvalidDocumentError):
+            # diagnostic-expected: the source or its documents changed meanwhile
+            # or are gone; there is nothing to index for it.
+            continue
+        except Exception as exc:
+            if database_unavailable(exc):
+                raise
+            # A damaged source must keep neither Core nor the others from working.
+            record_caught_exception(
+                "knowledge",
+                "knowledge.imported_source.not_indexed",
+                "Knowledge imported from Nebula 2.x could not be indexed; it stays "
+                "out of search until the next start or a reindex.",
+                exc,
+                stage="startup",
+            )
+            continue
+        prepared += 1
+    return prepared
+
+
 async def reindex_document(
     *,
     store: NebulaStore,
@@ -1343,10 +1489,11 @@ async def reindex_document(
         raise ArtifactIntegrityError(
             "knowledge artifact ownership does not match source"
         )
-    extracted, chunks = _saved_document(artifact_store, artifact, source)
+    extracted, chunks = await saved_document(store, artifact_store, artifact, source)
     metadata = _with_resumes(source.metadata, None)
     metadata.update(
-        _index_metadata(
+        await asyncio.to_thread(
+            _index_metadata,
             artifact,
             chunks=chunks if knowledge_index is None else None,
             index_chunks=chunks,
@@ -1402,8 +1549,12 @@ async def ingest_library_item(
     """Persist a reusable document or script and add it to the global index."""
 
     clean_name = safe_filename(filename)
-    extracted = extract_document(data, filename=clean_name, media_type=media_type)
-    stored = artifact_store.put_bytes_with_status(
+    # Reading a long document takes seconds; Core answers other requests meanwhile.
+    extracted = await asyncio.to_thread(
+        extract_document, data, filename=clean_name, media_type=media_type
+    )
+    stored = await asyncio.to_thread(
+        artifact_store.put_bytes_with_status,
         data,
         engagement_id=GLOBAL_LIBRARY_ARTIFACT_OWNER,
         filename=clean_name,
@@ -1421,7 +1572,8 @@ async def ingest_library_item(
         status="indexing" if knowledge_index is not None else "ready",
         citation=f"Library: {clean_name}",
     )
-    chunks = build_chunks(
+    chunks = await asyncio.to_thread(
+        build_chunks,
         extracted,
         source_id=item.id,
         artifact_id=stored.artifact.id,
@@ -1429,7 +1581,8 @@ async def ingest_library_item(
     item = item.model_copy(
         update={
             "document_count": len(chunks),
-            "metadata": _index_metadata(
+            "metadata": await asyncio.to_thread(
+                _index_metadata,
                 stored.artifact,
                 chunks=chunks if knowledge_index is None else None,
                 index_chunks=chunks,
@@ -1474,10 +1627,11 @@ async def reindex_library_item(
     artifact = await store.get(Artifact, item.artifact_id)
     if artifact.engagement_id != GLOBAL_LIBRARY_ARTIFACT_OWNER:
         raise ArtifactIntegrityError("Library artifact ownership does not match item")
-    extracted, chunks = _saved_document(artifact_store, artifact, item)
+    extracted, chunks = await saved_document(store, artifact_store, artifact, item)
     metadata = _with_resumes(item.metadata, None)
     metadata.update(
-        _index_metadata(
+        await asyncio.to_thread(
+            _index_metadata,
             artifact,
             chunks=chunks if knowledge_index is None else None,
             index_chunks=chunks,
@@ -1671,6 +1825,12 @@ def _validate_json_lines(text: str) -> None:
             ) from exc
 
 
+_HTML_BLOCKS = {
+    *("p", "div", "li", "tr", "table", "caption"),
+    *("h1", "h2", "h3", "h4", "h5", "h6"),
+}
+
+
 class _VisibleHTMLParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -1681,25 +1841,16 @@ class _VisibleHTMLParser(HTMLParser):
         del attrs
         if tag in {"script", "style", "template", "noscript"}:
             self._ignored_depth += 1
-        elif not self._ignored_depth and tag in {
-            "br",
-            "p",
-            "div",
-            "li",
-            "tr",
-            "h1",
-            "h2",
-            "h3",
-            "h4",
-            "h5",
-            "h6",
-        }:
-            self.parts.append("\n")
+        elif not self._ignored_depth:
+            if tag in {"br", "dt"} or tag in _HTML_BLOCKS:
+                self.parts.append("\n")
+            elif tag in {"td", "th", "dd"}:
+                self.parts.append("\t")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"script", "style", "template", "noscript"}:
             self._ignored_depth = max(0, self._ignored_depth - 1)
-        elif not self._ignored_depth and tag in {"p", "div", "li", "tr"}:
+        elif not self._ignored_depth and tag in _HTML_BLOCKS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -1793,6 +1944,9 @@ def _extract_xlsx(data: bytes) -> tuple[ExtractedSection, ...]:
                 part = posixpath.normpath(target.lstrip("/"))
                 if not part.startswith("xl/"):
                     part = posixpath.normpath(f"xl/{part}")
+                if part.startswith(("xl/chartsheets/", "xl/dialogsheets/")):
+                    # A sheet that is only a chart or a form has no cells.
+                    continue
                 if not part.startswith("xl/worksheets/"):
                     raise InvalidDocumentError("spreadsheet worksheet path is invalid")
                 sheet_xml = _safe_archive_xml(archive, part)
@@ -1883,8 +2037,21 @@ def _extract_docx(data: bytes) -> tuple[ExtractedSection, ...]:
 
     paragraphs: list[str] = []
     namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    breaks = {
+        f"{namespace}tab": "\t",
+        f"{namespace}ptab": "\t",
+        f"{namespace}br": "\n",
+        f"{namespace}cr": "\n",
+        f"{namespace}noBreakHyphen": "-",
+    }
     for paragraph in root.iter(f"{namespace}p"):
-        text = "".join(node.text or "" for node in paragraph.iter(f"{namespace}t"))
+        # Only a run's own children: ``w:tab`` also defines a paragraph's tab stops.
+        text = "".join(
+            node.text or "" if node.tag == f"{namespace}t" else breaks[node.tag]
+            for run in paragraph.iter(f"{namespace}r")
+            for node in run
+            if node.tag == f"{namespace}t" or node.tag in breaks
+        )
         if text.strip():
             paragraphs.append(text)
     return (ExtractedSection(text="\n\n".join(paragraphs)),)

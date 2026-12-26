@@ -28,6 +28,7 @@ from .project_reads import active_control_assistant_session, defer_message_reaso
 from .chat_work_stage import WorkStageNote, project_work_stage_notes
 from .report_cpu_executor import ReportCpuExecutor
 from .diagnostic_requests import DiagnosticsSettingsRequest, BrowserDiagnosticBatch
+from .diagnostic_requests import save_diagnostics_settings
 from .diagnostic_requests import BrowserDiagnosticEvent as BrowserDiagnosticEvent
 from .diagnostic_requests import (
     BrowserDiagnosticStackFrame as BrowserDiagnosticStackFrame,
@@ -352,6 +353,7 @@ from .credentials import (
 from .runtime_usage import HarnessQuotaRead, RuntimeUsageResponse, RuntimeUsageService
 from .interrupted_indexes import InterruptedIndexes
 from .integration_settings import (
+    require_expected_engines,
     SearchRuntimeObservation,
     TypeSafeKeyRequest,
     TypeSafeIntegrationStatus,
@@ -513,6 +515,7 @@ from .knowledge import (
     ingest_library_item,
     knowledge_summary,
     library_item_summary,
+    index_imported_knowledge,
     migrate_inline_knowledge_indexes,
     reindex_document,
     reindex_library_item,
@@ -2687,6 +2690,7 @@ def create_execution_kernel(
                         retryable=True,
                         exception=exc,
                     )
+            await index_imported_knowledge(store, artifact_store, knowledge_index)
             await start_component(
                 "knowledge",
                 "interrupted-indexes",
@@ -4141,7 +4145,7 @@ def create_execution_kernel(
             status_code=exc.status_code,
             detail=exc.detail,
             code=exc.code,
-            retryable=exc.status_code >= 500,
+            retryable=exc.retryable,
             headers={"Cache-Control": "private, no-store"},
         )
 
@@ -4336,10 +4340,7 @@ def create_execution_kernel(
         request: DiagnosticsSettingsRequest,
     ) -> dict[str, Any]:
         manager = require_diagnostic_manager()
-        settings = manager.update_settings(
-            request.model_dump(mode="json", by_alias=True)
-        )
-        return settings.as_dict()
+        return save_diagnostics_settings(manager, request).as_dict()
 
     @app.get(
         f"{API_PREFIX}/diagnostics/files",
@@ -6090,11 +6091,22 @@ def create_execution_kernel(
                 code=exc.code,
                 detail=exc.detail,
                 exception=exc,
-                retryable=exc.status_code >= 500,
+                retryable=exc.retryable,
                 expected=exc.status_code < 500,
                 request_id=request_id,
                 session_id=session_id,
             )
+            if exc.status_code != 404 and not service.has_session(session_id):
+                # The container did not start and its terminal is gone, so a
+                # retry can only find nothing. Tell the view why on an
+                # accepted socket, for the reason given above.
+                await websocket.accept(subprotocol=terminal_protocol)
+                await websocket.send_json(frame)
+                await websocket.send_json(
+                    {"type": "exit", "exit_code": None, "outcome": "failed"}
+                )
+                await websocket.close(code=4503)
+                return
             if exc.status_code == 404:
                 close_code = 4404
             elif exc.code == "terminal_attached":
@@ -9279,6 +9291,7 @@ def create_execution_kernel(
         runtime = require_search_runtime()
         if len(set(request.engines)) != len(request.engines):
             raise HTTPException(status_code=422, detail="search engines must be unique")
+        await require_expected_engines(store, request)
         await runtime.record(engines=request.engines)
         # The engine list lives in the mounted settings file, so a running
         # runtime keeps the old list until it is recreated.
@@ -9531,9 +9544,22 @@ def create_execution_kernel(
         dependencies=[Depends(require_auth)],
     )
     async def read_notebook(
-        engagement_id: str, path: str = Query(min_length=1, max_length=4096)
-    ) -> dict[str, Any]:
-        return await notebook_service.read(engagement_id, path)
+        engagement_id: str,
+        request: Request,
+        response: Response,
+        path: str = Query(min_length=1, max_length=4096),
+    ) -> Any:
+        # An open notebook polls this file of up to 20 MB. The page names the
+        # revision it shows, and an unchanged file is not parsed or sent again.
+        if request.headers.get("if-none-match"):
+            revision = await notebook_service.current_revision(engagement_id, path)
+            if revision is not None:
+                etag = revision_etag("notebook", revision)
+                if etag_matches(request, etag):
+                    return not_modified(etag)
+        notebook = await notebook_service.read(engagement_id, path)
+        etag = revision_etag("notebook", notebook["revision"])
+        return conditional(request, response, etag) or notebook
 
     @app.put(
         f"{API_PREFIX}/engagements/{{engagement_id}}/notebooks/cell",

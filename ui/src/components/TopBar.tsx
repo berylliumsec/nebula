@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { isProjectRuntimeUnavailable } from "../api/projectRuntime";
 import { sameJson, startVisiblePoll } from "../api/visiblePoll";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { navigationItemForPath } from "../navigation";
@@ -101,6 +102,8 @@ export function TopBar({
         } catch (caught) {
           if (!signal.aborted) {
             setPublicIp(undefined);
+            // diagnostic-expected: an idle project, or one without a running terminal, has no address to read.
+            if (isProjectRuntimeUnavailable(caught) || (caught as {code?: string}).code === "public_ip_unavailable") return;
             void logCaughtDiagnostic(
               "interface.container_terminal.public_ip_load_failed",
               "The terminal container public IP could not be refreshed.",

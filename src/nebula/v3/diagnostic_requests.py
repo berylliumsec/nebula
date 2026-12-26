@@ -1,11 +1,14 @@
 """Bounded browser diagnostics inputs shared by host and embedded APIs."""
 
+from threading import Lock
 from typing import Any, Literal
+from fastapi import HTTPException
 from pydantic import Field
+from .diagnostics import DiagnosticSettings, DiagnosticManager
 from .domain import NebulaModel
 
 
-class DiagnosticsSettingsRequest(NebulaModel):
+class DiagnosticsSettingsValue(NebulaModel):
     schema_: Literal["nebula.diagnostics-settings/v1"] = Field(
         default="nebula.diagnostics-settings/v1", alias="schema"
     )
@@ -14,6 +17,35 @@ class DiagnosticsSettingsRequest(NebulaModel):
         str, Literal["debug", "info", "warning", "error", "critical"]
     ] = Field(default_factory=dict, max_length=64)
     sensitive_detail_capture: bool = False
+
+
+class DiagnosticsSettingsRequest(DiagnosticsSettingsValue):
+    # The settings this change was made to; without them it always applies.
+    expected: DiagnosticsSettingsValue | None = None
+
+
+_saving = Lock()
+
+
+def save_diagnostics_settings(
+    manager: DiagnosticManager, request: DiagnosticsSettingsRequest
+) -> DiagnosticSettings:
+    """Save the settings unless they changed since the caller read them."""
+
+    with _saving:
+        if request.expected is not None and manager.settings != (
+            DiagnosticSettings.from_mapping(
+                request.expected.model_dump(mode="json", by_alias=True)
+            )
+        ):
+            raise HTTPException(
+                409,
+                "The diagnostics settings changed in another window. "
+                "Check the current settings and save again.",
+            )
+        return manager.update_settings(
+            request.model_dump(mode="json", by_alias=True, exclude={"expected"})
+        )
 
 
 class BrowserDiagnosticStackFrame(NebulaModel):

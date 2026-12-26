@@ -1547,6 +1547,72 @@ def _core_will_resume(turn: ChatTurn, goal: ChatGoal | None) -> bool:
     )
 
 
+def core_resumes_turn(turn: ChatTurn, goal: ChatGoal | None) -> bool:
+    """Whether a recovery pass still resumes ``turn``, now or after a hold.
+
+    Until it has, the turn's chat is busy: nothing else may take its place or
+    treat the interruption as its end. Mirrors ``_resume_stopped_turn_once``.
+    """
+
+    from .mission_delegation import core_still_resumes
+
+    if (
+        turn.backend != ChatBackend.PROVIDER
+        or turn.request_snapshot.get(OPERATOR_RECOVERY_STOP)
+        or not (core_still_resumes(turn) or recoverable_after_core_restart(turn))
+    ):
+        return False
+    if goal is None:
+        return True
+    if goal.metadata.get(OPERATOR_RECOVERY_PAUSE):
+        return False
+    if goal.status == ChatGoalStatus.RUNNING:
+        return bool(
+            turn.request_snapshot["recovery"].get("automatic_retry_pending")
+        ) and (
+            goal.time_budget_seconds is None
+            or goal.elapsed_seconds < goal.time_budget_seconds
+        )
+    return (
+        goal.status == ChatGoalStatus.PAUSED
+        and _unresumed_goal_turn_reason(goal) is None
+    )
+
+
+def core_is_resuming_goal(turn: ChatTurn, goal: ChatGoal) -> bool:
+    """Whether Core is about to resume this paused goal with its own turn."""
+
+    return core_resumes_turn(turn, goal) or _paused_for_unstarted_resume(turn, goal)
+
+
+def recovery_attempt_failed(turn: ChatTurn) -> bool:
+    """Whether a recovery pass already tried to resume this turn and could not.
+
+    Every later pass tries again, but nothing says that one will succeed.
+    """
+
+    recovery = turn.request_snapshot.get("recovery")
+    return isinstance(recovery, dict) and bool(recovery.get("auto_resume_failed_at"))
+
+
+def _pause_outlives_interruption(turn: ChatTurn, goal: ChatGoal) -> bool:
+    """Whether a goal was paused by a decision that a stop must not undo.
+
+    The operator, or the parent goal, paused it while its response ran on.
+    Resuming that response would resume the goal too. A project hold's own
+    pause ends with the hold, whose release lets recovery go on.
+    """
+
+    return (
+        goal.status == ChatGoalStatus.PAUSED
+        and (
+            goal.metadata.get(HOLD_MARKER) is None
+            or bool(goal.metadata.get(OPERATOR_RECOVERY_PAUSE))
+        )
+        and not _paused_for_unstarted_resume(turn, goal)
+    )
+
+
 def _paused_for_unstarted_resume(turn: ChatTurn, goal: ChatGoal) -> bool:
     """Whether only an earlier interruption of this turn still pauses its goal.
 
@@ -4070,6 +4136,7 @@ class ChatService:
 
         self.runtime_switcher = RuntimeSwitchService(self)
         store.runtime_switch_service = self.runtime_switcher
+        store.provider_response_stopper = self.stop_provider_turn
         self.goal_dispatcher: MaybeAsync[[str, str], str | None] | None = None
 
         self.plans = ChatPlanService(store)
@@ -4291,6 +4358,7 @@ class ChatService:
                     exc,
                     stage="startup-recovery",
                 )
+        await self._release_parked_claims()
         async for goal in self.store.iter_readable_entities(
             ChatGoal, {"status": ChatGoalStatus.RUNNING.value}
         ):
@@ -4305,10 +4373,14 @@ class ChatService:
                     stage="startup-recovery",
                 )
         await self._close_unowned_turns()
-        await self.subagents.reconcile_after_restart(preserve_graceful=True)
         # Before the restore, so no turn that already ended is restored.
         await self._settle_ended_admissions()
-        (await self._restore_queued_turns())
+        # The subagents' pass can start a parked turn. The previous Core's
+        # admissions are read before it: reading them later would take that
+        # turn's own running admission for an abandoned one.
+        queued = await self.provider_scheduler.recover()
+        await self.subagents.reconcile_after_restart(preserve_graceful=True)
+        (await self._restore_queued_turns(queued))
         (await self.reconcile_waiting_callbacks())
 
     async def restore_handoff_participants(self) -> None:
@@ -4357,6 +4429,14 @@ class ChatService:
         """Pause a running goal whose worker or turn the previous Core held."""
 
         pending = await self.pending_turn(goal.session_id)
+        if (
+            pending is not None
+            and pending.backend == ChatBackend.HARNESS
+            and pending.id == goal.execution_claim_id
+        ):
+            # The harness runtime starts next. It settles this response and
+            # keeps its goal running, which a pause here would prevent.
+            return
         interrupted_recovery = (
             pending
             if pending is not None
@@ -4364,7 +4444,15 @@ class ChatService:
             and pending.request_snapshot.get("recovery", {}).get("required")
             else None
         )
-        if goal.execution_claim_id is None and interrupted_recovery is None:
+        if goal.execution_claim_id is None and (
+            interrupted_recovery is None
+            # The goal waits for this response of the chat, not of its own,
+            # and continues once Core has resumed and finished it.
+            or (
+                interrupted_recovery.goal_id is None
+                and core_resumes_turn(interrupted_recovery, None)
+            )
+        ):
             return
         paused_at = utc_now()
         (
@@ -4389,6 +4477,73 @@ class ChatService:
                 expected_revision=goal.revision,
             )
         )
+
+    async def _release_parked_claims(self) -> None:
+        """Release what a killed Core still held on turns that only wait.
+
+        A turn is saved as waiting before its claim is released. Nothing else
+        frees a claim left in between: every later resume, and the stall
+        watchdog, takes the turn for one that is being worked on.
+        """
+
+        from .chat_goals import ChatGoalService, active_time_changes
+
+        released = {
+            "execution_owner_id": None,
+            "execution_claim_id": None,
+            "execution_claimed_at": None,
+        }
+        async for turn in self.store.iter_readable_entities(
+            ChatTurn,
+            {
+                "status": [
+                    ChatTurnStatus.WAITING_APPROVAL.value,
+                    ChatTurnStatus.WAITING_CALLBACK.value,
+                ]
+            },
+        ):
+            if (
+                turn.backend != ChatBackend.PROVIDER
+                or turn.execution_claim_id is None
+                or self.has_active_provider_turn(turn.id)
+            ):
+                continue
+            try:
+                goal = (
+                    await self.store.get(ChatGoal, turn.goal_id)
+                    if turn.goal_id
+                    else None
+                )
+                working = await ChatGoalService(self.store).has_working_subagents(
+                    turn.session_id
+                )
+                async with self.store.transaction() as transaction:
+                    await transaction.update(
+                        ChatTurn, turn.id, released, expected_revision=turn.revision
+                    )
+                    if (
+                        goal is not None
+                        and goal.execution_claim_id == turn.execution_claim_id
+                    ):
+                        await transaction.update(
+                            ChatGoal,
+                            goal.id,
+                            {
+                                **released,
+                                **active_time_changes(
+                                    goal, working=working, now=utc_now()
+                                ),
+                            },
+                            expected_revision=goal.revision,
+                        )
+            except Exception as exc:
+                record_caught_exception(
+                    "chat",
+                    "chat.restart_recovery.parked_claim_failed",
+                    "A waiting response the previous Core still held could not be released.",
+                    exc,
+                    stage="startup-recovery",
+                )
 
     async def _close_unowned_turns(self) -> None:
         """Close each saved turn the previous Core never admitted.
@@ -4462,7 +4617,7 @@ class ChatService:
                 stage="provider-queue-recovery",
             )
 
-    async def _restore_queued_turns(self) -> None:
+    async def _restore_queued_turns(self, queued: Sequence[str] | None = None) -> None:
         """Start again what the previous Core accepted but never admitted.
 
         A queued row is a new turn, or a parked one resumed after its approval
@@ -4470,7 +4625,9 @@ class ChatService:
         or the other turns restoring.
         """
 
-        for turn_id in await self.provider_scheduler.recover():
+        if queued is None:
+            queued = await self.provider_scheduler.recover()
+        for turn_id in queued:
             try:
                 try:
                     turn = await self.store.get(ChatTurn, turn_id)
@@ -4499,6 +4656,8 @@ class ChatService:
                     turn.status not in restorable_states
                     or self.has_active_provider_turn(turn_id)
                 ):
+                    continue
+                if await self._stop_turn_of_cancelled_goal(turn):
                     continue
                 try:
                     prepared = await self.prepare_resume(turn_id)
@@ -4572,6 +4731,8 @@ class ChatService:
                 continue
             materialized: ChatTurn | None = None
             try:
+                if await self._stop_turn_of_cancelled_goal(latest):
+                    continue
                 # Prepared first: while the turn cannot resume (its provider is
                 # disabled, say) it stays waiting and the next pass retries it.
                 # A routing turn nobody drives is found by no later pass.
@@ -5463,11 +5624,16 @@ class ChatService:
             {
                 **current_recovery,
                 "auto_resume_attempted_at": None,
+                "auto_resume_failed_at": utc_now().isoformat(),
                 "automatic_retry_pending": True,
             }
             if isinstance(current_recovery, dict)
             else current_recovery
         )
+        goal = (
+            await self.store.get(ChatGoal, current.goal_id) if current.goal_id else None
+        )
+        paused = goal is not None and bool(goal.metadata.get(OPERATOR_RECOVERY_PAUSE))
         return await self.store.update(
             ChatTurn,
             current.id,
@@ -5480,7 +5646,11 @@ class ChatService:
                         if cause is not None
                         else ""
                     )
-                    + "; Core will retry on the next recovery pass."
+                    + (
+                        ". Its goal is paused; resume the goal to continue."
+                        if paused
+                        else "; Core will retry on the next recovery pass."
+                    )
                 ),
                 "request_snapshot": {
                     **current.request_snapshot,
@@ -6038,17 +6208,20 @@ class ChatService:
         # the operator (and an unmatched callback, which its caller marks).
         goal = (await self.store.get(ChatGoal, turn.goal_id)) if turn.goal_id else None
         runtime_stop = cause.startswith(PROJECT_RUNTIME_STOPPED)
-        preserve_hold = (
-            runtime_stop
-            and goal is not None
-            and goal.status != ChatGoalStatus.RUNNING
-            and not _paused_for_unstarted_resume(turn, goal)
+        preserve_hold = goal is not None and (
+            _pause_outlives_interruption(turn, goal)
+            or (
+                runtime_stop
+                and goal.status not in {ChatGoalStatus.RUNNING, ChatGoalStatus.PAUSED}
+            )
         )
+        if preserve_hold:
+            detail = (
+                f"{cause} before this response completed. The existing goal hold "
+                "is preserved; review the interrupted response before resuming."
+            )
         detail = detail or (
-            f"{cause} before this response completed. The existing goal hold "
-            "is preserved; review the interrupted response before resuming."
-            if preserve_hold
-            else f"{cause} while an effect outcome was unknown. Core will carry the "
+            f"{cause} while an effect outcome was unknown. Core will carry the "
             "uncertainty forward and resume automatically without replaying the effect."
             if unknown or unknown_hooks
             else (
@@ -6065,11 +6238,11 @@ class ChatService:
             **turn.request_snapshot,
             "recovery": {
                 "required": True,
-                "cause": recovery_cause
+                "cause": "runtime_loss"
+                if preserve_hold
+                else recovery_cause
                 or (
-                    "runtime_loss"
-                    if preserve_hold
-                    else PROJECT_RUNTIME_STOP_CAUSE
+                    PROJECT_RUNTIME_STOP_CAUSE
                     if runtime_stop
                     else "core_shutdown"
                     if cause == "Core stopped"
@@ -6239,6 +6412,8 @@ class ChatService:
             raise ChatHistoryConflict(
                 f"chat turn cannot start from {latest.status.value}"
             )
+        if goal is not None and goal.status == ChatGoalStatus.CANCELLED:
+            raise ChatHistoryConflict("chat goal was cancelled")
         claim_id = str(uuid4())
         claimed_at = utc_now()
         if goal is not None and goal.execution_claim_id is not None:
@@ -6513,6 +6688,8 @@ class ChatService:
                 parked = await self.store.get(ChatTurn, turn_id)
                 if await is_held(self.store, parked.engagement_id, parked.session_id):
                     # Parked turns stay parked while the project or chat is held.
+                    continue
+                if await self._stop_turn_of_cancelled_goal(parked):
                     continue
                 try:
                     prepared = await self.prepare_resume(turn_id)
@@ -6977,6 +7154,22 @@ class ChatService:
         self._approval_resume_tasks.add(task)
         task.add_done_callback(self._approval_resume_tasks.discard)
 
+    async def _stop_turn_of_cancelled_goal(self, turn: ChatTurn) -> bool:
+        """Stop a parked turn whose goal was cancelled; True if it was.
+
+        The cancel stops it itself, but only after the goal is saved: Core can
+        end, or a decision or command result can arrive, in between. The turn
+        must not run its tool or take another step then.
+        """
+
+        if not turn.goal_id:
+            return False
+        goal = await self.store.get(ChatGoal, turn.goal_id)
+        if goal.status != ChatGoalStatus.CANCELLED:
+            return False
+        await self.stop_provider_turn(turn.id)
+        return True
+
     async def resume_decided_approval(self, turn_id: str, approval_id: str) -> bool:
         """Start a turn parked on this approval once it is decided; True if started.
 
@@ -7001,6 +7194,8 @@ class ChatService:
                 return False
             if await is_held(self.store, turn.engagement_id, turn.session_id):
                 # The decision stays recorded; a pass after release resumes it.
+                return False
+            if await self._stop_turn_of_cancelled_goal(turn):
                 return False
             try:
                 prepared = await self.prepare_resume(turn.id)
@@ -8020,6 +8215,7 @@ class ChatService:
                         await self._pause_running_session_goal(
                             turn.session_id,
                             pause_reason,
+                            stopped=stopped,
                         )
                     )
                     if refusal is not None:
@@ -17521,6 +17717,8 @@ class ChatService:
             return None
         if self.has_active_provider_turn(turn.id):
             return turn.id
+        if await self._stop_turn_of_cancelled_goal(turn):
+            return None
         prepared = await self.prepare_resume(turn.id)
         return await self.start_provider_turn(prepared)
 
@@ -19119,9 +19317,17 @@ class ChatService:
             )
 
     async def _pause_running_session_goal(
-        self, session_id: str, reason: str, *, expected_revision: int | None = None
+        self,
+        session_id: str,
+        reason: str,
+        *,
+        expected_revision: int | None = None,
+        stopped: bool = False,
     ) -> ChatGoal | None:
         """Pause the conversation goal whenever its active response settles early.
+
+        ``stopped`` says that the operator stopped the response, which pauses
+        the goals below this one too.
 
         The session lookup deliberately covers a goal created after the turn
         began, when the immutable turn record cannot contain that goal's id.
@@ -19146,8 +19352,9 @@ class ChatService:
                     GoalWrite(
                         expected_revision=goal.revision,
                         action="pause",
-                        reason=reason,
+                        reason=goal.pause_reason(reason),
                     ),
+                    automatic=not stopped,
                 )
             except (
                 ConflictError
@@ -19178,6 +19385,7 @@ class ChatService:
                 await self._pause_running_session_goal(
                     turn.session_id,
                     "Response stopped by the operator. Resume the goal when ready.",
+                    stopped=True,
                 )
             )
             return turn
@@ -19292,6 +19500,7 @@ class ChatService:
             await self._pause_running_session_goal(
                 turn.session_id,
                 "Response stopped by the operator. Resume the goal when ready.",
+                stopped=True,
             )
         )
         return cancelled

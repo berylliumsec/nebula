@@ -1937,6 +1937,7 @@ class ButlerRecoveryAgent:
                     action="pause",
                     reason=reason[:2000],
                 ),
+                automatic=True,
             )
         except Exception as exc:
             record_caught_exception(
