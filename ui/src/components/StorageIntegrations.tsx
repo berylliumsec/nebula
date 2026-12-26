@@ -4,12 +4,14 @@ import { Copy, Database, LoaderCircle, RefreshCw } from "lucide-react";
 import type { HarnessProfile, StorageSource } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { useWorkspace } from "../state/WorkspaceContext";
+import { useConfirmation } from "./DialogSystem";
 import "../storage.css";
 
 type IssuedToken = { token: string; webhook_url: string; source: StorageSource };
 
 export function StorageIntegrations() {
   const { api, engagements, providers, previewMode } = useWorkspace();
+  const confirm = useConfirmation();
   const [sources, setSources] = useState<StorageSource[]>([]);
   const [sourcesLoaded, setSourcesLoaded] = useState(false);
   const [harnesses, setHarnesses] = useState<HarnessProfile[]>([]);
@@ -142,7 +144,8 @@ export function StorageIntegrations() {
     finally { setBusy(false); }
   };
   const revoke = async (source: StorageSource) => {
-    if (!api || !window.confirm(`Revoke ${source.name}'s token and disable its reports?`)) return;
+    // Nebula's own dialog: the iPhone app's web view has no browser one.
+    if (!api || !await confirm({ title: "Revoke source token?", message: `Revoke ${source.name}'s token and disable its reports?`, confirmLabel: "Revoke token", tone: "danger" })) return;
     setBusy(true); setError("");
     try { await api.revokeStorageSource(source); dismissToken(source.id); await refresh(); setMessage(`${source.name} was revoked.`); }
     catch (caught) {

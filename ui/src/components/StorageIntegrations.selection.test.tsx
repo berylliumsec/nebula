@@ -38,6 +38,7 @@ vi.mock("../api/runtime", async (original) => ({ ...(await original<object>()), 
 
 const { StorageIntegrations } = await import("./StorageIntegrations");
 const { WorkbenchDraftProvider, useWorkbenchDrafts } = await import("../state/WorkbenchDraftContext");
+const { DialogProvider } = await import("./DialogSystem");
 
 function DraftProbe() {
   const { assistantDrafts, noteDraft } = useWorkbenchDrafts();
@@ -46,7 +47,7 @@ function DraftProbe() {
 
 async function issueToken() {
   render(<MemoryRouter initialEntries={["/settings#storage-integration-settings"]}><WorkbenchDraftProvider>
-    <StorageIntegrations /><DraftProbe />
+    <DialogProvider><StorageIntegrations /><DraftProbe /></DialogProvider>
   </WorkbenchDraftProvider></MemoryRouter>);
   await userEvent.type(await screen.findByLabelText("Source name"), "NAS");
   await waitFor(() => expect(screen.getByRole("button", { name: /Add disabled source/ })).toBeEnabled());
