@@ -16570,6 +16570,8 @@ class HarnessRuntimeService:
             terminal_diagnostic: dict[str, Any] | None = None
             coalesced: AsyncGenerator[HarnessEvent, None] | None = None
             undelivered = _UndeliveredDelta()
+            # The mode this turn asks for, until the vendor answered about it.
+            vendor_mode: str | None = None
             try:
                 turn_options: dict[str, Any] = {}
                 if isinstance(turn.metadata.get("harness_mode"), str):
@@ -16606,10 +16608,8 @@ class HarnessRuntimeService:
                 if isinstance(
                     connection, (CodexAppServerConnection, GrokAcpConnection)
                 ):
-                    session = await self._track_vendor_mode(
-                        session, turn_options.get("mode")
-                    )
                     connection.leave_mode = bool(session.metadata.get("vendor_mode"))
+                    vendor_mode = turn_options.get("mode")
                 command = (
                     _chat_harness_command(turn)
                     if isinstance(
@@ -16690,6 +16690,10 @@ class HarnessRuntimeService:
                             if event.type == "completed"
                             else event.payload.get("local_command") is not True
                         )
+                    if vendor_mode and context_sent:
+                        # The vendor accepted the prompt, and the mode with it.
+                        await self._track_vendor_mode(session, vendor_mode)
+                        vendor_mode = None
                     if (
                         context_sent
                         and not context_delivered
@@ -16980,6 +16984,8 @@ class HarnessRuntimeService:
                 await self._interrupt_connection(
                     session.id, connection, stage="turn-cancel"
                 )
+                # Stopped before an answer, so the vendor may keep the mode.
+                await self._track_vendor_mode(session, vendor_mode)
                 latest_cancelled = await self.store.get(HarnessTurn, turn.id)
                 if latest_cancelled.status != HarnessTurnStatus.CANCELLED:
                     (
@@ -17024,6 +17030,12 @@ class HarnessRuntimeService:
                         await self._discard_connection(
                             session.id, connection, reason="interrupt_failed"
                         )
+                if isinstance(exc, HarnessTransportError) and not isinstance(
+                    exc, HarnessProviderError
+                ):
+                    # No answer came, so the vendor may keep the mode; one it
+                    # rejected is not kept, and later turns must not leave it.
+                    await self._track_vendor_mode(session, vendor_mode)
                 error = _safe_error(exc)
                 reason = reason_code_for(
                     exc,
@@ -17996,6 +18008,61 @@ class HarnessRuntimeService:
         )
         return await self.store.get(HarnessTurn, turn.id)
 
+    async def _retry_runtime_choices(
+        self, original: HarnessTurn, profile_id: str
+    ) -> tuple[str | None, HarnessSkillInvocation | None, list[str]]:
+        """The mode and skill a retry keeps on ``profile_id``, and what it drops.
+
+        The chat may have moved to another account or harness since. A skill
+        there is the same one at that account's path. Plan mode is never
+        dropped: without it the retry could change files the operator asked
+        only to plan for.
+        """
+
+        profile = await self.store.get(HarnessProfile, profile_id)
+        left_out: list[str] = []
+        mode = original.metadata.get("harness_mode") or None
+        planning = mode in {"plan", "planning"}
+        if mode and (
+            mode not in profile.capabilities.modes
+            or (planning and not profile.capabilities.planning_mode)
+        ):
+            if planning:
+                raise HarnessConfigurationError(
+                    f"This message ran in Plan mode, which {profile.name} does not "
+                    "offer. A retry without it could change files, so nothing was "
+                    "started. Switch the chat to a runtime with Plan mode and retry, "
+                    "or send the message again to run it without Plan mode."
+                )
+            if mode != "default":
+                left_out.append(f"{profile.name} does not offer the mode {mode!r}.")
+            mode = None
+        skill: HarnessSkillInvocation | None = None
+        if original.metadata.get("harness_skill"):
+            wanted = HarnessSkillInvocation.model_validate(
+                original.metadata["harness_skill"]
+            )
+            named = {
+                item.path
+                for item in await self.refresh_available_skills(
+                    engagement_id=original.engagement_id,
+                    profile_id=profile_id,
+                    force_reload=False,
+                )
+                if item.name == wanted.name
+            }
+            if wanted.path in named:
+                skill = wanted
+            elif len(named) == 1:
+                skill = wanted.model_copy(update={"path": named.pop()})
+            else:
+                left_out.append(
+                    f"{profile.name} has "
+                    + ("more than one" if named else "no")
+                    + f" skill named {wanted.name!r}, so it was not used."
+                )
+        return mode, skill, left_out
+
     async def retry_turn(
         self, turn_id: str, *, actor_id: str = "system"
     ) -> HarnessTurn:
@@ -18065,6 +18132,9 @@ class HarnessRuntimeService:
                 if saved["backend"] == ChatBackend.HARNESS.value:
                     retry_profile_id = saved["profile_id"]
                     retry_model = saved["model"]
+            retry_mode, retry_skill, left_out = await self._retry_runtime_choices(
+                original, retry_profile_id
+            )
             attachments: list[dict[str, Any]] = next(
                 (
                     message.metadata.get("context_attachments") or []
@@ -18143,14 +18213,8 @@ class HarnessRuntimeService:
                 ssh_environment_ids=ssh_selection,
                 control_assistant=chat.metadata.get("control_assistant") is True,
                 planning_enabled=True if blocked_plan is not None else None,
-                harness_mode=original.metadata.get("harness_mode"),
-                harness_skill=(
-                    HarnessSkillInvocation.model_validate(
-                        original.metadata["harness_skill"]
-                    )
-                    if original.metadata.get("harness_skill")
-                    else None
-                ),
+                harness_mode=retry_mode,
+                harness_skill=retry_skill,
                 max_tool_calls=original_chat_turn.max_tool_calls,
                 max_artifact_queries=original_chat_turn.max_artifact_queries,
                 context_attachments=attachments,
@@ -18172,6 +18236,22 @@ class HarnessRuntimeService:
                 },
                 expected_revision=replacement.revision,
             )
+            if left_out:
+                await self._persist_activity(
+                    replacement,
+                    await self.store.get(
+                        HarnessSession, replacement.harness_session_id
+                    ),
+                    HarnessEvent(
+                        type="notice",
+                        origin=replacement.origin,
+                        harness_session_id=replacement.harness_session_id,
+                        harness_turn_id=replacement.id,
+                        title="Retried without an earlier choice",
+                        summary=_bounded(" ".join(left_out), limit=1_000),
+                        payload={"severity": "warning"},
+                    ),
+                )
             (await self.start_chat_turn(replacement.id))
             return replacement
 

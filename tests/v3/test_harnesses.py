@@ -99,7 +99,9 @@ from nebula.v3.harnesses import (
     AdapterOpenRequest,
     CodexAppServerAdapter,
     HarnessAdapter,
+    GrokAcpConnection,
     HarnessConfigurationError,
+    HarnessProviderError,
     HarnessConnection,
     HarnessEvent,
     HarnessError,
@@ -131,6 +133,7 @@ from nebula.v3.runtime_platform import (
 from nebula.v3.storage import ConflictError, NebulaStore
 from nebula.v3.tool_results import ToolOutputService
 from nebula.v3.tools import ToolExecutionResult, ToolSpec
+from tests.v3.test_harness_adapters import FixtureGrokRpc
 
 
 class FakeConnection(HarnessConnection):
@@ -4875,6 +4878,196 @@ async def test_linked_retry_keeps_mode_skill_context_and_limits(tmp_path, monkey
     retried_owner = await store.get(ChatTurn, retried.chat_turn_id)
     assert retried_owner.max_tool_calls == 3
     assert retried_owner.max_artifact_queries == 2
+    await runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("catalog", "mode", "expected"),
+    [
+        (["/a/review", "/b/review"], "plan", "/a/review"),
+        (["/b/review"], "plan", "/b/review"),
+        (["/b/review", "/c/review"], None, None),
+        ([], "default", None),
+        ([], "plan", "refused"),
+    ],
+)
+async def test_retry_on_another_account_keeps_what_that_account_offers(
+    tmp_path, monkeypatch, catalog, mode, expected
+):
+    store, engagement, profile, _, _, runtime = await _runtime(tmp_path)
+    profile = await store.update(
+        HarnessProfile,
+        profile.id,
+        {
+            "capabilities": profile.capabilities.model_copy(
+                update={
+                    "modes": ["default", "plan"],
+                    "planning_mode": True,
+                    "skill_invocation": True,
+                }
+            ),
+            "native_capabilities": HarnessNativeCapabilities(skills=True),
+        },
+        expected_revision=profile.revision,
+    )
+    plans = mode == "plan" and expected != "refused"
+    await store.create(
+        HarnessProfile(
+            id="harness-b",
+            name="Second account",
+            kind=profile.kind,
+            executable="/bin/true",
+            default_model="test-model",
+            privacy=profile.privacy,
+            capabilities=profile.capabilities.model_copy(
+                update={
+                    "modes": ["default", "plan"] if plans else [],
+                    "planning_mode": plans,
+                }
+            ),
+            native_capabilities=profile.native_capabilities,
+        )
+    )
+
+    async def skills(*, profile_id, **_):
+        paths = catalog if profile_id == "harness-b" else ["/a/review"]
+        return [SimpleNamespace(name="review", path=path) for path in paths]
+
+    async def drive(_):
+        pass
+
+    monkeypatch.setattr(runtime, "available_skills", skills)
+    monkeypatch.setattr(runtime, "_drive_chat_turn", drive)
+    chat, owner, turn = await runtime.prepare_chat(
+        engagement_id=engagement.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Explain this",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+        harness_mode=mode,
+        harness_skill=HarnessSkillInvocation(name="review", path="/a/review"),
+    )
+    for kind, item, status in (
+        (HarnessTurn, turn, HarnessTurnStatus.FAILED),
+        (ChatTurn, owner, ChatTurnStatus.FAILED),
+    ):
+        await store.update(
+            kind, item.id, {"status": status}, expected_revision=item.revision
+        )
+    first = await store.get(HarnessSession, turn.harness_session_id)
+    second = await store.create(
+        HarnessSession(
+            engagement_id=engagement.id,
+            harness_profile_id="harness-b",
+            model=first.model,
+            metadata=first.metadata,
+        )
+    )
+    chat = await store.get(ChatSession, chat.id)
+    await store.update(
+        ChatSession,
+        chat.id,
+        {"harness_profile_id": "harness-b", "harness_session_id": second.id},
+        expected_revision=chat.revision,
+    )
+
+    if expected == "refused":
+        with pytest.raises(HarnessConfigurationError, match="Second account"):
+            await runtime.retry_turn(turn.id)
+        assert await store.count(HarnessTurn) == 1
+        await runtime.shutdown()
+        return
+    replacement = await runtime.retry_turn(turn.id)
+    await runtime._chat_turn_tasks[replacement.id]
+    retried = await store.get(HarnessTurn, replacement.id)
+    assert retried.metadata.get("harness_mode") == ("plan" if plans else None)
+    assert (retried.metadata.get("harness_skill") or {}).get("path") == expected
+    activity = await runtime.activity_events(retried.id)
+    notices = [item.summary for item in activity.events if item.type == "notice"]
+    assert len(notices) == (expected is None)
+    assert all("'review'" in item for item in notices)
+    await runtime.shutdown()
+
+
+@pytest.mark.parametrize("answer", ["accepted", "rejected", "stopped"])
+async def test_vendor_mode_is_remembered_only_when_the_vendor_may_keep_it(
+    tmp_path, answer
+):
+    store, engagement, profile, _, adapter, runtime = await _runtime(tmp_path)
+    await store.update(
+        HarnessProfile,
+        profile.id,
+        {
+            "kind": HarnessKind.GROK_ACP,
+            "capabilities": profile.capabilities.model_copy(
+                update={"modes": ["default", "plan"], "planning_mode": True}
+            ),
+        },
+        expected_revision=profile.revision,
+    )
+    asked = asyncio.Event()
+
+    class Rpc(FixtureGrokRpc):
+        connection_state = "connected"
+
+        async def request(self, method, params):
+            if method == "session/set_mode":
+                asked.set()
+                if answer == "stopped" and params["modeId"] == "plan":
+                    await asyncio.Event().wait()
+                if answer == "rejected":
+                    raise HarnessProviderError(
+                        "Grok ACP", {"code": -32601, "message": "method not found"}
+                    )
+            return await super().request(method, params)
+
+    rpc = Rpc()
+
+    async def open_grok(request):
+        return GrokAcpConnection(
+            rpc,
+            external_session_id="grok-session",
+            permission_handler=request.permission_handler,
+        )
+
+    adapter.kind = HarnessKind.GROK_ACP
+    adapter.open = open_grok
+    chat_id = None
+
+    async def send(mode):
+        nonlocal chat_id
+        chat, _, turn = await runtime.prepare_chat(
+            engagement_id=engagement.id,
+            profile_id=profile.id,
+            model=None,
+            prompt="Look",
+            chat_session_id=chat_id,
+            harness_session_id=None,
+            mcp_server_ids=[],
+            harness_mode=mode,
+        )
+        chat_id = chat.id
+        await runtime.start_chat_turn(turn.id)
+        if mode and answer == "stopped":
+            await asyncio.wait_for(asked.wait(), 10)
+            await runtime.cancel_turn(turn.id, reason="Stopped")
+        if task := runtime._chat_turn_tasks.get(turn.id):
+            await asyncio.wait([task], timeout=10)
+        return await store.get(HarnessTurn, turn.id)
+
+    planned = await send("plan")
+    saved = await store.get(HarnessSession, planned.harness_session_id)
+    assert saved.metadata.get("vendor_mode") == (
+        None if answer == "rejected" else "plan"
+    )
+    plain = await send(None)
+    assert plain.status == HarnessTurnStatus.COMPLETE, plain.error
+    modes = [
+        params["modeId"] for name, params in rpc.calls if name == "session/set_mode"
+    ]
+    assert modes[-1:] == ([] if answer == "rejected" else ["default"])
     await runtime.shutdown()
 
 
