@@ -23,6 +23,7 @@ from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3 import automation_runtime, tool_results, workspace_provenance
 from nebula.v3.automation_runtime import (
+    AutomationRuntimeUnavailable,
     AutomationRuntimeManager,
     AutomationPolicyDenied,
     CommandApprovalRequired,
@@ -3533,6 +3534,16 @@ async def test_a_session_that_lost_its_network_is_replaced_for_network_commands(
     first.backend.network_lost = True
     # A local command keeps the container and what runs in it.
     assert await manager._get_or_create_session(**owner) is first
+    # Work still running there is named, never ended without a word.
+    done = asyncio.get_running_loop().create_future()
+    first.processes["p"] = SimpleNamespace(
+        execution=SimpleNamespace(command="john hashes", process_id="p"),
+        final_task=done,
+    )
+    with pytest.raises(AutomationRuntimeUnavailable, match="john hashes.*process p"):
+        await manager._get_or_create_session(**owner, needs_network=True)
+    assert manager._sessions[first.entity.id] is first
+    first.processes.clear()
     second = await manager._get_or_create_session(**owner, needs_network=True)
     assert second is not first
     assert first.entity.status == "closed"

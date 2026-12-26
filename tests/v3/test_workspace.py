@@ -162,6 +162,53 @@ async def test_workspace_discovers_manifest_and_test_tasks_without_following_lin
     assert response.json()["engagement_id"] == engagement.id
 
 
+async def test_a_very_long_test_path_does_not_hide_the_other_tasks(tmp_path):
+    _, _, platform, service, engagement, _ = await _services(tmp_path)
+    workspace = platform.workspace_for(engagement.id)
+    folder = workspace.joinpath(*(name * 90 for name in "abcd"))
+    folder.mkdir(parents=True)
+    (folder / "test_deep.py").write_text("")
+    (workspace / "Makefile").write_text("build:\n\ttrue\n")
+    tasks = {task.label: task for task in (await service.tasks(engagement.id)).tasks}
+    assert "make: build" in tasks
+    (label,) = [item for item in tasks if item.endswith("/test_deep.py")]
+    assert len(label) == 300
+    assert "a" * 90 in tasks[label].command
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can open every folder")
+async def test_source_control_lists_changes_beside_an_unreadable_folder(tmp_path):
+    _, _, platform, service, engagement, _ = await _services(tmp_path)
+    workspace = platform.workspace_for(engagement.id)
+
+    def git(*arguments):
+        subprocess.run(
+            ["git", "-c", "user.name=x", "-c", "user.email=x@example.test", *arguments],
+            cwd=workspace,
+            check=True,
+            capture_output=True,
+        )
+
+    (workspace / "app.py").write_text("1\n")
+    git("init", "-q")
+    git("add", "app.py")
+    git("commit", "-qm", "synthetic")
+    (workspace / "app.py").write_text("2\n")
+    closed = workspace / "loot"
+    closed.mkdir(mode=0o000)
+    try:
+        status = await service.source_control_status(engagement.id)
+    finally:
+        closed.chmod(0o700)
+    assert "app.py" in [item.path for item in status.files]
+    assert status.truncated is False
+
+    # What git says about a failure is still shown.
+    failed = await workspace_module._run_git("git", workspace, "rev-parse", "nope^")
+    assert failed.returncode != 0
+    assert b"fatal" in failed.output
+
+
 async def test_workspace_normalizes_vscode_tasks_into_reviewed_commands(tmp_path):
     _store, _artifacts, platform, workspace, engagement, client = await _services(
         tmp_path
@@ -737,20 +784,20 @@ async def test_workspace_file_actions_reject_fifo_without_blocking(tmp_path):
     def timeout(_signum, _frame):
         raise TimeoutError("workspace file action blocked on a FIFO")
 
-    def reject_within_deadline(action):
+    async def reject_within_deadline(action):
         previous_handler = signal.signal(signal.SIGALRM, timeout)
         previous_timer = signal.setitimer(signal.ITIMER_REAL, 2.0)
         try:
             with pytest.raises(ExecutionServiceError) as error:
-                action()
+                await action()
             assert error.value.status_code == 422
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous_handler)
             signal.setitimer(signal.ITIMER_REAL, *previous_timer)
 
-    reject_within_deadline(lambda: workspace.download(engagement.id, "pipe"))
-    reject_within_deadline(
+    await reject_within_deadline(lambda: workspace.download(engagement.id, "pipe"))
+    await reject_within_deadline(
         lambda: workspace.rename(
             engagement.id,
             WorkspaceRenameRequest(
@@ -758,7 +805,7 @@ async def test_workspace_file_actions_reject_fifo_without_blocking(tmp_path):
             ),
         )
     )
-    reject_within_deadline(
+    await reject_within_deadline(
         lambda: workspace.delete(engagement.id, "pipe", expected_sha256="a" * 64)
     )
     assert pipe.exists()

@@ -336,7 +336,9 @@ async def test_two_profiles_run_concurrently_with_their_own_folders(
     await connection.close()
     env = _Client.opened[0].options.kwargs["env"]
     assert "CLAUDE_CONFIG_DIR" not in env
-    assert env == _previous_scrubbed_claude_environment()
+    assert env == _previous_scrubbed_claude_environment(
+        harness_module._claude_compaction_environment()
+    )
     assert "CLAUDE_CONFIG_DIR" not in os.environ
 
     # Concurrent login-status reads see their own folders as well.
