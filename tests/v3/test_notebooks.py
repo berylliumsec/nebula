@@ -26,6 +26,7 @@ from nebula.v3.mcp import McpProbeError, McpProbeService, resolve_mcp_profiles
 from nebula.v3.notebook_mcp import NotebookMcpTools
 from nebula.v3.notebooks import (
     NotebookConflict,
+    NotebookRuntimeUnavailable,
     NotebookDocumentStore,
     NotebookPermissionRequired,
     NotebookService,
@@ -582,6 +583,37 @@ async def test_changed_settings_keep_the_container_of_a_running_notebook(tmp_pat
     with pytest.raises(Restarted):
         await notebooks._worker_command(project.id, policy)
     assert closed == ["shared"]
+
+
+async def test_an_environment_whose_build_was_cut_short_is_built_again(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("NEBULA_NOTEBOOK_RUNTIME_DIR", raising=False)
+    _store, project, notebooks = await _project(tmp_path)
+    builds = []
+
+    async def build(command, timeout=120):
+        builds.append(command)
+        environment = Path(command[-1])
+        (environment / "bin").mkdir(parents=True, exist_ok=True)
+        (environment / "bin" / "python").touch()
+        # What Python leaves behind when it is stopped while installing pip.
+        setting = "false" if len(builds) == 1 else "true"
+        (environment / "pyvenv.cfg").write_text(
+            f"home = /usr/bin\ninclude-system-site-packages = {setting}\n"
+        )
+        if len(builds) == 1:
+            raise NotebookRuntimeUnavailable("stopped")
+
+    monkeypatch.setattr(notebooks, "_capture", build)
+    with pytest.raises(NotebookRuntimeUnavailable, match="stopped"):
+        await notebooks._host_environment(project.id)
+    python, _worker, _uv = await notebooks._host_environment(project.id)
+    assert len(builds) == 2
+    assert "--clear" not in builds[1]
+    # A finished environment is left alone.
+    assert (await notebooks._host_environment(project.id))[0] == python
+    assert len(builds) == 2
 
 
 async def test_queued_interrupt_during_kernel_start_remains_interrupted(tmp_path):

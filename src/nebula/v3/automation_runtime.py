@@ -2156,7 +2156,11 @@ class AutomationRuntimeManager:
                 **(extra_env or {}),
                 **{environment_name(name): value for name, value in saved.items()},
             }
+        directory: Path | None = None
         try:
+            # Before the start: a process without its output folder would run
+            # with nothing to time it out or stop it.
+            directory = create_capture_directory(self.capture_root, process_id)
             backend = await managed.backend.run(
                 process_id, command, request.cwd, extra_env=extra_env
             )
@@ -2179,12 +2183,13 @@ class AutomationRuntimeManager:
                         expected_revision=execution.revision,
                     )
                 finally:
+                    if directory is not None:
+                        shutil.rmtree(directory, ignore_errors=True)
                     if isinstance(managed.backend, ManagedHostRuntimeSession):
                         await managed.backend.release(process_id)
 
             await finish_cleanup(record_unstarted())
             raise
-        directory = create_capture_directory(self.capture_root, process_id)
         process = _ManagedProcess(
             execution=execution,
             backend=backend,

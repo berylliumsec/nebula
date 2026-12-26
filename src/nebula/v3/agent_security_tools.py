@@ -1032,7 +1032,11 @@ class SecurityToolsRuntime:
                     )
                     for link in parser.links[:1_000]:
                         # Anchors point into a page already listed without one.
-                        target = urldefrag(urljoin(url, link)).url
+                        try:
+                            target = urldefrag(urljoin(url, link)).url
+                        except ValueError:
+                            # diagnostic-expected: a page may hold a malformed link.
+                            continue
                         if target in visited or any(
                             queued == target for queued, _ in frontier
                         ):
