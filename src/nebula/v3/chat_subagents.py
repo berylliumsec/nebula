@@ -419,6 +419,13 @@ PARENT_IDLE_NOTE = (
     "assumption in your report. Your question was posted to its conversation."
 )
 GOAL_BUDGET_SUBAGENT_NOTE = "Token budget exhausted by subagent work."
+# How each reason Core saves with a token budget pause begins. An operator's or
+# Butler's own reason for a pause can mention the budget too.
+_GOAL_BUDGET_PAUSES = (
+    "Token budget exhausted ",
+    "Goal token budget is exhausted.",
+    "Goal token budget cannot fit ",
+)
 GOAL_BUDGET_STOP_NOTE = (
     "The goal's token budget ran out, so this subagent was stopped. Raise the "
     "budget and resume the goal to continue."
@@ -5310,7 +5317,7 @@ class SubagentService:
             if (
                 goal.status == ChatGoalStatus.PAUSED
                 and goal.token_budget is not None
-                and "token budget" in (goal.blocked_reason or "").lower()
+                and (goal.blocked_reason or "").startswith(_GOAL_BUDGET_PAUSES)
             ):
                 owed.append(record)
         # Each failure is recorded and leaves the others to stop.

@@ -697,6 +697,54 @@ async def test_a_fenced_example_of_a_tool_call_is_an_answer(example, tools):
     assert shown + answer.held_tail(text) == text
 
 
+def _indented(text: str, lead: str) -> str:
+    return "".join(lead + line for line in text.splitlines(True))
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda body: "1. Example:\n\n"
+        + _indented(f"```xml\n{body}\n```", "    ")
+        + "\n\n2. Then it waits.",
+        lambda body: _indented(f"```xml\n{body}\n```", "> ") + "\n\nThen it waits.",
+        lambda body: "- ```xml\n"
+        + _indented(f"{body}\n```", "  ")
+        + "\n\nThen it waits.",
+        lambda body: f"Example:\n```xml\n{body}```\n\nThen it waits.",
+        lambda body: f"Example: ```xml\n{body}\n```\n\nThen it waits.",
+        lambda body: f"````md\n```xml\n{body}\n```\n````\n\nThen it waits.",
+    ],
+    ids=["list", "quote", "bullet", "close-after-tag", "same-line", "nested"],
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"<{COMMAND_WIRE}>\n<command>rm -r build</command>\n</{COMMAND_WIRE}>",
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Oslo"}}\n</tool_call>',
+    ],
+    ids=["offered-element", "not-offered"],
+)
+async def test_an_example_in_any_code_block_layout_is_an_answer(layout, body):
+    text = layout(body)
+    response, _ = await _reply(DEEPSEEK, [text], streamed=False, tools=[COMMAND_TOOL])
+
+    assert response.tool_calls == []
+    assert _operator_answer_text(response.text) == text
+    answer = _StreamedAnswer()
+    shown = "".join(answer.push(piece) for piece in _pieces(text, 3))
+    assert shown + answer.held_tail(text) == text
+
+
+async def test_an_example_on_one_line_is_an_answer():
+    example = '<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>'
+    text = f"A call looks like ```{example}``` in the reply."
+    response, _ = await _reply(DEEPSEEK, [text], streamed=False, tools=[COMMAND_TOOL])
+
+    assert response.tool_calls == []
+    assert _operator_answer_text(response.text) == text
+
+
 @pytest.mark.parametrize(
     "body",
     [

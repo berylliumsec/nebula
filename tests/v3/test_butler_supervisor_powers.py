@@ -23,6 +23,7 @@ from nebula.v3.tools import GuidedToolError, ToolSpec
 
 from tests.v3.async_test_support import anyio_backend as anyio_backend
 
+from nebula.v3 import butler_host_ops
 from nebula.v3.butler_host_ops import ButlerHostOps
 from nebula.v3.butler_independent_review import (
     REVIEW_KEY,
@@ -386,6 +387,41 @@ async def test_cancelled_shell_stops_its_command_and_is_audited(tmp_path: Path) 
     assert entry["outcome"] == "cancelled" and entry["stdout_bytes"] == len("begun\n")
     await asyncio.sleep(2.2)
     assert not finished.exists()
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_command_core_may_not_signal_is_audited(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pid_file = tmp_path / "pid"
+    call = asyncio.create_task(
+        _ops(tmp_path).shell(
+            {
+                "host": "core",
+                "command": f"echo $$ > {pid_file}.new; mv {pid_file}.new {pid_file}; "
+                "exec sleep 30",
+                "reason": "cancel test",
+            }
+        )
+    )
+    while not pid_file.exists():
+        await asyncio.sleep(0.02)
+
+    def refused(*_args) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(butler_host_ops, "_KILL_GRACE_SECONDS", 0.1)
+    try:
+        # What the kernel answers for the root-owned group of a sudo command.
+        with monkeypatch.context() as kernel:
+            kernel.setattr(butler_host_ops.os, "killpg", refused)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+        [entry] = _audit(tmp_path)
+        assert entry["outcome"] == "cancelled" and entry["left_running"] is True
+    finally:
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.anyio

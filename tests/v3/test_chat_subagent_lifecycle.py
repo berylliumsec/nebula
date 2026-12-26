@@ -1322,8 +1322,17 @@ async def test_startup_leaves_the_subagents_of_a_goal_the_operator_paused(
         store, session, status=ChatTurnStatus.COMPLETE, goal_id=goal.id
     )
     record = await _child(store, session, parent)
-    await goals.write(
+    paused = await goals.write(
         session.id, GoalWrite(expected_revision=goal.revision, action="pause")
+    )
+    await store.update(
+        ChatGoal,
+        goal.id,
+        {
+            "blocked_reason": "Half the token budget is used; let the running "
+            "subagents finish first."
+        },
+        expected_revision=paused.revision,
     )
 
     await chat.subagents.finish_goal_budget_stops()

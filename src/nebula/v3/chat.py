@@ -2586,11 +2586,12 @@ class _StreamedAnswer:
             return ""
         pending = self._held + delta
         # Some frames start only at the start of a line and outside a code
-        # fence, so the line already shown and whether a fence is open are
-        # read with the pending text.
-        context = self.shown[self.shown.rfind("\n") + 1 :]
-        if open_code_fence(self.shown):
-            context = "```\n" + context
+        # fence, so the line already shown and a fence open before it are read
+        # with the pending text.
+        line_start = self.shown.rfind("\n") + 1
+        context = self.shown[line_start:]
+        if fence := open_code_fence(self.shown[:line_start]):
+            context = f"{fence}\n{context}"
         start = tool_frame_start(context + pending, streaming=True)
         if start is not None:
             self._stopped = True
