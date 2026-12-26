@@ -5,6 +5,9 @@ import {getHostCpuBudget, saveHostCpuBudget, HOST_CPU_BUDGET_CHANGED, type HostC
 import {logCaughtDiagnostic} from "../diagnostics/logger";
 import {announceSettingsSaved} from "./SettingsSaveFeedback";
 
+const WORKERS_UNKNOWN = "Could not check background workers. Trying again.";
+const REFRESH_FAILED = "Could not refresh this host's CPU budget. Reload to retry.";
+
 export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClient; previewMode?: boolean}) {
   const [saved, setSaved] = useState<HostCpuBudget>();
   const [automatic, setAutomatic] = useState(true);
@@ -67,6 +70,7 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
     const current = generation.current;
     const refresh = () => void getHostCpuBudget(api).then(value => {
       if (current !== generation.current) return;
+      setError(shown => shown === REFRESH_FAILED ? undefined : shown);
       if (dirty && (value.host_id !== saved.host_id || value.revision !== saved.revision)) {
         setConflict(true);
         setError("The host CPU budget changed elsewhere. Reload before saving your draft.");
@@ -78,7 +82,7 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
     }).catch(caught => {
       if (current !== generation.current) return;
       void logCaughtDiagnostic("interface.host_cpu.refresh_failed", "The host CPU budget could not be refreshed.", caught, "settings");
-      setError("Could not refresh this host's CPU budget. Reload to retry.");
+      setError(shown => shown ?? REFRESH_FAILED);
     });
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
@@ -97,6 +101,7 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
           setConflict(true); setError("The host CPU budget changed elsewhere. Reload before saving your draft.");
           return;
         }
+        setError(shown => shown === WORKERS_UNKNOWN ? undefined : shown);
         setSaved(value);
         if (value.apply_state === "pending" || (managed && value.enabled)) {
           timer = setTimeout(() => void poll(), value.apply_state === "pending" ? 500 : 1500);
@@ -104,7 +109,8 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
       } catch (caught) {
         if (controller.signal.aborted || current !== generation.current) return;
         void logCaughtDiagnostic("interface.host_cpu.poll_failed", "Background worker status could not be refreshed.", caught, "settings");
-        setError("Could not check background workers. Reload to retry.");
+        setError(shown => shown ?? WORKERS_UNKNOWN);
+        timer = setTimeout(() => void poll(), 1500);
       }
     };
     timer = setTimeout(() => void poll(), 250);

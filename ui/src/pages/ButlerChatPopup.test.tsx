@@ -54,4 +54,23 @@ describe("Butler mode chat popup", () => {
     expect(await screen.findByText("Hello")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Open in workbench/ })).not.toBeInTheDocument();
   });
+
+  it("keeps earlier messages and reads the last answer when the chat's turn ends", async () => {
+    let latest = Array.from({ length: 60 }, (_, index) => message(index + 100, "user", `Message ${index + 100}`));
+    const api = { listChatMessages: vi.fn(async (_id: string, _signal?: AbortSignal, options?: { beforeMessageId?: string }) => (options?.beforeMessageId ? [message(1, "user", "The very first question")] : latest)) } as unknown as ApiClient;
+    const user = userEvent.setup();
+    const popup = (live: boolean, sessionId = "chat-1") => <ButlerChatPopup api={api} sessionId={sessionId} title="Simulation" live={live} onClose={vi.fn()} />;
+    const view = render(popup(true));
+    await user.click(await screen.findByRole("button", { name: "Show earlier messages" }));
+    expect(await screen.findByText("The very first question")).toBeInTheDocument();
+    latest = [...latest.slice(1), message(160, "assistant", "The final answer")];
+    view.rerender(popup(false));
+    expect(await screen.findByText("The final answer")).toBeInTheDocument();
+    expect(screen.getByText("The very first question")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show earlier messages" })).not.toBeInTheDocument();
+
+    view.rerender(popup(false, "chat-2"));
+    expect(screen.queryByText("The very first question")).not.toBeInTheDocument();
+    expect(await screen.findByText("The final answer")).toBeInTheDocument();
+  });
 });

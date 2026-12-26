@@ -49,6 +49,8 @@ export function HostCommandSettings({api, previewMode = false, projects = []}: {
   const [view, setView] = useState<HostCommandView>();
   const [draft, setDraft] = useState<string>("");
   const [error, setError] = useState<string>();
+  // Kept apart from `error`, so the next good read clears only this one.
+  const [readError, setReadError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState<string>();
@@ -66,6 +68,7 @@ export function HostCommandSettings({api, previewMode = false, projects = []}: {
       const next = await getHostCommands(api, {signal});
       if (signal?.aborted) return;
       if (!isHostCommandView(next)) throw new Error("Core returned an unreadable Host command queue.");
+      setReadError(undefined);
       setNow(Date.now());
       if (dirtyRef.current && revisionRef.current !== undefined && next.settings.revision !== revisionRef.current) {
         setConflict(true); setError("Host command settings changed elsewhere. Reload before saving your change.");
@@ -77,7 +80,7 @@ export function HostCommandSettings({api, previewMode = false, projects = []}: {
     } catch (caught) {
       if (signal?.aborted) return;
       void logCaughtDiagnostic("interface.host_commands.load_failed", "Host commands could not be read.", caught, "settings");
-      setError(errorText(caught, "Host commands could not be read. Reload to check Core state."));
+      setReadError(errorText(caught, "Host commands could not be read. Reload to check Core state."));
     }
   }, [api, previewMode]);
 
@@ -140,9 +143,10 @@ export function HostCommandSettings({api, previewMode = false, projects = []}: {
     <h3 id="host-command-title">Host commands</h3>
     <p>Commands from every project share one queue. Each running command holds its memory limit until it and anything it started exit.</p>
     {previewMode && <p>Connect to Core to see and limit Host commands.</p>}
+    {readError && <p role="alert">{readError}</p>}
     {error && <p role="alert">{error}{conflict && <> <button className="button quiet" type="button" onClick={reload}>Reload</button></>}</p>}
     {notice && <p role="status">{notice}</p>}
-    {!view && !error && !previewMode && api && <p role="status">Loading Host commands…</p>}
+    {!view && !readError && !previewMode && api && <p role="status">Loading Host commands…</p>}
     {view && <>
       <form className={styles.form} onSubmit={event => void save(event)}>
         <label htmlFor={limitId}>Running at once</label>

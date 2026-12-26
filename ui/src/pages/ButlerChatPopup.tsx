@@ -59,6 +59,10 @@ export function ButlerChatPopup({ api, sessionId, title, live, onClose, onOpenFu
     setMessages(undefined);
     setOlder({ loading: false, done: false });
     followLatest.current = true;
+  }, [readLatest]);
+
+  // A turn that starts or ends changes only how often the chat is read.
+  useEffect(() => {
     const controller = new AbortController();
     let first = true;
     startVisiblePoll({

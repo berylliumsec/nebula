@@ -4,13 +4,41 @@ import { butlerResourceKey, getButlerOverview, type ButlerOverview } from "../ap
 import { logCaughtDiagnostic } from "../diagnostics";
 import { isProjectRuntimeUnavailable, readWhenProjectReady } from "../api/projectRuntime";
 
+type OverviewList = "watch" | "incident" | "action" | "recovery" | "resource";
+
 type OverviewState = {
   projectId: string;
   overview?: ButlerOverview;
   loading: boolean;
-  loadingMore?: "watch" | "incident" | "action" | "recovery" | "resource";
+  loadingMore?: OverviewList;
   error?: string;
 };
+
+const NEXT_OFFSET = {
+  watch: "nextWatchOffset", incident: "nextIncidentOffset", action: "nextActionOffset", recovery: "nextRecoveryOffset", resource: "nextResourceOffset",
+} as const;
+
+function joined<T>(before: T[], next: T[], key: (item: T) => string): T[] {
+  return [...new Map([...before, ...next].map((item) => [key(item), item])).values()];
+}
+
+/** The newest snapshot, with the lists `next` read a further page of extended and the others kept. */
+function withNextPages(before: ButlerOverview, next: ButlerOverview, lists: OverviewList[]): ButlerOverview {
+  const more = (list: OverviewList) => lists.includes(list);
+  return {
+    ...next,
+    watchedGoals: more("watch") ? joined(before.watchedGoals, next.watchedGoals, (goal) => goal.goalId) : before.watchedGoals,
+    incidents: more("incident") ? joined(before.incidents, next.incidents, (incident) => incident.id) : before.incidents,
+    actions: more("action") ? joined(before.actions, next.actions, (action) => action.id) : before.actions,
+    recoveryCases: more("recovery") ? joined(before.recoveryCases, next.recoveryCases, (item) => item.id) : before.recoveryCases,
+    resources: more("resource") ? joined(before.resources, next.resources, butlerResourceKey) : before.resources,
+    nextWatchOffset: (more("watch") ? next : before).nextWatchOffset,
+    nextIncidentOffset: (more("incident") ? next : before).nextIncidentOffset,
+    nextActionOffset: (more("action") ? next : before).nextActionOffset,
+    nextRecoveryOffset: (more("recovery") ? next : before).nextRecoveryOffset,
+    nextResourceOffset: (more("resource") ? next : before).nextResourceOffset,
+  };
+}
 
 /**
  * Core owns oversight; this hook retains only the last snapshot for one project.
@@ -24,10 +52,16 @@ export function useButlerOverview(api: ApiClient | undefined, projectId: string,
   const request = useRef<AbortController | undefined>(undefined);
   // Polls leave a read that is waiting for the worker alone instead of restarting it.
   const waiting = useRef(false);
+  // Polls also leave a "Show more" read alone.
+  const readingMore = useRef(false);
+  // Further pages the operator asked for in each list; a refresh reads them again.
+  const pages = useRef<{ projectId: string; more: Partial<Record<OverviewList, number>> }>({ projectId, more: {} });
 
   const refresh = useCallback(async () => {
     request.current?.abort();
     waiting.current = false;
+    readingMore.current = false;
+    if (pages.current.projectId !== projectId) pages.current = { projectId, more: {} };
     if (!api || coreState !== "online") {
       setState((current) => ({
         projectId,
@@ -43,11 +77,19 @@ export function useButlerOverview(api: ApiClient | undefined, projectId: string,
       projectId,
       overview: current.projectId === projectId ? current.overview : undefined,
       loading: true,
+      loadingMore: current.projectId === projectId ? current.loadingMore : undefined,
     }));
     try {
-      const overview = waitForProject
+      let overview = waitForProject
         ? await readWhenProjectReady(api.projectRuntime, () => getButlerOverview(api, projectId, controller.signal), controller.signal, () => { waiting.current = true; })
         : await getButlerOverview(api, projectId, controller.signal);
+      for (let page = 1; !controller.signal.aborted; page += 1) {
+        const lists = (Object.keys(NEXT_OFFSET) as OverviewList[])
+          .filter((list) => (pages.current.more[list] ?? 0) >= page && overview[NEXT_OFFSET[list]] !== undefined);
+        if (!lists.length) break;
+        const offsets = Object.fromEntries(lists.map((list) => [list, overview[NEXT_OFFSET[list]]]));
+        overview = withNextPages(overview, await getButlerOverview(api, projectId, controller.signal, offsets), lists);
+      }
       if (!controller.signal.aborted) setState({ projectId, overview, loading: false });
     } catch (caught) {
       if (controller.signal.aborted) return;
@@ -74,7 +116,7 @@ export function useButlerOverview(api: ApiClient | undefined, projectId: string,
   }, [refresh]);
 
   useEffect(() => {
-    const resume = () => { if (document.visibilityState === "visible" && !waiting.current) void refresh(); };
+    const resume = () => { if (document.visibilityState === "visible" && !waiting.current && !readingMore.current) void refresh(); };
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("online", resume);
     return () => {
@@ -88,61 +130,38 @@ export function useButlerOverview(api: ApiClient | undefined, projectId: string,
   useEffect(() => {
     if (!api || coreState !== "online") return;
     const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible" && !waiting.current) void refresh();
+      if (document.visibilityState === "visible" && !waiting.current && !readingMore.current) void refresh();
     }, 15_000);
     return () => window.clearInterval(interval);
   }, [api, coreState, refresh]);
 
-  const loadMore = useCallback(async (kind: "watch" | "incident" | "action" | "recovery" | "resource") => {
+  const loadMore = useCallback(async (list: OverviewList) => {
     const current = state.projectId === projectId ? state.overview : undefined;
-    const offset = kind === "watch" ? current?.nextWatchOffset : kind === "incident" ? current?.nextIncidentOffset
-      : kind === "action" ? current?.nextActionOffset : kind === "recovery" ? current?.nextRecoveryOffset : current?.nextResourceOffset;
-    if (!api || coreState !== "online" || !current || offset === undefined || state.loading || state.loadingMore) return;
-    request.current?.abort();
-    waiting.current = false;
+    const offset = current?.[NEXT_OFFSET[list]];
+    if (!api || coreState !== "online" || !current || offset === undefined || state.loadingMore) return;
+    const more = pages.current.more;
+    more[list] = (more[list] ?? 0) + 1;
+    setState((previous) => ({ ...previous, loadingMore: list, error: undefined }));
+    // A refresh already under way reads the page just asked for as well.
+    if (request.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setState((previous) => ({ ...previous, loadingMore: kind, error: undefined }));
+    readingMore.current = true;
     try {
-      const next = await getButlerOverview(api, projectId, controller.signal,
-        kind === "watch" ? { watch: offset } : kind === "incident" ? { incident: offset }
-          : kind === "action" ? { action: offset } : kind === "recovery" ? { recovery: offset } : { resource: offset });
-      if (!controller.signal.aborted) setState((previous) => {
-        if (previous.projectId !== projectId || !previous.overview) return previous;
-        const before = previous.overview;
-        return { projectId, loading: false, overview: {
-          ...next,
-          watchedGoals: kind === "watch"
-            ? [...new Map([...before.watchedGoals, ...next.watchedGoals].map((goal) => [goal.goalId, goal])).values()]
-            : before.watchedGoals,
-          incidents: kind === "incident"
-            ? [...new Map([...before.incidents, ...next.incidents].map((incident) => [incident.id, incident])).values()]
-            : before.incidents,
-          actions: kind === "action"
-            ? [...new Map([...before.actions, ...next.actions].map((action) => [action.id, action])).values()]
-            : before.actions,
-          recoveryCases: kind === "recovery"
-            ? [...new Map([...before.recoveryCases, ...next.recoveryCases].map((item) => [item.id, item])).values()]
-            : before.recoveryCases,
-          resources: kind === "resource"
-            ? [...new Map([...before.resources, ...next.resources].map((resource) => [butlerResourceKey(resource), resource])).values()]
-            : before.resources,
-          nextWatchOffset: kind === "watch" ? next.nextWatchOffset : before.nextWatchOffset,
-          nextIncidentOffset: kind === "incident" ? next.nextIncidentOffset : before.nextIncidentOffset,
-          nextActionOffset: kind === "action" ? next.nextActionOffset : before.nextActionOffset,
-          nextRecoveryOffset: kind === "recovery" ? next.nextRecoveryOffset : before.nextRecoveryOffset,
-          nextResourceOffset: kind === "resource" ? next.nextResourceOffset : before.nextResourceOffset,
-        } };
-      });
+      const next = await getButlerOverview(api, projectId, controller.signal, { [list]: offset });
+      if (!controller.signal.aborted) setState((previous) => previous.projectId === projectId && previous.overview
+        ? { projectId, loading: false, overview: withNextPages(previous.overview, next, [list]) }
+        : previous);
     } catch (caught) {
       if (controller.signal.aborted) return;
+      more[list] = (more[list] ?? 1) - 1;
       void logCaughtDiagnostic("interface.butler_oversight.more_failed", "More Butler oversight records could not be loaded.", caught, "butler_oversight");
       setState((previous) => previous.projectId === projectId ? {
         ...previous, loadingMore: undefined,
         error: caught instanceof Error ? caught.message : "Could not load more oversight records.",
       } : previous);
     } finally {
-      if (request.current === controller) request.current = undefined;
+      if (request.current === controller) { request.current = undefined; readingMore.current = false; }
     }
   }, [api, projectId, coreState, state]);
 

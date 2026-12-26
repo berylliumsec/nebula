@@ -282,4 +282,39 @@ describe("TerminalCommandHistoryPanel", () => {
     expect(screen.getByText("id")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
+
+  describe("searching and paging", () => {
+    const record = (id: string) => ({ id, engagementId: "project-1", sessionId: "terminal-1", command: `command ${id}`, cwd: "/", status: "completed", exitCode: 0,
+      occurredAt: "2026-07-13T20:00:01Z", matchedTools: [], captureDecision: "not_selected", capturedOutputBytes: 0, observedOutputBytes: 0 });
+    const client = (listTerminalCommands: ReturnType<typeof vi.fn>) => ({
+      terminalCommandHistoryStatus: vi.fn().mockResolvedValue({ recordCount: 3, recordedOutputCount: 0, metadataOnlyCount: 3, capturedOutputBytes: 0 }),
+      listTerminalCommands,
+      terminalRecordingTools: vi.fn(async (engagementId: string) => ({ engagementId, inventoryStatus: "verified", defaultTools: ["hashcat", "nmap"], customTools: [], disabledTools: [], effectiveTools: ["hashcat", "nmap"], revision: 0 })),
+    }) as unknown as ApiClient;
+
+    it("keeps unsaved tool choices through a search, but not into another project", async () => {
+      const list = vi.fn(async (_project: string, search: string) => ({ records: [record(search || "all")] }));
+      const api = client(list);
+      const user = userEvent.setup();
+      const { rerender } = render(<DialogProvider><TerminalCommandHistoryPanel api={api} engagementId="project-1" /></DialogProvider>);
+      await user.click(await screen.findByRole("checkbox", { name: /nmap/ }));
+      await user.type(screen.getByRole("searchbox", { name: "Search terminal audit commands" }), "ls{Enter}");
+      expect(await screen.findByText("command ls")).toBeVisible();
+      expect(screen.getByRole("checkbox", { name: /nmap/ })).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Save tools" })).toBeEnabled();
+
+      rerender(<DialogProvider><TerminalCommandHistoryPanel api={api} engagementId="project-2" /></DialogProvider>);
+      await waitFor(() => expect(screen.getByRole("checkbox", { name: /nmap/ })).toBeChecked());
+    });
+
+    it("shows a command once when newer ones moved it into the next page", async () => {
+      const list = vi.fn(async (_project: string, _search: string, offset: number) => offset
+        ? { records: [record("2"), record("1")] } : { records: [record("3"), record("2")], nextOffset: 2 });
+      const user = userEvent.setup();
+      render(<DialogProvider><TerminalCommandHistoryPanel api={client(list)} engagementId="project-1" /></DialogProvider>);
+      await user.click(await screen.findByRole("button", { name: "Load more" }));
+      expect(await screen.findByText("command 1")).toBeVisible();
+      expect(screen.getAllByText(/^command \d$/).map((item) => item.textContent)).toEqual(["command 3", "command 2", "command 1"]);
+    });
+  });
 });

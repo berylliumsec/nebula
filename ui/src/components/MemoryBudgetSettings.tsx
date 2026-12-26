@@ -11,11 +11,21 @@ const environments: MemoryEnvironment[] = ["local", "container", "ssh", "remote"
 const message = (error: unknown) => error instanceof Error ? error.message : "Memory budgets could not be updated. Reload to check Core state.";
 const clone = <T,>(value: T): T => structuredClone(value);
 
+const REFRESH_FAILED = "Could not refresh usage. Reload to check current limits.";
+const toBytes = (text: string) => Math.round(Number(text) * GIB);
+
+/** A GiB field that keeps what was typed: whole bytes do not convert back to the same decimals. */
+function GibInput({bytes, onText, ...props}: {bytes: number | null; onText: (text: string) => void; min: number; max: number; required?: boolean; disabled?: boolean}) {
+  const [text, setText] = useState<string>();
+  const typed = text !== undefined && (bytes === null ? text === "" : toBytes(text) === bytes);
+  return <input type="number" step="any" {...props} value={typed ? text : bytes === null ? "" : bytes / GIB} onChange={event => {setText(event.target.value); onText(event.target.value);}} />;
+}
+
 function LimitsFields({name, value, onChange, maximum, swapMaximum, pressure}: {name: string; value: MemoryLimits; onChange: (limits: MemoryLimits) => void; maximum: number; swapMaximum: number; pressure: boolean}) {
   return <div className={styles.fields}>
-    <label>{name} ceiling (GiB)<input type="number" min={1 / 64} max={maximum / GIB} step="any" required value={value.max_bytes / GIB} onChange={event => onChange({...value, max_bytes: Math.round(Number(event.target.value) * GIB)})} /><small>0.016–{memoryAmount(maximum)}</small></label>
-    <label>{name} swap (GiB)<input type="number" min={0} max={swapMaximum / GIB} step="any" required value={value.swap_bytes / GIB} onChange={event => onChange({...value, swap_bytes: Math.round(Number(event.target.value) * GIB)})} /><small>0–{memoryAmount(swapMaximum)}; zero disables swap</small></label>
-    <label>{name} pressure threshold (GiB)<input type="number" min={1 / 64} max={value.max_bytes / GIB} step="any" disabled={!pressure && value.high_bytes === null} value={value.high_bytes === null ? "" : value.high_bytes / GIB} onChange={event => onChange({...value, high_bytes: event.target.value === "" ? null : Math.round(Number(event.target.value) * GIB)})} /><small>{pressure ? "Optional; must be at or below the ceiling" : "Unavailable on this runner; leave empty"}</small></label>
+    <label>{name} ceiling (GiB)<GibInput min={1 / 64} max={maximum / GIB} required bytes={value.max_bytes} onText={text => onChange({...value, max_bytes: toBytes(text)})} /><small>0.016–{memoryAmount(maximum)}</small></label>
+    <label>{name} swap (GiB)<GibInput min={0} max={swapMaximum / GIB} required bytes={value.swap_bytes} onText={text => onChange({...value, swap_bytes: toBytes(text)})} /><small>0–{memoryAmount(swapMaximum)}; zero disables swap</small></label>
+    <label>{name} pressure threshold (GiB)<GibInput min={1 / 64} max={value.max_bytes / GIB} disabled={!pressure && value.high_bytes === null} bytes={value.high_bytes} onText={text => onChange({...value, high_bytes: text === "" ? null : toBytes(text)})} /><small>{pressure ? "Optional; must be at or below the ceiling" : "Unavailable on this runner; leave empty"}</small></label>
   </div>;
 }
 
@@ -74,11 +84,12 @@ export function MemoryBudgetSettings({api, previewMode = false, projects}: {api?
       try {
         const [settings, list] = await Promise.all([getMemorySettings(api, controller.signal), getMemoryJobs(api, controller.signal)]);
         if (controller.signal.aborted || current !== generation.current) return;
+        setError(value => value === REFRESH_FAILED ? undefined : value);
         setJobs(list.items);
         setJobLimit(list.at_limit ? list.display_limit : undefined);
         if (dirty && settings.revision !== saved.revision) {setConflict(true); setError("Memory budgets changed elsewhere. Reload before saving your draft.");}
         else {setSaved(settings); if (!dirty) setPolicy(clone(settings.policy));}
-      } catch (caught) {if (!controller.signal.aborted && current === generation.current) {void logCaughtDiagnostic("interface.memory.refresh_failed", "Memory usage could not be refreshed.", caught, "settings"); setError("Could not refresh usage. Reload to check current limits.");}}
+      } catch (caught) {if (!controller.signal.aborted && current === generation.current) {void logCaughtDiagnostic("interface.memory.refresh_failed", "Memory usage could not be refreshed.", caught, "settings"); setError(value => value ?? REFRESH_FAILED);}}
     };
     const tick = window.setInterval(() => {if (document.visibilityState === "visible") void refresh();}, 4000);
     window.addEventListener("focus", refresh); window.addEventListener(MEMORY_BUDGET_CHANGED, refresh);
@@ -116,8 +127,8 @@ export function MemoryBudgetSettings({api, previewMode = false, projects}: {api?
       <p>{saved.detail}</p><div className={styles.summary}><span>Reserved: {memoryAmount(saved.reserved_bytes)}</span><span>Available: {memoryAmount(saved.available_bytes)}</span><span>Effective total: {memoryAmount(saved.effective_aggregate_bytes)}</span><span>{saved.held_jobs} held · {saved.queued_jobs} queued</span></div>
       <form onSubmit={event => void save(event)}><fieldset className={styles.fields} disabled={busy || previewMode || conflict}>
         <LimitsFields name="Per job" value={policy.default_job} onChange={limits => setPolicy({...policy, default_job: limits})} maximum={admin.maximum_job_bytes} swapMaximum={admin.maximum_swap_bytes} pressure={pressure} />
-        <label>Total job budget (GiB)<input type="number" required min={1 / 64} max={Math.min(admin.maximum_aggregate_bytes, admin.capacity_bytes - policy.reserve_bytes) / GIB} step="any" value={policy.aggregate_bytes / GIB} onChange={event => setPolicy({...policy, aggregate_bytes: Math.round(Number(event.target.value) * GIB)})} /><small>Ceilings plus swap are reserved before launch</small></label>
-        <label>Core and services reserve (GiB)<input type="number" required min={minimumReserve / GIB} max={(admin.capacity_bytes - 16 * 1024 ** 2) / GIB} step="any" value={policy.reserve_bytes / GIB} onChange={event => setPolicy({...policy, reserve_bytes: Math.round(Number(event.target.value) * GIB)})} /><small>At least {memoryAmount(minimumReserve)} of {memoryAmount(admin.capacity_bytes)} host capacity{saved.runtime_reserved_bytes ? `. Resident runtimes reserve ${memoryAmount(saved.runtime_reserved_bytes)}.` : ""}</small></label>
+        <label>Total job budget (GiB)<GibInput required min={1 / 64} max={Math.min(admin.maximum_aggregate_bytes, admin.capacity_bytes - policy.reserve_bytes) / GIB} bytes={policy.aggregate_bytes} onText={text => setPolicy({...policy, aggregate_bytes: toBytes(text)})} /><small>Ceilings plus swap are reserved before launch</small></label>
+        <label>Core and services reserve (GiB)<GibInput required min={minimumReserve / GIB} max={(admin.capacity_bytes - 16 * 1024 ** 2) / GIB} bytes={policy.reserve_bytes} onText={text => setPolicy({...policy, reserve_bytes: toBytes(text)})} /><small>At least {memoryAmount(minimumReserve)} of {memoryAmount(admin.capacity_bytes)} host capacity{saved.runtime_reserved_bytes ? `. Resident runtimes reserve ${memoryAmount(saved.runtime_reserved_bytes)}.` : ""}</small></label>
       </fieldset>
       <fieldset className={styles.fields} disabled={busy || previewMode || conflict}><details className={styles.overrides}><summary>Environment and execution-profile defaults</summary><p>Environment defaults replace the host default; permitted profile overrides take precedence. A job may only lower its selected limits.</p>
         {environments.map(environment => <div className={styles.override} key={environment}><label className={styles.ack}><input type="checkbox" checked={!!policy.environment_defaults[environment]} onChange={event => {const values = {...policy.environment_defaults}; if (event.target.checked) values[environment] = clone(policy.default_job); else delete values[environment]; setPolicy({...policy, environment_defaults: values});}} />Override {environment} defaults</label>{policy.environment_defaults[environment] && <LimitsFields name={environment} value={policy.environment_defaults[environment]!} maximum={admin.maximum_job_bytes} swapMaximum={admin.maximum_swap_bytes} pressure={saved.capabilities.some(item => item.environment === environment && item.pressure_threshold)} onChange={limits => setPolicy({...policy, environment_defaults: {...policy.environment_defaults, [environment]: limits}})} />}</div>)}
@@ -133,7 +144,7 @@ export function MemoryBudgetSettings({api, previewMode = false, projects}: {api?
         {job.evidence?.peak_bytes != null && <p>Peak: {memoryAmount(job.evidence.peak_bytes)}</p>}
         {job.pending_limits && <p>Application pending: requested {memoryAmount(job.pending_limits.max_bytes)}; current observed limits remain shown above.</p>}
         {job.outcome === "memory_limit_exceeded" && <p>Review completed artifacts and logs in the original job. Change the workload or save a new budget, then retry explicitly. Goals remain paused.</p>}
-        {job.state === "running" && api && <RunningLimits key={`${job.id}:${job.revision}`} api={api} job={job} settings={saved} onApplied={() => setReload(value => value + 1)} />}
+        {job.state === "running" && api && <RunningLimits key={`${job.id}:${job.revision}`} api={api} job={job} settings={saved} onApplied={() => window.dispatchEvent(new Event(MEMORY_BUDGET_CHANGED))} />}
       </li>;})}</ul>
     </>}
     <HostCommandSettings key={reload} api={api} previewMode={previewMode} projects={projects} />

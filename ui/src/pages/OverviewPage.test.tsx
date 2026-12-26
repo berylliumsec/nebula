@@ -7,6 +7,7 @@ import { formatProjectModelCost, OverviewPage } from "./OverviewPage";
 import "../base.css";
 import "../components-workbench.css";
 
+const recorded = vi.hoisted(() => ({ kinds: undefined as string[] | undefined }));
 vi.mock("../state/ChromeContext", () => ({
   useChrome: () => ({ setActivityOpen: vi.fn(), toolbarHost: null }),
 }));
@@ -18,7 +19,9 @@ vi.mock("../state/WorkspaceContext", () => ({
   useWorkspaceMissions: () => ({ run: {
     id: "run-1", title: "Network review", status: "complete", completedTasks: 1, totalTasks: 1, spentUsd: 0.0000375,
   } }),
-  useWorkspaceEvents: () => [{
+  useWorkspaceEvents: () => recorded.kinds?.map((kind, index) => ({
+    id: kind, sequence: index, kind, occurredAt: "2026-07-14T12:00:00Z", summary: kind, payload: {},
+  })) ?? [{
     id: "event-markdown",
     sequence: 7,
     kind: "task.completed",
@@ -73,6 +76,15 @@ describe("project overview mission activity", () => {
     expect(screen.queryByText(/\*\*Analyst-Facing Result\*\*/)).toBeNull();
     expect(screen.getByText("$0.000038")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Project orientation" })).toHaveTextContent("Network review is complete");
+  });
+
+  it("shows the state each Core tool and approval event reports", () => {
+    recorded.kinds = ["tool.complete", "tool.running", "tool.waiting_approval", "tool.denied", "approval.expired"];
+    try {
+      const { container } = render(<MemoryRouter><DialogProvider><OverviewPage /></DialogProvider></MemoryRouter>);
+      expect([...container.querySelectorAll(".mission-steps > li")].map((step) => step.className))
+        .toEqual(["complete", "running", "waiting", "stopped", "stopped"]);
+    } finally { recorded.kinds = undefined; }
   });
 
   it("formats mission costs without hiding small harness totals", () => {

@@ -615,7 +615,8 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       onEvent: (event) => {
         setEvents((current) => [event, ...current].slice(0, 100));
         if (!replaying && /^(run|task|stage|approval)\.|^harness\.usage$/.test(event.kind)) void refreshMissions();
-        if (event.kind === "approval.requested" || event.kind === "approval.resolved") {
+        // Core retires the open approvals of an ended run without an event each.
+        if (/^approval\.(requested|resolved|expired)$|^run\.(completed|failed|cancelled)$/.test(event.kind)) {
           void api.listApprovals(projectId, controller.signal)
             .then((page) => { if (!controller.signal.aborted) setApprovals(page.items); })
             .catch((caughtError) => {
