@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
-import { useButlerOverview } from "./useButlerOverview";
+import { OVERVIEW_READ_TIMEOUT_MS, useButlerOverview } from "./useButlerOverview";
 
 vi.mock("../diagnostics", () => ({ logCaughtDiagnostic: vi.fn() }));
 
@@ -69,5 +69,74 @@ describe("useButlerOverview", () => {
     await act(async () => { server.release(); });
     await waitFor(() => expect(shown()).toEqual(["incident-3", "incident-2", "incident-1"]));
     expect(result.current.loadingMore).toBeUndefined();
+  });
+
+  describe("on a slow Core", () => {
+    /** Two incidents and two actions a page; every read takes `delay` ms and carries a newer version. */
+    function slowCore() {
+      const state = { delay: 0, version: 0 };
+      const request = vi.fn((path: string, options?: { signal?: AbortSignal }) => new Promise((resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        const page = (list: string) => {
+          const offset = Number(new RegExp(`${list}_offset=(\\d+)`).exec(path)?.[1] ?? 0);
+          return { ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].slice(offset, offset + 2), next: offset + 2 < 10 ? offset + 2 : null };
+        };
+        const [incidents, actions] = [page("incident"), page("action")];
+        if (!Number.isFinite(state.delay)) return;
+        setTimeout(() => resolve({
+          ...base, summary: { ...base.summary, open_incidents: ++state.version },
+          incidents: incidents.ids.map(incident), next_incident_offset: incidents.next,
+          actions: actions.ids.map((id) => ({ id: `action-${id}`, action_type: "x", status: "applied", summary: `Action ${id}` })), next_action_offset: actions.next,
+        }), state.delay);
+      }));
+      return { api: { request } as unknown as ApiClient, request, state };
+    }
+    const step = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("finishes a refresh of several pages that takes longer than the poll interval", async () => {
+      const server = slowCore();
+      const { result } = renderHook(() => useButlerOverview(server.api, "project-a", "online"));
+      await step(100);
+      for (let page = 0; page < 3; page += 1) { act(() => { void result.current.loadMore("incident"); }); await step(100); }
+      const before = result.current.overview!.summary.openIncidents;
+      server.state.delay = 4_000;
+      await step(32_000); // The poll at 15 s starts a refresh of 16 s.
+      expect(result.current.overview!.summary.openIncidents).toBeGreaterThan(before);
+      expect(result.current.overview!.incidents).toHaveLength(8);
+    });
+
+    it("reads a page asked for while a refresh is on a later page of another list", async () => {
+      const server = slowCore();
+      const { result } = renderHook(() => useButlerOverview(server.api, "project-a", "online"));
+      await step(100);
+      act(() => { void result.current.loadMore("incident"); }); await step(100);
+      server.state.delay = 1_000;
+      await poll(); await step(1_500);
+      act(() => { void result.current.loadMore("action"); });
+      expect(result.current.loadingMore).toBe("action");
+      await step(3_000);
+      expect(result.current.overview!.actions).toHaveLength(4);
+      expect(result.current.overview!.incidents).toHaveLength(4);
+      expect(result.current.loadingMore).toBeUndefined();
+    });
+
+    it("ends a read Core never answers, says so, and polls again", async () => {
+      const server = slowCore();
+      const { result } = renderHook(() => useButlerOverview(server.api, "project-a", "online"));
+      await step(100);
+      server.state.delay = Number.POSITIVE_INFINITY;
+      await poll();
+      const reads = server.request.mock.calls.length;
+      await step(OVERVIEW_READ_TIMEOUT_MS - 1_000);
+      expect(server.request).toHaveBeenCalledTimes(reads);
+      server.state.delay = 0;
+      await step(1_000);
+      expect(result.current).toMatchObject({ loading: false, error: "Core did not answer in time." });
+      await step(15_100);
+      expect(result.current).toMatchObject({ loading: false, error: undefined });
+      expect(server.request).toHaveBeenCalledTimes(reads + 1);
+    });
   });
 });

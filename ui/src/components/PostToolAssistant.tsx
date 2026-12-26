@@ -10,9 +10,14 @@ import { sha256Hex } from "../sha256";
 import { projectSurface } from "../resourceRoutes";
 import type { FencedRunCandidate } from "./AssistantMarkdown";
 
-/** Core refused this result itself; asking again with the same settings gets the same answer. */
-function isRefused(error: unknown): boolean {
-  return error instanceof ApiError && error.status >= 400 && error.status < 500 && ![408, 425, 429].includes(error.status) && error.retryable !== true;
+/**
+ * The result itself cannot be read: it, or an artifact it recorded, is gone or altered.
+ * Every other refusal is about the provider, harness or project, which can change.
+ */
+function isRefused(error: unknown, id: string): boolean {
+  if (!(error instanceof ApiError)) return false;
+  return error.code === "artifact_integrity"
+    || (error.status === 404 && (error.message.includes(id) || error.message.includes("artifacts entity not found")));
 }
 
 export function usePostToolFollowUp(
@@ -86,7 +91,7 @@ export function usePostToolFollowUp(
         } catch (error) {
           if (attempted && !isProjectRuntimeUnavailable(error)) {
             failed.delete(attempted);
-            (isRefused(error) ? refused : failed).add(attempted);
+            (isRefused(error, attempted) ? refused : failed).add(attempted);
           }
           if (!signal.aborted && !isProjectRuntimeUnavailable(error)) {
             void logCaughtDiagnostic("interface.post_tool_assistant.analysis_failed", "Tool follow-up failed to refresh.", error, "post_tool_assistant");

@@ -65,7 +65,20 @@ async function followUpRequests(error: Error) {
 }
 
 it("goes on to the next result when Core refuses one, and does not ask for that one again", async () => {
-  expect(await followUpRequests(new ApiError("artifact_integrity", 409))).toEqual(["bad", "good", "mission"]);
+  const refusals = [
+    new ApiError("execution source failed integrity verification", 409, undefined, { code: "artifact_integrity" }),
+    new ApiError("operator_executions entity not found: bad", 404),
+    new ApiError("artifacts entity not found: output-1", 404),
+  ];
+  for (const refusal of refusals) expect(await followUpRequests(refusal)).toEqual(["bad", "good", "mission"]);
+});
+
+it.each([
+  ["provider_unavailable", 409], ["harness_unavailable", 409], ["privacy_denied", 409], ["provider_unavailable", 422],
+  ["cloud_confirmation_required", 428], ["mission_not_terminal", 409], ["api.http_404", 404], [undefined, 409],
+])("asks again after the others when the refusal is not about the result (%s, %s)", async (code, status) => {
+  const error = new ApiError("providers entity not found: local", status, undefined, { code, retryable: false });
+  expect(await followUpRequests(error)).toEqual(["bad", "good", "mission", "bad", "bad", "bad"]);
 });
 
 it("tries a result that failed in passing again after the others", async () => {
