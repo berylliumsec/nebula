@@ -70,6 +70,8 @@ class WebSearchStatus(NebulaModel):
 
 class WebSearchEngineRequest(NebulaModel):
     engines: list[WebSearchEngine] = Field(min_length=1, max_length=16)
+    # The engines this change was made to; without them it always applies.
+    expected_engines: list[WebSearchEngine] | None = Field(default=None, max_length=16)
 
 
 class VpnProfileCreateRequest(NebulaModel):
@@ -136,6 +138,26 @@ async def typesafe_integration_status(
         last_test=settings.last_test if settings else None,
         projects_using=projects_using,
     )
+
+
+async def require_expected_engines(
+    store: NebulaStore, request: WebSearchEngineRequest
+) -> None:
+    """Refuse a change made to an engine list that is no longer the saved one.
+
+    The settings record's revision also counts tests and starts, so it cannot
+    tell whether the engines changed.
+    """
+
+    if request.expected_engines is None:
+        return
+    settings = await load_web_search_settings(store)
+    if request.expected_engines != (settings.engines if settings else []):
+        raise HTTPException(
+            409,
+            "The search engines changed in another window. "
+            "Check the current selection and change it again.",
+        )
 
 
 async def web_search_integration_status(

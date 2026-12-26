@@ -210,3 +210,41 @@ async def test_skill_listing_failures_do_not_reveal_host_paths(tmp_path):
 
 
 pytestmark = pytest.mark.anyio
+
+
+def _snapshot(tmp_path, text):
+    skill = _skill(tmp_path / ".agents" / "skills", "links", text)
+    (skill.parent / "my notes.md").write_text("notes", encoding="utf-8")
+    return snapshot_skill(
+        SkillSelection(name="links", path=str(skill)),
+        discover_skills(native_skill_roots(tmp_path)),
+    )
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        "Write links as `[title](file.md)`.",
+        "Write ``a ` and [title](file.md)``.",
+        "```md\n[title](file.md)\n```",
+        "- Example:\n\n  ~~~\n  [title](file.md)\n  ~~~",
+        "````\n```\n[title](file.md)\n```\n````",
+    ],
+)
+def test_an_example_link_inside_code_is_not_a_resource(tmp_path, example):
+    text = f"{example}\n\nSee [`my`](my%20notes.md)."
+    resources = _snapshot(tmp_path, text).resources
+    assert [item.relative_path for item in resources] == ["my notes.md"]
+
+
+@pytest.mark.parametrize("target", ["<my notes.md>", '<my notes.md> "Notes"'])
+def test_a_link_target_in_angle_brackets_may_hold_spaces(tmp_path, target):
+    text = f"See [notes]({target})."
+    resources = _snapshot(tmp_path, text).resources
+    assert [item.relative_path for item in resources] == ["my notes.md"]
+
+
+def test_a_missing_resource_outside_code_is_still_refused(tmp_path):
+    text = "Use `x` and [rules](rules.md), not `y`."
+    with pytest.raises(ValueError, match="rules.md"):
+        _snapshot(tmp_path, text)

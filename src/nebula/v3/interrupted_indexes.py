@@ -30,10 +30,10 @@ from .knowledge import (
     _finish_write,
     _index_metadata,
     _published,
-    _saved_document,
     _turns,
     _with_resumes,
     _write_and_finish,
+    saved_document,
     settle_interrupted_indexes,
 )
 from .knowledge_index import (
@@ -268,8 +268,8 @@ class InterruptedIndexes:
             )
             if artifact.engagement_id != owner:
                 raise ArtifactStoreError("the artifact belongs to another owner")
-            extracted, chunks = await asyncio.to_thread(
-                _saved_document, self.artifacts, artifact, current
+            extracted, chunks = await saved_document(
+                self.store, self.artifacts, artifact, current
             )
         except (
             ArtifactStoreError,

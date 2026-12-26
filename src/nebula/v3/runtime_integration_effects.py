@@ -25,6 +25,7 @@ from .integration_settings import (
     VpnProfileCreateRequest,
     VpnProfileDeleteRequest,
     WebSearchEngineRequest,
+    require_expected_engines,
     typesafe_integration_status,
     web_search_integration_status,
 )
@@ -356,6 +357,7 @@ class HostIntegrationEffects:
                 raise HTTPException(422, "search engines must be unique")
             async with self.search_lock:
                 runtime = self.observations.search
+                await require_expected_engines(self.store, body)
                 state, _ = await runtime.state()
                 if state == WebSearchRuntimeState.READY:
                     await self.require_search_initialization("reconfigure")

@@ -194,7 +194,16 @@ def snapshot_skill(
     )
 
 
-_MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+# ``](<a target with spaces>)`` or ``](target)``, either with a title.
+_MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\((?:\s*<([^<>\n]+)>[^)]*|([^)]+))\)")
+# A link inside code is an example, not a resource.
+_MARKDOWN_FENCE = re.compile(
+    r"^[ \t>]*(`{3,}(?=[^`\n]*$)|~{3,})[^\n]*$.*?(?:^[ \t>]*\1[`~]*[ \t]*$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_MARKDOWN_CODE = re.compile(
+    r"(?<![`\\])(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)", re.DOTALL
+)
 
 
 def _referenced_resources(
@@ -208,9 +217,10 @@ def _referenced_resources(
     resource_boundary = boundary.resolve(strict=True)
     references: list[SkillResourceReference] = []
     seen: set[str] = set()
-    for raw_target in _MARKDOWN_LINK.findall(instructions):
-        words = raw_target.strip().split(maxsplit=1)
-        target = words[0].strip("<>") if words else ""
+    prose = _MARKDOWN_CODE.sub("", _MARKDOWN_FENCE.sub("", instructions))
+    for bracketed, plain in _MARKDOWN_LINK.findall(prose):
+        words = plain.split(maxsplit=1)
+        target = bracketed.strip() or (words[0].strip("<>") if words else "")
         if not target:
             raise ValueError("skill instructions contain a link with an empty target")
         parsed = urlsplit(target)

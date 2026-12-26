@@ -32,12 +32,16 @@ from .domain import (
     ScopePolicy,
     utc_now,
 )
+from .knowledge import LEGACY_CHROMA, LEGACY_KNOWLEDGE_DOCUMENT, imported_knowledge
 from .storage import NebulaStore
 
 _UUID_DIRECTORY = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+
+
+MAX_PROJECT_NAME = 300
 
 
 class ImportReport(NebulaModel):
@@ -79,7 +83,7 @@ def _source_manifest(root: Path) -> tuple[dict[str, str], list[str]]:
         retained_directories = []
         for name in sorted(directories):
             path = current / name
-            relative = path.relative_to(root).as_posix()
+            relative = _text(path.relative_to(root).as_posix())
             if path.is_symlink():
                 target = os.readlink(path)
                 checksums[f"{relative}@symlink"] = hashlib.sha256(
@@ -91,7 +95,7 @@ def _source_manifest(root: Path) -> tuple[dict[str, str], list[str]]:
         directories[:] = retained_directories
         for name in sorted(filenames):
             path = current / name
-            relative = path.relative_to(root).as_posix()
+            relative = _text(path.relative_to(root).as_posix())
             if path.is_symlink():
                 target = os.readlink(path)
                 checksums[f"{relative}@symlink"] = hashlib.sha256(
@@ -101,6 +105,30 @@ def _source_manifest(root: Path) -> tuple[dict[str, str], list[str]]:
             elif path.is_file():
                 checksums[relative] = _sha256_file(path)
     return dict(sorted(checksums.items())), sorted(set(skipped))
+
+
+def _text(value: Any) -> Any:
+    """``value`` with every string in a form the database can store.
+
+    A 2.x folder may hold names that are not UTF-8 and text with NUL bytes.
+    A byte that is not UTF-8 is written ``\\xe9``, so names stay distinct.
+    """
+
+    if isinstance(value, dict):
+        return {_text(key): _text(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_text(item) for item in value]
+    if not isinstance(value, str):
+        return value
+    return re.sub(
+        "[\ud800-\udfff]",
+        lambda match: (
+            f"\\x{code - 0xDC00:02x}"
+            if 0xDC80 <= (code := ord(match[0])) <= 0xDCFF
+            else f"\\u{code:04x}"
+        ),
+        value.replace("\x00", "\ufffd"),
+    )
 
 
 def _manifest_digest(checksums: dict[str, str]) -> str:
@@ -126,14 +154,14 @@ def _load_json(path: Path, *, required: bool = False) -> dict[str, Any]:
         raise LegacyImportError(f"cannot read {path.name}: {exc}") from exc
     if not isinstance(value, dict):
         raise LegacyImportError(f"{path.name} must contain a JSON object")
-    return value
+    return _text(value)
 
 
 def _safe_text(path: Path, limit: int = 2 * 1024 * 1024) -> tuple[str, bool]:
     with path.open("rb") as stream:
         data = stream.read(limit + 1)
     truncated = len(data) > limit
-    return data[:limit].decode("utf-8", errors="replace"), truncated
+    return _text(data[:limit].decode("utf-8", errors="replace")), truncated
 
 
 def _address_networks(value: str) -> list[str] | None:
@@ -337,7 +365,7 @@ def _chroma_documents(
         for values in grouped.values():
             document = values.pop("chroma:document", None)
             if isinstance(document, str):
-                documents.append((document, dict(values)))
+                documents.append((_text(document), _text(values)))
         return documents
     finally:
         connection.close()
@@ -359,7 +387,8 @@ class LegacyEngagementImporter:
 
     async def import_engagement(self, source: str | Path) -> ImportReport:
         source_path = Path(source).expanduser().resolve()
-        report = ImportReport(source_path=str(source_path))
+        shown_path = _text(str(source_path))
+        report = ImportReport(source_path=shown_path)
         stored_blobs: list[StoredArtifact] = []
         try:
             self._validate_boundaries(source_path)
@@ -388,16 +417,24 @@ class LegacyEngagementImporter:
                 allowed_domains=domains,
                 allowed_urls=urls,
             )
+            name = (
+                str(details.get("engagement_name") or "").strip()
+                or _text(source_path.name).strip()
+                or "Imported"
+            )
+            if len(name) > MAX_PROJECT_NAME:
+                report.warnings.append(
+                    f"the project name was shortened to {MAX_PROJECT_NAME} "
+                    f"characters: {name}"
+                )
             engagement = Engagement(
                 id=engagement_id,
-                name=str(
-                    details.get("engagement_name") or source_path.name or "Imported"
-                ),
+                name=name[:MAX_PROJECT_NAME],
                 description="Imported read-only from a Nebula 2.x engagement.",
                 scope_policy_id=scope_id,
                 metadata={
                     "legacy": {
-                        "source_path": str(source_path),
+                        "source_path": shown_path,
                         "source_manifest_sha256": report.source_manifest_sha256,
                         "model": details.get("model"),
                         "ollama_url": details.get("ollama_url"),
@@ -510,7 +547,7 @@ class LegacyEngagementImporter:
                             Observation(
                                 engagement_id=engagement_id,
                                 observation_type="legacy_note",
-                                title=path.stem,
+                                title=_text(path.stem),
                                 body=text,
                                 source=artifact.id,
                                 metadata={"truncated_preview": truncated},
@@ -532,7 +569,7 @@ class LegacyEngagementImporter:
                         "external Chroma path was not imported without explicit approval"
                     )
                 elif chroma_root.is_dir():
-                    chroma_artifact_ids = []
+                    chroma_artifacts = []
                     for path in _chroma_files(chroma_root, source_path):
                         if path.resolve() in captured_paths:
                             continue
@@ -545,7 +582,7 @@ class LegacyEngagementImporter:
                             stored_blobs,
                             counts,
                         )
-                        chroma_artifact_ids.append(artifact.id)
+                        chroma_artifacts.append(artifact)
                         captured_paths.add(path.resolve())
                     sqlite_path = chroma_root / "chroma.sqlite3"
                     documents = _read_chroma_documents(sqlite_path)
@@ -553,7 +590,7 @@ class LegacyEngagementImporter:
                         entities.append(
                             Observation(
                                 engagement_id=engagement_id,
-                                observation_type="legacy_knowledge_document",
+                                observation_type=LEGACY_KNOWLEDGE_DOCUMENT,
                                 title=f"Imported Chroma document {index}",
                                 body=document,
                                 source="chroma.sqlite3",
@@ -562,16 +599,30 @@ class LegacyEngagementImporter:
                         )
                     counts["chroma_documents"] += len(documents)
                     counts["observations"] += len(documents)
+                    source_id = str(uuid4())
+                    chunk_count, index = (
+                        imported_knowledge(
+                            [document for document, _ in documents],
+                            source_id=source_id,
+                            artifact=chroma_artifacts[0],
+                        )
+                        if chroma_artifacts
+                        else (0, {})
+                    )
                     entities.append(
                         KnowledgeSource(
+                            id=source_id,
                             engagement_id=engagement_id,
                             name="Nebula 2.x Chroma snapshot",
-                            source_type="legacy_chroma",
-                            artifact_id=chroma_artifact_ids[0]
-                            if chroma_artifact_ids
+                            source_type=LEGACY_CHROMA,
+                            artifact_id=chroma_artifacts[0].id
+                            if chroma_artifacts
                             else None,
-                            document_count=len(documents),
-                            metadata={"artifact_ids": chroma_artifact_ids},
+                            document_count=chunk_count,
+                            metadata={
+                                "artifact_ids": [item.id for item in chroma_artifacts],
+                                **index,
+                            },
                         )
                     )
                     counts["knowledge"] += 1
@@ -666,10 +717,11 @@ class LegacyEngagementImporter:
         *,
         evidence: bool = False,
     ) -> Any:
-        relative = path.relative_to(relative_root).as_posix()
+        relative = _text(path.relative_to(relative_root).as_posix())
         stored = self.artifact_store.put_file_with_status(
             path,
             engagement_id=engagement_id,
+            filename=_text(path.name),
             source=f"nebula-2x:{relative}",
             metadata={
                 "legacy_category": category,
@@ -686,7 +738,7 @@ class LegacyEngagementImporter:
                 Evidence(
                     engagement_id=engagement_id,
                     evidence_type=category,
-                    title=path.name,
+                    title=_text(path.name),
                     artifact_id=artifact.id,
                     sha256=artifact.sha256,
                     source_version="nebula-2.x",

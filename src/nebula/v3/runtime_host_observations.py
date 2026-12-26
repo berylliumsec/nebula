@@ -15,6 +15,7 @@ from .butler_memory import ButlerMemoryList, ButlerMemorySearchRequest
 from .browser_research import BrowserUtilities, CompareRequest, DecoderRequest
 from .diagnostic_incident_routes import diagnostic_incident_router
 from .diagnostic_requests import BrowserDiagnosticBatch, DiagnosticsSettingsRequest
+from .diagnostic_requests import save_diagnostics_settings
 from .diagnostics import DiagnosticsError, get_diagnostics
 from .domain import Engagement, HarnessTurn
 from .host_cpu_budget import HostCpuBudget, HostCpuConflict, HostCpuUpdate
@@ -410,10 +411,7 @@ class HostObservations:
         @app.put("/api/v1/diagnostics/settings", dependencies=dependencies)
         async def save_diagnostic_settings(body: DiagnosticsSettingsRequest):
             return (
-                await asyncio.to_thread(
-                    self.manager().update_settings,
-                    body.model_dump(mode="json", by_alias=True),
-                )
+                await asyncio.to_thread(save_diagnostics_settings, self.manager(), body)
             ).as_dict()
 
         @app.get("/api/v1/diagnostics/files", dependencies=dependencies)

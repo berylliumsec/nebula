@@ -3,13 +3,27 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+from types import SimpleNamespace
 
 from nebula.v3.artifacts import ArtifactStore
-from nebula.v3.domain import Artifact, Asset, Engagement, Observation, ScopePolicy
+from nebula.v3.chat import ChatService
+from nebula.v3.domain import (
+    Artifact,
+    Asset,
+    Engagement,
+    KnowledgeSource,
+    Observation,
+    ScopePolicy,
+)
 from nebula.v3.importer import LegacyEngagementImporter
+from nebula.v3.interrupted_indexes import InterruptedIndexes
+from nebula.v3 import knowledge as knowledge_module
+from nebula.v3.knowledge import index_imported_knowledge, reindex_document
 from nebula.v3.storage import NebulaStore, StoreTransaction
 
 
@@ -339,3 +353,144 @@ async def test_chroma_documents_still_in_the_write_ahead_log_are_imported(tmp_pa
         assert _checksums(source) == before
     finally:
         writer.close()
+
+
+async def _search(store, engagement_id, *terms):
+    service = ChatService.__new__(ChatService)
+    service.store, service.knowledge_index = store, None
+    return await service._retrieve_legacy_candidates(
+        engagement_id, query_terms=[set(terms)], redact=False
+    )
+
+
+async def test_imported_knowledge_is_found_by_a_search(tmp_path):
+    source = tmp_path / "legacy"
+    _make_legacy_engagement(source)
+    store = NebulaStore(tmp_path / "v3.db")
+    artifacts = ArtifactStore(tmp_path / "artifact-store")
+    report = await LegacyEngagementImporter(store, artifacts).import_engagement(source)
+
+    [found] = await _search(store, report.target_engagement_id, "knowledge")
+    assert "legacy knowledge" in found.citation.excerpt
+    [knowledge] = await store.list_entities(KnowledgeSource)
+    assert (knowledge.status, knowledge.document_count) == ("ready", 1)
+    again = await reindex_document(
+        store=store, artifact_store=artifacts, source_id=knowledge.id
+    )
+    assert again.source_type == "legacy_chroma"
+    assert await _search(store, report.target_engagement_id, "knowledge")
+
+
+class _Index:
+    descriptor = {"index_backend": "fake"}
+    library_descriptor = descriptor
+    status = SimpleNamespace(state="ready")
+
+    def __init__(self):
+        self.written = []
+
+    def upsert_source(self, source, chunks):
+        self.written.append([chunk["text"] for chunk in chunks])
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+async def test_knowledge_imported_by_an_earlier_core_is_filled_once(tmp_path, indexed):
+    source = tmp_path / "legacy"
+    _make_legacy_engagement(source)
+    store = NebulaStore(tmp_path / "v3.db")
+    artifacts = ArtifactStore(tmp_path / "artifact-store")
+    report = await LegacyEngagementImporter(store, artifacts).import_engagement(source)
+    [knowledge] = await store.list_entities(KnowledgeSource)
+    await store.update(
+        KnowledgeSource,
+        knowledge.id,
+        {"metadata": {"artifact_ids": knowledge.metadata["artifact_ids"]}},
+        expected_revision=knowledge.revision,
+    )
+    index = _Index() if indexed else None
+
+    assert await index_imported_knowledge(store, artifacts, index) == 1
+    if indexed:
+        resumed = InterruptedIndexes(store, artifacts, index, KnowledgeSource)
+        await resumed.start()
+        try:
+            for _ in range(500):
+                [knowledge] = await store.list_entities(KnowledgeSource)
+                if knowledge.status == "ready":
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await resumed.close()
+        assert index.written == [["legacy knowledge"]]
+        assert knowledge.status == "ready" and "chunks" not in knowledge.metadata
+    else:
+        assert await _search(store, report.target_engagement_id, "knowledge")
+    assert await index_imported_knowledge(store, artifacts, index) == 0
+
+
+async def test_one_damaged_import_stops_neither_core_nor_the_others(
+    tmp_path, monkeypatch
+):
+    store = NebulaStore(tmp_path / "v3.db")
+    artifacts = ArtifactStore(tmp_path / "artifact-store")
+    importer = LegacyEngagementImporter(store, artifacts)
+    for name in ("first", "second"):
+        _make_legacy_engagement(tmp_path / name)
+        (tmp_path / name / "extra.txt").write_text(name)
+        await importer.import_engagement(tmp_path / name)
+    sources = await store.list_entities(KnowledgeSource)
+    assert len(sources) == 2
+    for item in sources:
+        await store.update(
+            KnowledgeSource,
+            item.id,
+            {"metadata": {"artifact_ids": item.metadata["artifact_ids"]}},
+            expected_revision=item.revision,
+        )
+    read = knowledge_module.saved_document
+    failed = []
+
+    async def damaged_once(*args):
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("damaged")
+        return await read(*args)
+
+    monkeypatch.setattr(knowledge_module, "saved_document", damaged_once)
+    assert await index_imported_knowledge(store, artifacts, None) == 1
+    assert await index_imported_knowledge(store, artifacts, None) == 1
+
+
+async def test_names_the_database_cannot_hold_do_not_stop_an_import(tmp_path):
+    source = tmp_path / "legacy"
+    _make_legacy_engagement(source)
+    details = json.loads((source / "engagement_details.json").read_text())
+    details["engagement_name"] = "A" * 400
+    details["lookout_items"] = ["a\x00b", "\ud800"]
+    (source / "engagement_details.json").write_text(json.dumps(details))
+    (source / "history.txt").write_bytes(b"printf 'a\x00b'\n")
+    for name in (b"caf\xe9.txt", b"caf\xe8.txt"):
+        path = os.fsencode(source / "command_output") + b"/" + name
+        try:
+            with open(path, "wb") as stream:
+                stream.write(name)
+        except OSError:
+            pytest.skip("this file system only takes UTF-8 names")
+    store = NebulaStore(tmp_path / "v3.db")
+    artifacts = ArtifactStore(tmp_path / "artifact-store")
+
+    report = await LegacyEngagementImporter(store, artifacts).import_engagement(source)
+
+    assert (report.status, report.errors) == ("completed", [])
+    assert report.source_unchanged is True
+    report.model_dump_json()
+    engagement = await store.get(Engagement, report.target_engagement_id)
+    assert engagement.name == "A" * 300
+    assert any("shortened" in item for item in report.warnings)
+    names = {item.filename for item in await store.list_entities(Artifact)}
+    assert {r"caf\xe9.txt", r"caf\xe8.txt"} <= names
+    assert r"command_output/caf\xe9.txt" in report.source_file_checksums
+    observations = await store.find_entities(
+        Observation, {"observation_type": "legacy_command_history"}
+    )
+    assert [item.body for item in observations] == ["printf 'a\ufffdb'"]
