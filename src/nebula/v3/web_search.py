@@ -712,9 +712,16 @@ def _named_addresses(
     """Every IP address in ``text``, however it is spelled or punctuated."""
     found = []
     for token in re.findall(
-        r"(?<![\w.:])[0-9a-f:.]*:[0-9a-f:.]*|\b(?:\d{1,3}\.){3}\d{1,3}\b", text
+        # Letters that cannot continue an address end the match in a word such
+        # as the CSS selector "::before".
+        r"(?<![\w.:])[0-9a-f:.]*:[0-9a-f:.]*(?![0-9a-z])"
+        r"|\b(?:\d{1,3}\.){3}\d{1,3}\b",
+        text,
     ):
         trimmed = token.rstrip(".")
+        if trimmed == "::":
+            # Code writes it as an operator; as an address it names no host.
+            continue
         # A single final colon is punctuation; "::" ends an address.
         for spelling in (trimmed, trimmed.removesuffix(":"), trimmed.lstrip(".")):
             address = _address(spelling)
