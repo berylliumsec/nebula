@@ -471,3 +471,36 @@ async def test_resume_reason_reaches_the_agent_once(tmp_path, provider):
         "session", GoalWrite(expected_revision=paused.revision, action="resume")
     )
     assert saved_goal_dispatch(again)[1] == DEFAULT_GOAL_RESUME_INSTRUCTION
+
+
+@pytest.mark.parametrize(
+    ("spent", "line"),
+    [
+        ({"step_budget": 3, "current_step": 3}, "Paused: step limit reached"),
+        (
+            {"token_budget": 100, "usage": {"total_tokens": 100}},
+            "Paused: token limit reached",
+        ),
+        (
+            {"time_budget_seconds": 1800, "elapsed_seconds": 1800},
+            "Paused: time limit reached",
+        ),
+        ({}, "Paused"),
+    ],
+)
+def test_a_goal_paused_at_a_limit_says_so_on_the_board(spent, line):
+    goal = ChatGoal(
+        engagement_id="project",
+        session_id="session",
+        objective="Check the headers",
+        completion_criteria=["Checked"],
+        status=ChatGoalStatus.RUNNING,
+        **spent,
+    )
+    paused = goal.model_copy(
+        update={
+            "status": ChatGoalStatus.PAUSED,
+            "blocked_reason": goal.spent_limit_reason(),
+        }
+    )
+    assert _goal_status_line(BoardGoal.of(paused)) == line

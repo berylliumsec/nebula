@@ -2357,6 +2357,8 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           setPlanDirectives(current => sameJson(current, result.directives) ? current : result.directives);
         }
       }).catch(error => {
+        // diagnostic-expected: an idle project answers later; the next read shows its plans.
+        if (isProjectRuntimeUnavailable(error)) return;
         if (!controller.signal.aborted) void logCaughtDiagnostic("interface.chat.task_plans_refresh_failed", "Task plan activity could not be refreshed.", error, "chat-planning");
       });
     };

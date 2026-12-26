@@ -2259,6 +2259,11 @@ class ContainerTerminalService:
             )
             return
 
+    def has_session(self, session_id: str) -> bool:
+        """Whether a view may still reach this terminal, now or on a retry."""
+
+        return session_id in self._sessions
+
     def _require_session_locked(self, session_id: str) -> _TerminalReservation:
         session = self._sessions.get(session_id)
         if session is None:
