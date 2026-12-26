@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -9,9 +10,11 @@ import httpx
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from nebula.v3 import execution_kernel
 from nebula.v3.chat import ChatService
 from nebula.v3.database import Database
 from nebula.v3.harnesses import HarnessRuntimeService
+from nebula.v3.host_load import HostLoadGate, HostLoadMonitor, HostLoadSnapshot
 from nebula.v3.storage import NebulaStore
 from nebula.v3.setup import SetupService
 from nebula.v3.async_utils import drain_callback_tasks, finish_cleanup
@@ -20,6 +23,35 @@ from nebula.v3.async_utils import drain_callback_tasks, finish_cleanup
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+class QuietHostMonitor(HostLoadMonitor):
+    """An idle host, whatever this machine is doing."""
+
+    def cached(self):
+        return self.sample()
+
+    def sample(self):
+        return HostLoadSnapshot(
+            sampled_at=time.monotonic(),
+            cpu_capacity=8,
+            cpu_ratio=0.1,
+            memory_available_ratio=0.9,
+            busy=False,
+            reason=None,
+            measurements_available=True,
+        )
+
+
+class QuietHostLoadGate(HostLoadGate):
+    """``create_app``'s default gate in tests, so a busy machine defers no turn.
+
+    A test of the gate passes ``host_load_gate`` (or replaces
+    ``app.state.host_load.monitor``) and gets exactly that.
+    """
+
+    def __init__(self, monitor=None):
+        super().__init__(monitor or QuietHostMonitor())
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +92,7 @@ async def close_database_handles(monkeypatch, anyio_backend):
         original_setup(self, *args, **kwargs)
         services.append(self)
 
+    monkeypatch.setattr(execution_kernel, "HostLoadGate", QuietHostLoadGate)
     monkeypatch.setattr(SetupService, "__init__", setup)
     monkeypatch.setattr(AsyncTestClient, "__init__", client)
     monkeypatch.setattr(Database, "__init__", database)

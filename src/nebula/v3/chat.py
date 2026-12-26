@@ -30,7 +30,7 @@ from sqlalchemy import select
 
 from .async_utils import async_done_callback, call_async, finish_cleanup
 
-from .async_utils import off_loop, resolve_workspace
+from .async_utils import off_loop, resolve_workspace, settle_tasks
 
 from .diagnostics import (
     create_diagnostic_task,
@@ -51,6 +51,7 @@ import logging
 import math
 import re
 import threading
+import time
 import weakref
 from collections import OrderedDict
 from collections.abc import (
@@ -2900,6 +2901,8 @@ CALLBACK_STALL_ENV = "NEBULA_CALLBACK_STALL_SECONDS"
 _CALLBACK_STALL_DEFAULT_SECONDS = 20 * 60
 _CALLBACK_STALL_MIN_SECONDS = 60
 _CALLBACK_STALL_MAX_SECONDS = 24 * 60 * 60
+# How long shutdown lets subagent stops and reply checks that began finish.
+SHUTDOWN_SETTLE_SECONDS = 5.0
 
 
 def callback_stall_seconds() -> int:
@@ -5389,9 +5392,8 @@ class ChatService:
             asyncio.get_running_loop()
         except RuntimeError:  # diagnostic-expected: without an event loop, subagent restart reconciliation settles the children
             return
-        create_diagnostic_task(
+        self.subagents.start_background(
             self._release_settled_turn(turn_id),
-            feature="chat",
             event_code="chat.restart_recovery.release_settled_turn",
             failure_message="Subagents of a settled interrupted response could not be stopped.",
             name=f"nebula-settle-interrupted-{turn_id}",
@@ -7514,6 +7516,14 @@ class ChatService:
     async def shutdown(self) -> None:
         # Cancellation below is Core stopping, not an operator stop.
         self.shutting_down = True
+        # A subagent stop or a saved reply's promise check already began, so it
+        # finishes before the turns are cancelled. A goal's stop that is cut
+        # off is completed at startup (``finish_goal_budget_stops``).
+        deadline = time.monotonic() + SHUTDOWN_SETTLE_SECONDS
+        await settle_tasks(
+            self.subagents.background_tasks | self._butler_turn_tasks,
+            SHUTDOWN_SETTLE_SECONDS,
+        )
         tasks = [
             task
             for runtime in self._active_provider_turns.values()
@@ -7535,6 +7545,14 @@ class ChatService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # A turn that just ended may have charged its goal past the budget.
+        while self.subagents.background_tasks or self._butler_turn_tasks:
+            await settle_tasks(
+                self.subagents.background_tasks | self._butler_turn_tasks,
+                deadline - time.monotonic(),
+            )
+            # Lets the finished tasks leave their sets.
+            await asyncio.sleep(0)
         self._active_provider_turns.clear()
 
     async def _publish_provider_events(

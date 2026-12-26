@@ -245,7 +245,7 @@ def _stem(word: str) -> str:
 @lru_cache(maxsize=None)
 def _topic_words(article: OperatorHelpArticle) -> frozenset[str]:
     text = f"{article.title} {' '.join(article.keywords)}".casefold()
-    return frozenset(_stem(word) for word in _WORD.findall(text))
+    return frozenset(_stem(word) for word in _plain_words(text))
 
 
 def _topic_share(
@@ -261,7 +261,7 @@ def _topic_share(
         (
             sum(
                 _stem(word) in topic
-                and (names_nebula or word.rstrip(".:/-") not in _SHARED_TOPIC_WORDS)
+                and (names_nebula or word not in _SHARED_TOPIC_WORDS)
                 for word in words
             )
             / len(words)
@@ -282,7 +282,8 @@ def _plain_words(text: str) -> set[str]:
     """``text``'s words without the punctuation that ends a clause
     ("error:", "unavailable.")."""
 
-    return {word.rstrip(".:/-") for word in _WORD.findall(text)}
+    words = (word.rstrip(".:/-") for word in _WORD.findall(text))
+    return {word for word in words if len(word) >= 3}
 
 
 def _selection_failure_lines(selection: str) -> list[str]:
@@ -369,7 +370,7 @@ def search_operator_help(
     terms = raw_terms - _STOP_WORDS - _FAILURE_MARKERS
     messages = [
         (
-            set(_WORD.findall(text.casefold())) - _STOP_WORDS - _FAILURE_MARKERS,
+            _plain_words(text.casefold()) - _STOP_WORDS - _FAILURE_MARKERS,
             bool(_plain_words(text.casefold()) & _NEBULA_SURFACES),
         )
         for text in queries

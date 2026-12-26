@@ -174,6 +174,25 @@ async def finish_cleanup(operation: Coroutine[Any, Any, _T]) -> _T:
     return result
 
 
+async def settle_tasks(tasks: set, timeout: float) -> bool:
+    """Let owned background tasks finish within ``timeout``, then cancel the rest.
+
+    Every task has ended when this returns, so none still holds a database
+    connection. False when any had to be cancelled. A failure stays with the
+    task's own diagnostics.
+    """
+
+    pending = {task for task in tasks if not task.done()}
+    if not pending:
+        return True
+    _, pending = await asyncio.wait(pending, timeout=max(0.0, timeout))
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    return not pending
+
+
 async def close_store_resources(stores) -> None:
     """Drain every store before disposal, preserving failures after cleanup."""
 

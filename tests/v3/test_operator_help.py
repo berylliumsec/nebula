@@ -199,6 +199,7 @@ def test_a_postgresql_question_about_nebula_gets_the_migration_runbook():
     )
     for question in (
         "move Nebula to PostgreSQL",
+        "Move Nebula to PostgreSQL.",
         "How do I migrate Nebula from SQLite to PostgreSQL?",
         "How do I set up PostgreSQL for Nebula Core?",
         "Core cannot connect to PostgreSQL",

@@ -672,7 +672,7 @@ async def test_fixed_runtime_retrieval_failures_are_terminal(
     assert (await store.get(StoredCall, "call-1")).status == ToolCallStatus.FAILED
 
 
-async def test_gateway_preserves_mcp_schema_and_name_on_denial():
+async def test_gateway_preserves_mcp_schema_and_name_on_denial(tmp_path):
     schema = {
         "type": "object",
         "properties": {"path": {"type": "string"}},
@@ -681,6 +681,8 @@ async def test_gateway_preserves_mcp_schema_and_name_on_denial():
     }
 
     class Gateway:
+        # The offered-catalog check reads through the store's read-only mode.
+        store = NebulaStore(tmp_path / "core.db")
         _gateway_offered_tool = HarnessRuntimeService._gateway_offered_tool
 
         async def _active_gateway_turn(self, session_id):

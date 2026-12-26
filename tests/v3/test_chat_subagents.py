@@ -1750,6 +1750,8 @@ async def test_subagents_stop_together_and_report_once(
     records = await chat.subagents.for_session(session_id)
     assert len(records) == 4
     await _until(lambda: len(provider.child_requests) == 4)
+    # The parent's own turn delivers once as it ends; that is not counted here.
+    await chat._active_provider_turns[parent_turn_id].task
 
     # Every stop must be under way before any may finish, and one fails.
     stop_turn, deliver = chat.stop_provider_turn, chat.subagents.deliver_pending
