@@ -124,6 +124,11 @@ _HERMES_PENDING = re.compile(
     r'<tool_call>\s*(?:\{\s*(?:"(?P<key>[a-z]*)(?P<closed>")?\s*)?)?'
 )
 
+# The tool a ``<tool_call>`` body names, also where the rest is unreadable.
+_TOOL_CALL_NAME = re.compile(
+    r'\s*(?:\{\s*"name"\s*:\s*"(?P<json>[^"]*)"|(?P<glm>[A-Za-z_][\w.-]*))'
+)
+
 # A ``<tool_call>`` tag that names its tool in a ``<tool_name>`` element.
 _NAMED_START = re.compile(r"<tool_call>\s*<tool_name>")
 _NAMED_HEAD = re.compile(r"\s*<tool_name>\s*(?P<name>[^<]*?)\s*</tool_name>\s*")
@@ -145,7 +150,9 @@ _PARAMETER_PENDING = re.compile(r'<parameter\s+name\s*=\s*"[A-Za-z0-9_.-]{0,128}
 _ELEMENT_CHILD = re.compile(
     r"<(?P<key>[A-Za-z_][\w.-]*)>(?P<value>.*?)</(?P=key)>\s*", re.DOTALL
 )
-_CODE_FENCE = "```"
+# A fence opens or closes at the start of a line; three backticks within one
+# are prose or part of an argument.
+_CODE_FENCE = re.compile(r"^[ \t]{0,3}```", re.MULTILINE)
 _INTEGER = re.compile(r"^-?\d+$")
 _NUMBER = re.compile(r"^-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?$")
 
@@ -208,45 +215,63 @@ class MarkupRecovery:
         return bool(self.calls)
 
 
-def _unfenced_start(pattern: re.Pattern[str], text: str) -> int | None:
+def _unfenced_start(pattern: re.Pattern[str], text: str, streaming: bool) -> int | None:
     """Where ``pattern`` first matches outside a fenced code block."""
 
     if _GLM_OPEN not in text:
         return None
     for match in pattern.finditer(text):
-        if not _in_code_fence(text, match.start()):
+        if not _fenced_example(text, match.start(), streaming):
             return match.start()
     return None
 
 
-def _glm_start(text: str) -> int | None:
+def _glm_start(text: str, streaming: bool) -> int | None:
     if _GLM_OPEN not in text:
         return None
-    first = _unfenced_start(_GLM_START, text)
+    first = _unfenced_start(_GLM_START, text, streaming)
     # A tag whose arguments follow before it closes is a frame too, even
     # when what sits between them is not a name Core could read.
     start = text.find(_GLM_OPEN)
     while start >= 0 and (first is None or start < first):
         close = text.find(_GLM_CLOSE, start)
         frame = text[start : close if close >= 0 else len(text)]
-        if any(tag in frame for tag in _GLM_ARGUMENT_TAGS) and not _in_code_fence(
-            text, start
+        if any(tag in frame for tag in _GLM_ARGUMENT_TAGS) and not _fenced_example(
+            text, start, streaming
         ):
             return start
         start = text.find(_GLM_OPEN, start + 1)
     return first
 
 
+def open_code_fence(text: str) -> bool:
+    """Whether ``text`` ends inside a fenced code block."""
+
+    return len(_CODE_FENCE.findall(text)) % 2 == 1
+
+
 def _in_code_fence(text: str, index: int) -> bool:
-    return text.count(_CODE_FENCE, 0, index) % 2 == 1
+    return open_code_fence(text[:index])
+
+
+def _fenced_example(text: str, index: int, streaming: bool) -> bool:
+    """Whether a tag at ``index`` is shown in a code block rather than meant.
+
+    A block that never closes is a call the model was cut off in, which only
+    a finished reply can tell.
+    """
+
+    return _in_code_fence(text, index) and (
+        streaming or _CODE_FENCE.search(text, index) is not None
+    )
 
 
 def _line_start(text: str, index: int) -> bool:
     return not text[text.rfind("\n", 0, index) + 1 : index].strip()
 
 
-def _named_start(text: str) -> int | None:
-    return _unfenced_start(_NAMED_START, text)
+def _named_start(text: str, streaming: bool) -> int | None:
+    return _unfenced_start(_NAMED_START, text, streaming)
 
 
 def _parameter_start(text: str) -> int | None:
@@ -263,8 +288,8 @@ def _parameter_start(text: str) -> int | None:
     return None
 
 
-def _hermes_start(text: str) -> int | None:
-    return _unfenced_start(_HERMES_START, text)
+def _hermes_start(text: str, streaming: bool) -> int | None:
+    return _unfenced_start(_HERMES_START, text, streaming)
 
 
 def _deepseek_start(text: str) -> int | None:
@@ -274,21 +299,21 @@ def _deepseek_start(text: str) -> int | None:
     return match.start() if match is not None else None
 
 
-def frame_start(text: str) -> int | None:
+def frame_start(text: str, *, streaming: bool = False) -> int | None:
     """Where the first native tool frame in ``text`` begins, or ``None``.
 
     A caller asks after :func:`recover` has taken every frame it could read,
     so a frame still in the text is one Core could not read, and nothing
-    from there on is an answer.
+    from there on is an answer. ``streaming`` says that more text may follow.
     """
 
     starts = [
         start
         for start in (
             dsml.frame_start(text),
-            _glm_start(text),
-            _named_start(text),
-            _hermes_start(text),
+            _glm_start(text, streaming),
+            _named_start(text, streaming),
+            _hermes_start(text, streaming),
             _deepseek_start(text),
             _parameter_start(text),
         )
@@ -589,7 +614,7 @@ def _parse_named(body: str, tools: ToolSchemas) -> list[MarkupCall] | None:
 
 
 def _parse_tool_call(
-    frame: re.Match[str], tools: ToolSchemas | None
+    frame: re.Match[str], before: str, tools: ToolSchemas | None
 ) -> list[MarkupCall] | None:
     """GLM names the tool first; Qwen and Hermes write one JSON object.
 
@@ -604,17 +629,34 @@ def _parse_tool_call(
         calls = _parse_named(body, tools)
     else:
         calls = _parse_glm(body)
-    if _in_code_fence(frame.string, frame.start()) and not (
+    if open_code_fence(before) and not (
         calls and all(call.name in (tools or {}) for call in calls)
     ):
-        return []
+        named = _TOOL_CALL_NAME.match(body)
+        name = (named.group("json") or named.group("glm")) if named else None
+        if calls or name not in (tools or {}):
+            return []
+        # A call to an offered tool that Core cannot read. Left in the text it
+        # would pass for an example, and the model would never hear of it.
+        return [
+            MarkupCall(
+                name=str(name),
+                arguments={},
+                markup="hermes" if named and named.group("json") else "glm",
+                invalid_reason=(
+                    "the call was written as text markup that could not be read"
+                ),
+            )
+        ]
     return calls
 
 
-def _parse_parameters(frame: re.Match[str], tools: ToolSchemas) -> list[MarkupCall]:
+def _parse_parameters(
+    frame: re.Match[str], before: str, tools: ToolSchemas
+) -> list[MarkupCall]:
     """Bare parameters, one of which names an offered tool; ``[]`` when not."""
 
-    if _in_code_fence(frame.string, frame.start()):
+    if open_code_fence(before):
         return []
     pairs = [
         (parameter.group("key").strip(), parameter.group("value"))
@@ -631,10 +673,12 @@ def _parse_parameters(frame: re.Match[str], tools: ToolSchemas) -> list[MarkupCa
     return [_schema_call(name, arguments, schema, "parameters")]
 
 
-def _parse_element(frame: re.Match[str], tools: ToolSchemas) -> list[MarkupCall]:
+def _parse_element(
+    frame: re.Match[str], before: str, tools: ToolSchemas
+) -> list[MarkupCall]:
     """An offered tool's element holding argument elements; ``[]`` when not."""
 
-    if _in_code_fence(frame.string, frame.start()):
+    if open_code_fence(before):
         return []
     name = frame.group("name")
     body = frame.group("body")
@@ -709,16 +753,20 @@ def _parse_deepseek(body: str) -> list[MarkupCall] | None:
 def _recover_frames(
     text: str,
     frames: re.Pattern[str],
-    parse: Callable[[re.Match[str]], list[MarkupCall] | None],
+    parse: Callable[[re.Match[str], str], list[MarkupCall] | None],
     budget: int,
 ) -> tuple[list[MarkupCall], str, int]:
+    """Read each frame, given the text before it without earlier calls."""
+
     calls: list[MarkupCall] = []
     pieces: list[str] = []
     unparsed = 0
     cursor = 0
     for frame in frames.finditer(text):
         parsed = (
-            parse(frame) if len(frame.group(0)) <= dsml.MAX_FRAME_CHARACTERS else None
+            parse(frame, "".join([*pieces, text[cursor : frame.start()]]))
+            if len(frame.group(0)) <= dsml.MAX_FRAME_CHARACTERS
+            else None
         )
         if parsed == []:
             # Markup that only resembles a frame (prose about a tag): not a
@@ -745,12 +793,16 @@ def _recover(
     remaining = found.text
     unparsed = found.unparsed_frames
     grammars: list[
-        tuple[str, re.Pattern[str], Callable[[re.Match[str]], list[MarkupCall] | None]]
+        tuple[
+            str,
+            re.Pattern[str],
+            Callable[[re.Match[str], str], list[MarkupCall] | None],
+        ]
     ] = [
         (
             "tool\u2581calls\u2581begin",
             _DS_FRAME,
-            lambda frame: _parse_deepseek(frame.group("body")),
+            lambda frame, _before: _parse_deepseek(frame.group("body")),
         )
     ]
     if tagged:
@@ -759,7 +811,7 @@ def _recover(
             (
                 _GLM_OPEN,
                 _GLM_FRAME,
-                lambda frame: _parse_tool_call(frame, tools),
+                lambda frame, before: _parse_tool_call(frame, before, tools),
             ),
         )
         if tools:
@@ -767,14 +819,14 @@ def _recover(
                 (
                     "<parameter",
                     _PARAMETER_RUN,
-                    lambda frame: _parse_parameters(frame, tools),
+                    lambda frame, before: _parse_parameters(frame, before, tools),
                 )
             )
             grammars.append(
                 (
                     "<",
                     _element_frames(tools),
-                    lambda frame: _parse_element(frame, tools),
+                    lambda frame, before: _parse_element(frame, before, tools),
                 )
             )
     for marker, frames, parse in grammars:

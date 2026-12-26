@@ -671,6 +671,16 @@ async def test_the_next_report_restarts_workers_that_could_not_be_replaced(tmp_p
         facts = await executor.observe()
         assert facts["executor_state"] == "failed" and facts["error"]
 
+        # The first restart fails too, as it may while the host stays busy.
+        class BusyPool(CpuWorkerPool):
+            _spawn = no_replacement
+
+        executor.pool_factory = BusyPool
+        with pytest.raises(CpuWorkerBusy, match="retry the saved report"):
+            await executor.run(identify)
+        await until(lambda: executor.state == "failed")
+
+        executor.pool_factory = CpuWorkerPool
         with pytest.raises(CpuWorkerBusy, match="retry the saved report"):
             await executor.run(identify)
         await until(lambda: executor.state == "running")

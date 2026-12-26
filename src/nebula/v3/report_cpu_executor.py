@@ -127,7 +127,10 @@ class ReportCpuExecutor:
         except Exception as exc:
             self.state = "failed"
             self._accepting = False
-            self.error = "Background PDF workers could not apply the setting. Save again to retry."
+            self.error = (
+                "Background PDF workers could not apply the setting. Save again to "
+                "retry; the next report also tries again."
+            )
             record_caught_exception(
                 "reports",
                 "reports.cpu_activation.apply_failed",
@@ -171,10 +174,13 @@ class ReportCpuExecutor:
             self._legacy.add(task)
             task.add_done_callback(async_done_callback(self._legacy.discard))
             return await asyncio.shield(task)
-        if self.pool is not None and self.pool.broken and self._accepting:
-            # A lost worker could not be replaced. Start the pool again for the
-            # next report instead of leaving it dead until the budget is saved.
-            await self.request(self.enabled, self.limit)
+        if self.enabled and (
+            self.state == "failed" or (self.pool is not None and self.pool.broken)
+        ):
+            # A lost worker could not be replaced, or the last start failed.
+            # Start again for the next report instead of leaving the workers
+            # dead until the budget is saved.
+            await self.request(True, self.limit)
         if not self._accepting or self.pool is None:
             raise CpuWorkerBusy(
                 "Background PDF workers are changing or unavailable; retry the saved report."

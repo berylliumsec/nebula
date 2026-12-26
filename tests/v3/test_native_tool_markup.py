@@ -22,6 +22,7 @@ import pytest
 
 from nebula.v3.chat import (
     _final_answer_problem,
+    _is_routing_answer,
     _operator_answer_text,
     _StreamedAnswer,
 )
@@ -694,6 +695,53 @@ async def test_a_fenced_example_of_a_tool_call_is_an_answer(example, tools):
     answer = _StreamedAnswer()
     shown = "".join(answer.push(piece) for piece in _pieces(text, 3))
     assert shown + answer.held_tail(text) == text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '\n{"name": "%s", "arguments": {"command": "echo "hi""}}\n</tool_call>\n```',
+        "%s\n<arg_key>command</arg_key>\necho 42\n</tool_call>\n```",
+        '\n{"name": "%s", "arguments": {"command": "id"',
+        "%s\n<arg_key>command</arg_key>\n<arg_value>id",
+    ],
+    ids=["bad-json", "bad-glm", "cut-off-json", "cut-off-glm"],
+)
+async def test_an_unreadable_fenced_call_is_never_the_answer(body):
+    response, _ = await _reply(
+        DEEPSEEK,
+        ["I will check.\n```json\n<tool_call>" + body % COMMAND_WIRE],
+        streamed=False,
+        tools=[COMMAND_TOOL],
+    )
+
+    # The model hears that the call was unreadable, or the reply is quarantined.
+    if response.tool_calls:
+        [call] = response.tool_calls
+        assert call.name == "ssh.run_command" and call.arguments == {}
+        assert "could not be read" in call.invalid_reason
+    else:
+        assert not _is_routing_answer(response)
+    assert "<tool_call>" not in _operator_answer_text(response.text)
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "Mark code with ``` first.\n",
+        '<tool_call>\n{"name": "other_tool", "arguments": {"text": "a ``` b"}}\n</tool_call>\n',
+        "<tool_call>other_tool\n<arg_key>text</arg_key>\n<arg_value>\n```\nx</arg_value>\n</tool_call>\n",
+    ],
+    ids=["inline", "argument", "argument-line"],
+)
+async def test_backticks_that_open_no_code_block_hide_no_call(before):
+    call = '<tool_call>\n{"name": "missing_tool", "arguments": {}}\n</tool_call>'
+    response, _ = await _reply(
+        DEEPSEEK, [before + call], streamed=False, tools=[COMMAND_TOOL]
+    )
+
+    assert response.tool_calls[-1].name == "missing_tool"
+    assert "<tool_call>" not in response.text
 
 
 async def test_a_fenced_call_to_an_offered_tool_is_still_a_call():
