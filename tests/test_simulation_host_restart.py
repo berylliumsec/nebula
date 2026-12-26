@@ -447,6 +447,84 @@ def test_host_switch_starts_again_a_release_that_exits_before_ready(
     assert host.supervisor["version"] == NEW and host.active() == "active"
 
 
+def test_activation_resumes_after_a_stop_that_was_interrupted(
+    host: Unit, monkeypatch
+) -> None:
+    """The deployer died after the stop took Core down and before it selected
+    the release. No Core is left to answer the quiet-boundary check, and only
+    the rerun can start one."""
+    stop = deployer.stop_supervisor_service
+
+    def killed(identity):
+        stop(identity)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(deployer, "stop_supervisor_service", killed)
+        with pytest.raises(KeyboardInterrupt):
+            deployer.activate_supervisor_host(promotion_record(), NEW)
+    record = deployer.state()
+    boundary = record["host_activation"]["restart_boundary"]
+    assert record["host_activation"]["state"] == "prepared"
+    assert host.active() == "inactive"
+    live = deployer.api
+
+    def api():
+        if host.active() != "active":
+            raise ConnectionRefusedError("Core is down")
+        return live()
+
+    monkeypatch.setattr(deployer, "api", api)
+
+    result = deployer.activate_supervisor_host(record, NEW)
+
+    assert result["status"] == "host_activated"
+    assert host.active() == "active" and host.supervisor["version"] == NEW
+    assert deployer.state()["host_activation"]["restart_boundary"] == boundary
+
+
+PROJECT = "7c1e0a52-3f4b-4d6e-9a80-2b5c6d7e8f90"
+WORKER = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+
+
+@pytest.mark.parametrize("change", ["opened", "retired"])
+def test_ordinary_project_activity_does_not_fail_the_host_swap(
+    host: Unit, monkeypatch, change: str
+) -> None:
+    """While the supervisor is replaced Core still targets the old release."""
+
+    def owned(runtime_id: str | None, fence: int) -> dict:
+        status = {**status_for(), "target_execution_version": OLD}
+        status["projects"].append(
+            {
+                "project_id": PROJECT,
+                "runtime_id": runtime_id,
+                "runtime_version": OLD if runtime_id else None,
+                "fencing_token": fence,
+            }
+        )
+        return status
+
+    before, after = (
+        (owned(None, 3), owned(WORKER, 4))
+        if change == "opened"
+        else (owned(WORKER, 3), owned(None, 3))
+    )
+    health = host.health
+
+    def read():
+        value, _status = health()
+        return value, after if value["commit"] == NEW else before
+
+    monkeypatch.setattr(deployer, "read_supervisor_health", read)
+    monkeypatch.setattr(deployer, "_readonly_postgres_rows", lambda _query: ["one"])
+
+    result = deployer.activate_supervisor_host(promotion_record(), NEW)
+
+    assert result["status"] == "host_activated"
+    assert result["retained_project_owners"] == 1
+
+
 def test_rollback_host_resumes_a_restore_left_with_no_supervisor(
     host: Unit,
 ) -> None:
@@ -726,9 +804,16 @@ def test_host_reconnect_support_follows_commit_ancestry(
     def git(*argv: str) -> str:
         return subprocess.run(
             ["git", "-C", str(tmp_path), *argv],
-            check=True, capture_output=True, text=True,
-            env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"},
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@t",
+            },
         ).stdout.strip()
 
     git("init", "-q")
@@ -762,6 +847,8 @@ class HoldingCore(QuietCore):
             if self.held_reads > 2:
                 # Core stopped the held project's turn after its grace.
                 return [{"session_id": "chat-1", "state": "idle"}]
+        if path == "engagements/project-1/hold":
+            return {"held": True, "active_turns": 1}
         return super().get(path, **parameters)
 
 
@@ -773,7 +860,9 @@ def _holding(monkeypatch: pytest.MonkeyPatch, core: HoldingCore) -> None:
         parts = path.split("/")
         if path.endswith("/release"):
             core.released.append(parts[3])
-            return {"hold": {"id": parts[3], "status": "released", "restored_goals": []}}
+            return {
+                "hold": {"id": parts[3], "status": "released", "restored_goals": []}
+            }
         hold_id = f"hold-{parts[1]}"
         core.holds[parts[1]] = {**payload, "key": idempotency_key}
         return {"hold": {"id": hold_id, "status": "holding"}}
@@ -859,7 +948,9 @@ def test_unrouted_hold_falls_back_to_the_bounded_wait(
     monkeypatch.setattr(deployer, "STATE", tmp_path / "deployer-state.json")
 
     def missing(*_args, **_kwargs):
-        raise HTTPError("u", 404, "Not Found", {}, io.BytesIO(b'{"detail":"Not Found"}'))
+        raise HTTPError(
+            "u", 404, "Not Found", {}, io.BytesIO(b'{"detail":"Not Found"}')
+        )
 
     monkeypatch.setattr(deployer, "core_write", missing)
     assert (
@@ -871,7 +962,10 @@ def test_unrouted_hold_falls_back_to_the_bounded_wait(
 
     def unknown(*_args, **_kwargs):
         raise HTTPError(
-            "u", 404, "Not Found", {},
+            "u",
+            404,
+            "Not Found",
+            {},
             io.BytesIO(b'{"detail":"engagements entity not found: project-1"}'),
         )
 
@@ -928,6 +1022,9 @@ class ProjectHoldCore:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         self.busy: set[str] = set()
+        # Projects with an interrupted chat that waits for the operator.
+        self.waiting: set[str] = set()
+        self.release_bodies: dict[str, dict] = {}
         self.active: dict[str, dict] = {}
         self.requests: dict[str, dict] = {}
         self.fault: str | None = None
@@ -942,7 +1039,10 @@ class ProjectHoldCore:
         monkeypatch.setattr(
             deployer,
             "_restart_boundary_activity",
-            lambda _core: dict.fromkeys(self.busy, {}),
+            lambda _core: {
+                **{item: {"turns": [f"waiting-{item}"]} for item in self.waiting},
+                **{item: {"turns": [f"running-{item}"]} for item in self.busy},
+            },
         )
 
     @staticmethod
@@ -972,6 +1072,9 @@ class ProjectHoldCore:
         fault, self.fault = self.fault, None
         if parts[-1] == "release":
             hold = self.active.get(parts[1])
+            # Core refuses a used key that comes back with another body.
+            if self.release_bodies.setdefault(idempotency_key, payload) != payload:
+                raise self.error(409, "idempotency key already accepted")
             assert hold is not None and hold["id"] == parts[3]
             if fault == "receipt":
                 return {"state": "accepted", "receipt": {"command_id": "release"}}
@@ -1004,8 +1107,13 @@ class ProjectHoldCore:
             return {"command_id": key, "state": "succeeded"}
         if path.startswith("runtime/requests/"):
             return self.requests[unquote(path.split("/")[2])]
-        hold = self.active.get(path.split("/")[1])
-        return {"held": hold is not None, "hold": hold}
+        project = path.split("/")[1]
+        hold = self.active.get(project)
+        return {
+            "held": hold is not None,
+            "hold": hold,
+            "active_turns": int(project in self.busy),
+        }
 
     read = get
 
@@ -1168,6 +1276,89 @@ def test_an_unconfirmed_release_stays_saved(hold_core: ProjectHoldCore) -> None:
     hold_core.fault = "receipt"
     assert "project-1" in deployer.release_project_holds(reason="done")["failed"]
     assert set(deployer._saved_holds()) == {"project-1"}
+
+
+def test_a_release_can_be_retried_with_another_reason(
+    hold_core: ProjectHoldCore,
+) -> None:
+    deployer.hold_command(["project-1"], "stop", 0)
+    hold_core.fault = "receipt"
+    deployer.release_project_holds(reason="Core supervisor restart finished")
+
+    result = deployer.release_project_holds(reason="Released by the operator")
+
+    assert set(result["released"]) == {"project-1"} and result["failed"] == {}
+    assert not hold_core.active and deployer._saved_holds() == {}
+
+
+def test_hold_finishes_when_only_an_operators_answer_is_missing(
+    hold_core: ProjectHoldCore,
+) -> None:
+    """An interrupted chat never turns idle by itself, but it runs nothing."""
+    hold_core.waiting = {"project-1"}
+
+    result = deployer.hold_command(["project-1"], "stop", 0)
+
+    assert result["holds"] == {"project-1": "hold-1"}
+    assert result["waiting_turns"] == {"project-1": ["waiting-project-1"]}
+    # A turn that still runs keeps the project busy.
+    hold_core.busy = {"project-1"}
+    with pytest.raises(RuntimeError, match="did not stop within"):
+        deployer.hold_command(["project-1"], "stop", 0)
+
+
+def test_release_holds_releases_only_the_named_project(
+    hold_core: ProjectHoldCore, monkeypatch, tmp_path: Path, capsys
+) -> None:
+    deployer.hold_command(["project-1", "project-2"], "stop", 0)
+    monkeypatch.setattr(deployer, "checked_host", lambda: None)
+    monkeypatch.setattr(deployer, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["x", "release-holds", "--project", "project-1", "--project", "typo"],
+    )
+
+    deployer.main()
+
+    result = json.loads(capsys.readouterr().out)
+    assert set(result["released"]) == {"project-1"}
+    assert set(result["failed"]) == {"typo"}
+    assert set(hold_core.active) == set(deployer._saved_holds()) == {"project-2"}
+
+
+def test_status_is_readable_while_a_promotion_holds_the_lock(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(deployer, "checked_host", lambda: None)
+    monkeypatch.setattr(deployer, "ROOT", tmp_path)
+    monkeypatch.setattr(deployer, "STATE", tmp_path / "deployer-state.json")
+    deployer.atomic_json(deployer.STATE, {"pending": NEW})
+    monkeypatch.setattr(sys, "argv", ["x", "status"])
+    path = tmp_path / ".deploy.lock"
+    with path.open("a+") as lock:
+        assert deployer.acquire_deploy_lock(lock, path, "promote") is None
+        assert deployer.main() == 0
+    assert json.loads(capsys.readouterr().out)["pending"] == NEW
+
+
+def test_state_reaches_the_disk_before_it_replaces_the_last_one(
+    monkeypatch, tmp_path: Path
+) -> None:
+    order: list[str] = []
+    fsync, replace = os.fsync, os.replace
+    monkeypatch.setattr(
+        deployer.os, "fsync", lambda fd: (order.append("fsync"), fsync(fd))[1]
+    )
+    monkeypatch.setattr(
+        deployer.os, "replace", lambda a, b: (order.append("replace"), replace(a, b))[1]
+    )
+
+    deployer.atomic_json(tmp_path / "state.json", {"a": 1})
+
+    assert order == ["fsync", "replace", "fsync"]
+    assert json.loads((tmp_path / "state.json").read_text()) == {"a": 1}
+    assert (tmp_path / "state.json").stat().st_mode & 0o777 == 0o600
 
 
 def test_an_operator_stop_takes_over_a_restart_hold(
