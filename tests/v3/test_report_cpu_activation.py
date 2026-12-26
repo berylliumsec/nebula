@@ -15,13 +15,13 @@ import pytest
 
 from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
-from nebula.v3.cpu_workers import CpuWorkerBusy, CpuWorkerPool
+from nebula.v3.cpu_workers import CpuWorkerBusy, CpuWorkerLost, CpuWorkerPool
 from nebula.v3.domain import Artifact, Engagement, Observation, Report, ReportRender
 from nebula.v3.memory_policy import MemoryEnforcementUnavailable
 from nebula.v3.report_cpu_executor import ReportCpuExecutor
 from nebula.v3.reporting import ReportRenderError
 from nebula.v3.storage import NebulaStore
-from tests.v3.cpu_worker_fixtures import hold, identify
+from tests.v3.cpu_worker_fixtures import exit_worker, hold, identify
 from tests.v3.test_cpu_workers import until
 
 HEADERS = {"Authorization": "Bearer synthetic-cpu-activation"}
@@ -648,3 +648,33 @@ async def test_later_core_startup_failure_stops_restored_workers(tmp_path, monke
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_the_next_report_restarts_workers_that_could_not_be_replaced(tmp_path):
+    executor = ReportCpuExecutor()
+    try:
+        await executor.request(True, 1)
+        await until(lambda: executor.state == "running")
+        pool = executor.pool
+
+        async def no_replacement(*_args, **_options):
+            raise TimeoutError("the host was too busy to start a worker")
+
+        pool._spawn = no_replacement
+        running = asyncio.create_task(
+            executor.run(exit_worker, str(tmp_path / "executed"))
+        )
+        queued = asyncio.create_task(executor.run(identify, "queued"))
+        results = await asyncio.gather(running, queued, return_exceptions=True)
+        assert [type(result) for result in results] == [CpuWorkerLost, CpuWorkerLost]
+        await until(lambda: pool.broken)
+        facts = await executor.observe()
+        assert facts["executor_state"] == "failed" and facts["error"]
+
+        with pytest.raises(CpuWorkerBusy, match="retry the saved report"):
+            await executor.run(identify)
+        await until(lambda: executor.state == "running")
+        assert (await executor.run(identify, "after"))[1] == "after"
+        assert (await executor.observe())["error"] is None
+    finally:
+        await executor.shutdown()

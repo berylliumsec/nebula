@@ -171,6 +171,10 @@ class ReportCpuExecutor:
             self._legacy.add(task)
             task.add_done_callback(async_done_callback(self._legacy.discard))
             return await asyncio.shield(task)
+        if self.pool is not None and self.pool.broken and self._accepting:
+            # A lost worker could not be replaced. Start the pool again for the
+            # next report instead of leaving it dead until the budget is saved.
+            await self.request(self.enabled, self.limit)
         if not self._accepting or self.pool is None:
             raise CpuWorkerBusy(
                 "Background PDF workers are changing or unavailable; retry the saved report."
@@ -205,7 +209,12 @@ class ReportCpuExecutor:
             "applied_cpu_limit": float(observed) if observed is not None else None,
             "worker_pids": [worker["pid"] for worker in live],
             "worker_affinities": affinities,
-            "error": self.error,
+            "error": self.error
+            or (
+                "Background PDF workers stopped. The next report starts them again."
+                if snapshot.get("broken")
+                else None
+            ),
         }
 
     async def _stop_pool(self) -> None:

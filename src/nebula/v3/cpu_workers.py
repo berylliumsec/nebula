@@ -423,7 +423,9 @@ class CpuWorkerPool:
                         stage="cpu-worker",
                     )
                     self._broken = True
-                    self._cancel_pending()
+                    self._fail_pending(
+                        CpuWorkerLost("CPU workers stopped; retry the saved report")
+                    )
                     self._wake.set()
                     return
                 replacement.cpu_seconds += worker.cpu_seconds
@@ -436,6 +438,17 @@ class CpuWorkerPool:
             job = self._pending.popleft()
             job.result.cancel()
             self._release(job)
+
+    def _fail_pending(self, error: CpuWorkerError) -> None:
+        while self._pending:
+            job = self._pending.popleft()
+            if not job.result.done():
+                job.result.set_exception(error)
+            self._release(job)
+
+    @property
+    def broken(self) -> bool:
+        return self._broken
 
     async def shutdown(self) -> None:
         self._closed = True

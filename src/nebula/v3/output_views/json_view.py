@@ -18,6 +18,9 @@ _SHOWN_VALUE = 256
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
 def _truncate(value: str, maximum: int) -> str:
     encoded = value.encode("utf-8")
     if len(encoded) <= maximum:
@@ -75,7 +78,13 @@ def load_document(stream: BinaryIO, size: int) -> Any:
             "json view limit; use tool_output.search without view"
         )
     try:
-        return json.loads(stream.read())
+        document = json.loads(stream.read())
+        text = json.dumps(document, ensure_ascii=False)
+        if _LONE_SURROGATE.search(text):
+            # Half an emoji, which JavaScript leaves when it cuts a string. No
+            # view or answer can encode it.
+            document = json.loads(_LONE_SURROGATE.sub("\ufffd", text))
+        return document
     except (ValueError, RecursionError) as exc:
         raise ViewQueryError(
             "this output is not a complete JSON document; use tool_output.search without view"

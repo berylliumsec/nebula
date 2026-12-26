@@ -669,6 +669,45 @@ async def test_prose_that_mentions_xml_tool_markup_is_an_answer(text):
     assert _operator_answer_text(response.text) == text
 
 
+FENCED_EXAMPLES = pytest.mark.parametrize(
+    "example",
+    [
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Oslo"}}\n</tool_call>',
+        "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Oslo</arg_value>\n</tool_call>",
+        "<tool_call>\n<tool_name>get_weather</tool_name>\n</tool_call>",
+        # Not even a complete call.
+        '<tool_call>\n{"name": "get_weather", ...}\n</tool_call>',
+    ],
+    ids=["hermes", "glm", "named", "sketch"],
+)
+
+
+@FENCED_EXAMPLES
+@pytest.mark.parametrize("tools", [None, [COMMAND_TOOL]], ids=["no-tools", "tools"])
+async def test_a_fenced_example_of_a_tool_call_is_an_answer(example, tools):
+    text = f"Qwen writes a call like this:\n```xml\n{example}\n```\nThen it waits."
+    options = {"tools": tools} if tools else {}
+    response, _ = await _reply(DEEPSEEK, [text], streamed=False, **options)
+
+    assert response.tool_calls == []
+    assert _operator_answer_text(response.text) == text
+    answer = _StreamedAnswer()
+    shown = "".join(answer.push(piece) for piece in _pieces(text, 3))
+    assert shown + answer.held_tail(text) == text
+
+
+async def test_a_fenced_call_to_an_offered_tool_is_still_a_call():
+    call = json.dumps({"name": COMMAND_WIRE, "arguments": {"command": "echo 42"}})
+    response, _ = await _reply(
+        DEEPSEEK,
+        [f"```xml\n<tool_call>\n{call}\n</tool_call>\n```"],
+        streamed=False,
+        tools=[COMMAND_TOOL],
+    )
+
+    assert _calls(response) == [("ssh.run_command", {"command": "echo 42"})]
+
+
 @pytest.mark.parametrize(
     ("markup", "reason"),
     [
