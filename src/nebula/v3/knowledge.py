@@ -21,7 +21,7 @@ import shutil
 import socket
 import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -37,9 +37,15 @@ from pypdf import PdfReader
 
 from .artifacts import ArtifactIntegrityError, ArtifactStore
 from .domain import Artifact, Engagement, KnowledgeSource, LibraryItem, utc_now
-from .knowledge_index import KnowledgeIndex, KnowledgeIndexError
+from .async_utils import finish_cleanup
+from .database import RuntimeIndexStateRow
+from .knowledge_index import (
+    KnowledgeIndex,
+    KnowledgeIndexError,
+    KnowledgeIndexUnconfirmed,
+)
 from .index_calls import index_call, index_digest
-from .storage import ConflictError, NebulaStore, revision_conflict
+from .storage import ConflictError, NebulaStore, NotFoundError, revision_conflict
 
 MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
 MAX_EXTRACTED_CHARACTERS = 4 * 1024 * 1024
@@ -119,6 +125,93 @@ async def _finish_index(
     return await store.update(
         model, current.id, {"status": status}, expected_revision=current.revision
     )
+
+
+async def remove_from_index(
+    store: NebulaStore, delete: Callable[[str], None], source_id: str
+) -> None:
+    """Remove a deleted source's chunks, trusting the saved result if unsure."""
+
+    try:
+        await index_call(delete, source_id)
+    except KnowledgeIndexUnconfirmed:
+        async with store.database.session() as session:
+            state = await session.get(RuntimeIndexStateRow, source_id)
+        if state is None or state.state != "deleted":
+            raise
+
+
+async def _published(store: NebulaStore, submitted: _IndexSource) -> bool:
+    """Whether the host saved this exact index request as ready."""
+
+    async with store.database.session() as session:
+        state = await session.get(RuntimeIndexStateRow, submitted.id)
+        return (
+            state is not None
+            and state.state == "ready"
+            and state.request_id == submitted.metadata.get("runtime_index_request")
+            and state.digest == submitted.metadata.get("runtime_index_digest")
+        )
+
+
+async def _write_index(
+    store: NebulaStore,
+    upsert: Callable[..., None],
+    submitted: _IndexSource,
+    chunks: list[dict[str, Any]],
+) -> None:
+    try:
+        await index_call(upsert, submitted, chunks)
+    except KnowledgeIndexUnconfirmed:
+        # The host has finished with the write; what it saved is the result.
+        if not await _published(store, submitted):
+            raise
+
+
+async def _publish_index(
+    store: NebulaStore,
+    model: type[_IndexSource],
+    upsert: Callable[..., None],
+    submitted: _IndexSource,
+    chunks: list[dict[str, Any]],
+) -> _IndexSource:
+    """Index a saved source and save the outcome, even if the caller leaves."""
+
+    async def publish() -> _IndexSource:
+        try:
+            await _write_index(store, upsert, submitted, chunks)
+        except KnowledgeIndexError as exc:
+            errored = await _finish_index(store, model, submitted, "error")
+            if isinstance(errored, KnowledgeSource):
+                raise KnowledgeSourceIndexError(errored, exc) from exc
+            raise LibraryItemIndexError(errored, exc) from exc
+        return await _finish_index(store, model, submitted, "ready")
+
+    return await finish_cleanup(publish())
+
+
+async def settle_interrupted_indexes(store: NebulaStore) -> int:
+    """Give project sources an earlier Core left mid-index their real status.
+
+    Runs as Core starts, before it accepts index work. An earlier owner's
+    write can no longer publish, so a source is ready if the host saved its
+    request as ready, and otherwise needs a reindex.
+    """
+
+    settled = 0
+    async for source in store.iter_readable_entities(KnowledgeSource):
+        if source.status not in {"indexing", "error"}:
+            continue
+        status = "ready" if await _published(store, source) else "error"
+        if status == source.status:
+            continue
+        try:
+            await _finish_index(store, KnowledgeSource, source, status)
+        except (ConflictError, NotFoundError):
+            # diagnostic-expected: a newer change to this source wins.
+            continue
+        settled += 1
+    return settled
 
 
 class BrowserRuntimeUnavailableError(SourceFetchError):
@@ -450,12 +543,9 @@ async def ingest_document(
         raise
     if knowledge_index is None:
         return source
-    try:
-        await index_call(knowledge_index.upsert_source, source, chunks)
-    except KnowledgeIndexError as exc:
-        errored = await _finish_index(store, KnowledgeSource, source, "error")
-        raise KnowledgeSourceIndexError(errored, exc) from exc
-    return await _finish_index(store, KnowledgeSource, source, "ready")
+    return await _publish_index(
+        store, KnowledgeSource, knowledge_index.upsert_source, source, chunks
+    )
 
 
 def fetch_url_document(url: str) -> FetchedUrlDocument:
@@ -855,12 +945,9 @@ async def reindex_document(
     )
     if knowledge_index is None:
         return indexing
-    try:
-        await index_call(knowledge_index.upsert_source, indexing, chunks)
-    except KnowledgeIndexError:
-        await _finish_index(store, KnowledgeSource, indexing, "error")
-        raise
-    return await _finish_index(store, KnowledgeSource, indexing, "ready")
+    return await _publish_index(
+        store, KnowledgeSource, knowledge_index.upsert_source, indexing, chunks
+    )
 
 
 def knowledge_summary(source: KnowledgeSource) -> KnowledgeSource:
@@ -931,12 +1018,9 @@ async def ingest_library_item(
         raise
     if knowledge_index is None:
         return item
-    try:
-        await index_call(knowledge_index.upsert_library_item, item, chunks)
-    except KnowledgeIndexError as exc:
-        errored = await _finish_index(store, LibraryItem, item, "error")
-        raise LibraryItemIndexError(errored, exc) from exc
-    return await _finish_index(store, LibraryItem, item, "ready")
+    return await _publish_index(
+        store, LibraryItem, knowledge_index.upsert_library_item, item, chunks
+    )
 
 
 async def reindex_library_item(
@@ -1004,12 +1088,9 @@ async def reindex_library_item(
     )
     if knowledge_index is None:
         return indexing
-    try:
-        await index_call(knowledge_index.upsert_library_item, indexing, chunks)
-    except KnowledgeIndexError:
-        await _finish_index(store, LibraryItem, indexing, "error")
-        raise
-    return await _finish_index(store, LibraryItem, indexing, "ready")
+    return await _publish_index(
+        store, LibraryItem, knowledge_index.upsert_library_item, indexing, chunks
+    )
 
 
 def library_item_summary(item: LibraryItem) -> LibraryItem:
@@ -1048,7 +1129,7 @@ async def migrate_inline_knowledge_indexes(
             },
             expected_revision=source.revision,
         )
-        await index_call(knowledge_index.upsert_source, source, chunks)
+        await _write_index(store, knowledge_index.upsert_source, source, chunks)
         metadata = dict(source.metadata)
         metadata.pop("chunks", None)
         metadata.update(knowledge_index.descriptor)
@@ -1077,7 +1158,7 @@ async def migrate_inline_knowledge_indexes(
             },
             expected_revision=item.revision,
         )
-        await index_call(knowledge_index.upsert_library_item, item, chunks)
+        await _write_index(store, knowledge_index.upsert_library_item, item, chunks)
         metadata = dict(item.metadata)
         metadata.pop("chunks", None)
         metadata.update(knowledge_index.library_descriptor)

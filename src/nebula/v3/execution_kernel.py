@@ -508,6 +508,8 @@ from .knowledge import (
     migrate_inline_knowledge_indexes,
     reindex_document,
     reindex_library_item,
+    remove_from_index,
+    settle_interrupted_indexes,
 )
 from .knowledge_index import (
     ChromaKnowledgeIndex,
@@ -2658,6 +2660,8 @@ def create_execution_kernel(
                         retryable=True,
                         exception=exc,
                     )
+            if knowledge_index is not None:
+                await settle_interrupted_indexes(store)
             if knowledge_index is not None and knowledge_index.status.state == "ready":
                 try:
                     await migrate_inline_knowledge_indexes(
@@ -10673,7 +10677,9 @@ def create_execution_kernel(
         (await store.delete(KnowledgeSource, knowledge_id, expected_revision=if_match))
         if knowledge_index is not None:
             try:
-                await asyncio.to_thread(knowledge_index.delete_source, knowledge_id)
+                await remove_from_index(
+                    store, knowledge_index.delete_source, knowledge_id
+                )
             except KnowledgeIndexError as exc:
                 record_diagnostic(
                     "warning",
@@ -10832,7 +10838,9 @@ def create_execution_kernel(
         (await store.delete(LibraryItem, item_id, expected_revision=expected_revision))
         if knowledge_index is not None:
             try:
-                await asyncio.to_thread(knowledge_index.delete_library_item, item_id)
+                await remove_from_index(
+                    store, knowledge_index.delete_library_item, item_id
+                )
             except KnowledgeIndexError as exc:
                 record_diagnostic(
                     "warning",

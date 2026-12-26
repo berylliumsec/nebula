@@ -6,16 +6,21 @@ import functools
 import hashlib
 from pathlib import Path
 import secrets
+import tempfile
 import threading
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
+import uvicorn
 
+from nebula.v3 import knowledge as knowledge_module
+from nebula.v3 import remote_knowledge as remote_module
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.chat import ChatService
-from nebula.v3.database import RuntimeIndexStateRow
+from nebula.v3.database import Database, RuntimeIndexStateRow
 from nebula.v3.domain import KnowledgeSource
 from nebula.v3.execution_scope import execution_context
 from nebula.v3.index_calls import index_call, index_digest
@@ -24,9 +29,13 @@ from nebula.v3.knowledge_index import ChromaKnowledgeIndex, KnowledgeIndexError
 from nebula.v3.knowledge_rerank import RerankerStatus
 from nebula.v3.remote_knowledge import RemoteKnowledgeIndex
 from nebula.v3.runtime_coordination import LEASE_MS, LeaseLost
-from nebula.v3.runtime_host_services import create_host_knowledge_index
+from nebula.v3.runtime_host_services import (
+    HostServiceClient,
+    create_host_knowledge_index,
+)
 from nebula.v3.runtime_ipc import RuntimeRpcClient, RuntimeRpcServer
 from nebula.v3.shared_knowledge_rpc import INDEX_OPERATION, SharedKnowledge
+from nebula.v3.storage import NebulaStore
 from tests.v3.test_knowledge_index import SecurityEmbeddingFunction
 from tests.v3.test_runtime_coordination import cluster as cluster
 from tests.v3.test_runtime_coordination import location as location
@@ -482,3 +491,216 @@ async def test_the_host_reranker_stays_off_when_the_operator_disables_it(
         assert not index.reranker.ready and scored == []
     finally:
         index.close()
+
+
+@pytest.fixture
+async def socket_host(boundary):
+    """The project's worker reaching its index host over a real Unix socket.
+
+    Like the host gateway, the listener ends a request at a deadline, but a
+    write it accepted still finishes first.
+    """
+
+    rpc = RuntimeRpcServer(secrets.token_bytes(32))
+    boundary.service.register(rpc, "old")
+    writes = []
+
+    async def app(scope, receive, send):
+        async with asyncio.timeout(1):
+            await rpc.app(scope, receive, send)
+
+    # Unix socket paths are short; pytest's own temporary path may not fit.
+    with tempfile.TemporaryDirectory(prefix="nebula-index-") as folder:
+        path = folder + "/s"
+        server = uvicorn.Server(
+            uvicorn.Config(app, uds=path, lifespan="off", log_level="critical")
+        )
+        task = asyncio.create_task(server.serve())
+        while not server.started:
+            assert not task.done()
+            await asyncio.sleep(0.01)
+        client = HostServiceClient("unix://" + path, rpc.secret)
+        remote = boundary.remotes[0] = RemoteKnowledgeIndex(client, boundary.root)
+
+        async def stop():
+            server.should_exit = True
+            await task
+
+        try:
+            with execution_context(boundary.leases[0]):
+                await remote.refresh()
+            yield SimpleNamespace(stop=stop, remote=remote, writes=writes)
+        finally:
+            await stop()
+            await remote.close()
+            await client.close()
+
+
+async def test_index_work_longer_than_one_call_ends_with_its_saved_result(
+    boundary, socket_host, monkeypatch
+):
+    monkeypatch.setattr(remote_module, "CALL_SECONDS", 0.5, raising=False)
+    monkeypatch.setattr(
+        remote_module, "WRITE_TIMEOUT", httpx.Timeout(0.5, read=None), raising=False
+    )
+    upsert, delete = boundary.index.upsert_source, boundary.index.delete_source
+
+    def slowly(name, method):
+        def run(*args):
+            socket_host.writes.append(name)
+            time.sleep(1.5)
+            method(*args)
+
+        return run
+
+    monkeypatch.setattr(boundary.index, "upsert_source", slowly("upsert", upsert))
+    monkeypatch.setattr(boundary.index, "delete_source", slowly("delete", delete))
+
+    source = await ingest(boundary)
+    assert source.status == "ready"
+    with execution_context(boundary.leases[0]):
+        again = await reindex_document(
+            store=boundary.stores[0],
+            artifact_store=boundary.artifacts,
+            source_id=source.id,
+            knowledge_index=socket_host.remote,
+        )
+        assert again.status == "ready"
+        found = await index_call(
+            socket_host.remote.query, "project", ["login"], limit=8
+        )
+        assert [item.source_id for item in found] == [source.id]
+        await boundary.stores[0].delete(KnowledgeSource, source.id)
+        await knowledge_module.remove_from_index(
+            boundary.stores[0], socket_host.remote.delete_source, source.id
+        )
+    # Each write reached the index once.
+    assert socket_host.writes == ["upsert", "upsert", "delete"]
+
+
+async def test_a_long_index_write_that_failed_is_not_reported_ready(
+    boundary, socket_host, monkeypatch
+):
+    def broken(source, chunks):
+        time.sleep(1.5)
+        raise KnowledgeIndexError("synthetic failure")
+
+    monkeypatch.setattr(boundary.index, "upsert_source", broken)
+    with pytest.raises(KnowledgeIndexError):
+        await ingest(boundary)
+    (source,) = await boundary.stores[0].list_entities(KnowledgeSource)
+    assert source.status == "error"
+
+
+async def test_a_missing_index_host_never_stops_a_turn_or_strands_a_source(
+    boundary, socket_host
+):
+    source = await ingest(boundary)
+    await socket_host.stop()
+    chat = ChatService(boundary.stores[0], knowledge_index=socket_host.remote)
+    with execution_context(boundary.leases[0]):
+        # No lexical copy exists, so the fallback finds nothing, and the turn goes on.
+        assert (
+            await chat._retrieve(
+                "project",
+                ["How does authentication login work?"],
+                redact=False,
+                token_budget=4000,
+            )
+            == []
+        )
+        # Preparing the relevance model is optional work too.
+        await asyncio.to_thread(socket_host.remote._reranker.ensure_started)
+        with pytest.raises(KnowledgeIndexError):
+            await index_call(socket_host.remote.delete_source, source.id)
+    with pytest.raises(KnowledgeIndexError):
+        await ingest(boundary, data=b"A second document.")
+    assert sorted(
+        item.status for item in await boundary.stores[0].list_entities(KnowledgeSource)
+    ) == ["error", "ready"]
+
+
+@pytest.mark.parametrize("position", ["start", "end"])
+async def test_a_question_with_a_long_paste_still_finds_its_document(
+    boundary, position
+):
+    source = await ingest(boundary)
+    question = "How does authentication login work?"
+    paste = "\n".join(f"worker {i} heartbeat tick" for i in range(300))
+    parts = [question, paste] if position == "start" else [paste, question]
+    text = "\n".join(parts)
+    assert len(text) > 4000
+    remote = boundary.remotes[0]
+    with execution_context(boundary.leases[0]):
+        found = await index_call(remote.query, "project", [text], limit=8)
+        await index_call(
+            remote.index_tools,
+            {"login": "Authentication login credentials", "tls": "Network TLS"},
+        )
+        ranked = await index_call(remote.rank_tools, text, ["login", "tls"], limit=2)
+    assert found[0].source_id == source.id
+    assert ranked[0][0] == "login" and len(ranked) == 2
+
+
+async def test_startup_gives_sources_left_mid_index_their_saved_result(
+    cluster, location
+):
+    (coordinator, _), (store, _), clock = cluster
+    clock[0] = int(time.time() * 1000)
+    await coordinator.register_runtime("worker", "release")
+    lease = await coordinator.claim_project("project", "worker")
+    # (stored status, state of the host's row, row is for this request) -> expected
+    cases = {
+        "finished": ("indexing", "ready", True, "ready"),
+        "misreported": ("error", "ready", True, "ready"),
+        "interrupted": ("indexing", "indexing", True, "error"),
+        "failed": ("indexing", "failed", True, "error"),
+        "superseded": ("indexing", "ready", False, "error"),
+        "never-sent": ("indexing", None, True, "error"),
+        "settled": ("ready", "ready", True, "ready"),
+    }
+    for name, (status, state, same, _) in cases.items():
+        request = str(uuid4())
+        await store.create(
+            KnowledgeSource(
+                id=name,
+                engagement_id="project",
+                name=name,
+                source_type="text",
+                status=status,
+                metadata={
+                    "runtime_index_request": request,
+                    "runtime_index_digest": "d" * 64,
+                },
+            )
+        )
+        if state is None:
+            continue
+        async with store.database.session() as session:
+            session.add(
+                RuntimeIndexStateRow(
+                    source_id=name,
+                    source_kind="engagement",
+                    project_id="project",
+                    runtime_id="old",
+                    fencing_token=1,
+                    digest="d" * 64,
+                    request_id=request if same else str(uuid4()),
+                    state=state,
+                    updated_at_ms=clock[0],
+                )
+            )
+            await session.commit()
+    # A worker reads through its project-fenced database, as in production.
+    database = Database(location, bootstrap=False, execution_runtime_id="worker")
+    fenced = NebulaStore(database)
+    try:
+        with execution_context(lease):
+            await knowledge_module.settle_interrupted_indexes(fenced)
+            assert {
+                item.id: item.status
+                for item in await fenced.list_entities(KnowledgeSource)
+            } == {name: case[-1] for name, case in cases.items()}
+    finally:
+        await fenced.event_history.close()
+        await database.dispose()

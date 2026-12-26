@@ -48,6 +48,14 @@ class KnowledgeIndexError(RuntimeError):
     """A persistent knowledge-index operation could not be completed."""
 
 
+class KnowledgeIndexUnconfirmed(KnowledgeIndexError):
+    """The index owner ended a write without saying whether it was published.
+
+    The write may have completed, so it is never sent again; its saved index
+    state says what happened.
+    """
+
+
 class KnowledgeIndexStatus(NebulaModel):
     """Operator-safe state for local embedding-model preparation."""
 

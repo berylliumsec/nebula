@@ -63,6 +63,7 @@ import httpx
 from .context_retrieval import terms
 from .diagnostics import record_caught_exception, record_diagnostic
 from .domain import NebulaModel
+from .index_calls import question_ends
 
 LOGGER = logging.getLogger(__name__)
 
@@ -269,6 +270,8 @@ def candidate_scores(
 
     if not candidates:
         return []
+    # A longer question is read from its start; its end, where the question may
+    # follow a long paste, is scored like a planned search.
     question = query[:MAX_QUERY_CHARACTERS]
     scores = _checked(
         scorer([(question, item.text) for item in candidates]), len(candidates)
@@ -276,7 +279,7 @@ def candidate_scores(
     searches = list(
         dict.fromkeys(
             item[:MAX_QUERY_CHARACTERS]
-            for item in planned
+            for item in [*question_ends(query, MAX_QUERY_CHARACTERS)[1:], *planned]
             if item.strip() and item.casefold() != query.casefold()
         )
     )
