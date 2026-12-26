@@ -29,6 +29,7 @@ from .domain import (
     ChatQueue,
     ChatSession,
     ChatBackend,
+    ChatTurn,
     Engagement,
     HarnessProfile,
     ProviderProfile,
@@ -774,6 +775,25 @@ class ChatQueueService:
             row["id"] == item_id and row["status"] in EDITABLE for row in current.items
         )
 
+    async def _never_reached_vendor(self, turn) -> bool:
+        if turn.backend != ChatBackend.HARNESS.value or turn.status != "interrupted":
+            return False
+        return await self.harness.never_reached_vendor(
+            await self.store.get(ChatTurn, turn.id)
+        )
+
+    async def _requeue_unsent(self, queue, item_id, turn_id):
+        items = [dict(item) for item in queue.items]
+        item = next(item for item in items if item["id"] == item_id)
+        item.update(status="queued", turn_id=None, harness_turn_id=None)
+        await self.store.update(
+            ChatQueue,
+            queue.id,
+            # The unsent response must not hold its own follow-up for review.
+            {"items": items, "resume_after_turn_id": turn_id},
+            expected_revision=queue.revision,
+        )
+
     async def _session_busy(self, session_id, seen):
         """True when a response the drainer did not start now occupies the session."""
         current = await self.latest_turn(session_id)
@@ -929,7 +949,11 @@ class ChatQueueService:
             self._undispatched.pop(sending["id"], None)
             turn = await self.turn(queue.session_id, sending["turn_id"])
             if turn.status in TERMINAL:
-                if turn.status not in {"complete", "cancelled"}:
+                if recovering and await self._never_reached_vendor(turn):
+                    # Core stopped between saving this follow-up's response
+                    # and sending it: it is sent again, as a provider's is.
+                    await self._requeue_unsent(queue, sending["id"], turn.id)
+                elif turn.status not in {"complete", "cancelled"}:
                     (
                         await self.review(
                             queue,

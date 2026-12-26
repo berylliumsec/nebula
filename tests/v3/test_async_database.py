@@ -7,6 +7,8 @@ from tests.v3.async_test_support import (
 
 import asyncio
 import sqlite3
+import subprocess
+import sys
 
 import aiosqlite
 import pytest
@@ -256,6 +258,26 @@ async def test_a_cancelled_statement_releases_the_sqlite_write_lock(
         assert cancelled.value is not None
     finally:
         await database.dispose()
+
+
+def test_a_connection_left_open_does_not_keep_the_process_alive(tmp_path):
+    script = """
+import asyncio, sys
+from sqlalchemy import text
+from nebula.v3.database import Database
+
+async def main():
+    global held
+    held = Database(sys.argv[1]).engine.connect()
+    await held.start()
+    await held.execute(text("select 1"))
+
+asyncio.run(main())
+"""
+    ended = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "left.db")], timeout=30
+    )
+    assert ended.returncode == 0
 
 
 async def test_psycopg_socket_wait_raises_a_cancel_that_meets_readiness():
