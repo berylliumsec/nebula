@@ -233,8 +233,11 @@ class HostServiceClient(RuntimeRpcClient):
                 httpx.ConnectError,
                 httpx.ConnectTimeout,
                 # A stopping gateway closes an accepted connection whose
-                # request it never started; the call was not dispatched.
+                # request it never started. A socket closed with the request
+                # unread is reset instead, which reads as a transport error.
                 httpx.RemoteProtocolError,
+                httpx.ReadError,
+                httpx.WriteError,
                 RuntimeIpcUndispatched,
             ):
                 # diagnostic-expected: the host is being replaced; the bounded wait re-raises once its window ends.

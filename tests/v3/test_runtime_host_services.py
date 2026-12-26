@@ -815,6 +815,37 @@ async def test_self_bound_generation_replaces_a_holder_link(managed, tmp_path):
     assert not link.exists()
 
 
+@pytest.mark.parametrize("failure", [httpx.ReadError, httpx.WriteError])
+async def test_a_reset_socket_is_resent_only_for_harmless_calls(failure):
+    calls = []
+
+    async def reset_once(request):
+        calls.append(request)
+        if len(calls) == 1:
+            # Closed with the request unread, a Unix socket is reset.
+            raise failure("[Errno 104] Connection reset by peer")
+        return httpx.Response(
+            503, headers={UNDISPATCHED_HEADER: "1"}, json={"detail": "reconnecting"}
+        )
+
+    client = HostServiceClient(
+        "unix:///isolated/host.sock",
+        secrets.token_bytes(32),
+        transport=httpx.MockTransport(reset_once),
+    )
+    client.reconnect_seconds = 0.3
+    try:
+        with pytest.raises(RuntimeIpcUndispatched):
+            await client.call(HOST_PRESSURE, {})
+        assert len(calls) > 1
+        calls.clear()
+        with pytest.raises(failure):
+            await client.call("memory.remember/v1", {})
+        assert len(calls) == 1
+    finally:
+        await client.close()
+
+
 async def test_read_only_calls_are_resent_after_swap_failures():
     calls = []
 

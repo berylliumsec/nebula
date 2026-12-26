@@ -2809,17 +2809,35 @@ def create_execution_kernel(
                         )
                     holds = getattr(app.state, "project_holds", None)
                     if holds is not None:
-                        # Its own failures are recorded per project.
-                        await holds.tick_all()
+                        try:
+                            # A pass records its own failures per project.
+                            await holds.tick_all()
+                        except Exception as exc:
+                            record_caught_exception(
+                                "chat",
+                                "chat.project_hold.read_failed",
+                                "Project holds could not be read; the next pass retries.",
+                                exc,
+                                stage="project-hold",
+                            )
                     # Its scans run asynchronously and read only rows
-                    # that can still need recovery; each step fails alone.
+                    # that can still need recovery.
                     # Idle running goals are reconciled on their own task
                     # below, so a slow scan here cannot strand them. Its
                     # duration is in /diagnostics/performance.
                     with provider_chat.store.database.performance.span(
                         "chat_schedule.recovery_tick"
                     ):
-                        await provider_chat.recovery_tick()
+                        try:
+                            await provider_chat.recovery_tick()
+                        except Exception as exc:
+                            record_caught_exception(
+                                "chat",
+                                "chat.recovery_tick_failed",
+                                "A provider chat recovery pass failed; the next pass retries.",
+                                exc,
+                                stage="recovery",
+                            )
 
             schedule_loop = create_diagnostic_task(
                 _chat_schedule_loop(),

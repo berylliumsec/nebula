@@ -2210,9 +2210,7 @@ class NebulaStore:
                 statement = statement.where(
                     or_(
                         EntityRow.created_at > after[0],
-                        and_(
-                            EntityRow.created_at == after[0], EntityRow.id > after[1]
-                        ),
+                        and_(EntityRow.created_at == after[0], EntityRow.id > after[1]),
                     )
                 )
             statement = statement.order_by(*_entity_order(False)).limit(id_page_size)
@@ -4129,6 +4127,8 @@ class NebulaStore:
                 },
                 "browser_commands": {"complete", "failed", "cancelled", "expired"},
                 "automation_sessions": {"closed", "failed", "interrupted"},
+                # A running goal starts its next turn by itself.
+                "chat_goals": {"draft", "paused", "blocked", "completed", "cancelled"},
             }
             for kind, allowed in terminal_states.items():
                 busy = await session.scalar(
