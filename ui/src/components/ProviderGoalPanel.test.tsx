@@ -38,10 +38,20 @@ it("names the limit a paused goal reached", () => {
   const paused: ChatGoal = { ...draft, status: "paused", tokenBudget: 90_000, usage: { inputTokens: 89_000, outputTokens: 500, totalTokens: 89_500 }, blockedReason: "Goal token budget cannot fit the next provider request." };
   const show = (goal: ChatGoal) => <DialogProvider><ProviderGoalPanel api={{} as ApiClient} sessionId="session" goal={goal} onChange={vi.fn()} /></DialogProvider>;
   const view = render(show(paused));
-  expect(screen.getByText("Token limit: 90,000. Used: 89,500.")).toBeVisible();
+  expect(screen.getByText("Token limit: 90,000. Used: 89,500. To resume, raise it with Edit goal.")).toBeVisible();
   view.rerender(show({ ...paused, currentStep: 4, stepBudget: 4, blockedReason: "Goal step budget is exhausted." }));
-  expect(screen.getByText("Step limit: 4. Used: 4.")).toBeVisible();
+  expect(screen.getByText("Step limit: 4. Used: 4. To resume, raise it with Edit goal.")).toBeVisible();
   view.rerender(show({ ...paused, blockedReason: "Paused by the operator." }));
+  expect(screen.queryByText(/limit: /i)).toBeNull();
+  // A response can fail on the goal's last step: the reason names the failure, the limit still refuses a resume.
+  const failed = { ...paused, blockedReason: "Response failed before the goal finished. Review the error, then resume the goal." };
+  view.rerender(show({ ...failed, currentStep: 4, stepBudget: 4 }));
+  expect(screen.getByText(/^Step limit: 4\. Used: 4\. To resume, raise it/)).toBeVisible();
+  view.rerender(show({ ...failed, tokenBudget: 89_500 }));
+  expect(screen.getByText(/^Token limit: 89,500\. Used: 89,500\. To resume, raise it/)).toBeVisible();
+  view.rerender(show({ ...failed, timeBudgetSeconds: 1_800, elapsedSeconds: 1_800 }));
+  expect(screen.getByText(/^Active time limit: 30 minutes\. Used: 30\. To resume, raise it/)).toBeVisible();
+  view.rerender(show({ ...failed, status: "completed", currentStep: 4, stepBudget: 4 }));
   expect(screen.queryByText(/limit: /i)).toBeNull();
 });
 

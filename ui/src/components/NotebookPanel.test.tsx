@@ -369,3 +369,22 @@ it("keeps the keyboard focus on a cell's button while unsaved text is saved and 
   expect(api.saveNotebookCell).toHaveBeenCalledTimes(1);
   expect(api.runNotebookCell).toHaveBeenCalledTimes(1);
 });
+
+it("names the revision it shows and keeps a save that finishes during an unchanged poll", async () => {
+  const user = userEvent.setup();
+  const polls: Array<{known?: NotebookFile; answer: (file: NotebookFile) => void}> = [];
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  const editor = await screen.findByRole("textbox", {name: "code cell editor"});
+  api.readNotebook.mockImplementation((_projectId: string, _path: string, known?: NotebookFile) => new Promise(answer => {polls.push({known, answer});}));
+  await waitFor(() => expect(polls).toHaveLength(1), {timeout: 3_000});
+  expect(polls[0].known).toMatchObject({revision: "file-a"});
+
+  api.saveNotebookCell.mockResolvedValueOnce({...initial("print(1)0", "hash-b"), revision: "file-b"});
+  await user.type(editor, "0");
+  await user.click(screen.getByRole("button", {name: "Save cell"}));
+  await waitFor(() => expect(screen.queryByRole("button", {name: "Save cell"})).toBeNull());
+  await act(async () => polls[0].answer(polls[0].known!));
+  expect(screen.getByRole("textbox", {name: "code cell editor"})).toHaveValue("print(1)0");
+  await waitFor(() => expect(polls).toHaveLength(2), {timeout: 3_000});
+  expect(polls[1].known).toMatchObject({revision: "file-b"});
+});

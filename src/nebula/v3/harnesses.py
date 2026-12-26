@@ -15614,7 +15614,7 @@ class HarnessRuntimeService:
                         GoalWrite(
                             expected_revision=goal.revision,
                             action="pause",
-                            reason=reason[:2_000],
+                            reason=goal.pause_reason(reason)[:2_000],
                         ),
                         ended_turn_id=settling_turn_id,
                     )

@@ -116,12 +116,12 @@ function linesToEntries(text: string, saved: string[]): string[] {
   return entries.filter(Boolean);
 }
 
-/** The limit a goal stopped at and how much of it is used, from the goal itself: the saved reason names only its kind. */
+/** The limit that keeps a stopped goal from resuming, and how much of it is used. The goal's own numbers decide: a goal can reach a limit and stop for another reason. */
 function reachedLimit(goal: ChatGoal): string | undefined {
   const kind = /^(?:Goal )?(token|step|active-time) budget /i.exec(goal.blockedReason ?? "")?.[1].toLowerCase();
-  if (kind === "token" && goal.tokenBudget !== undefined) return `Token limit: ${goal.tokenBudget.toLocaleString()}. Used: ${goal.usage.totalTokens.toLocaleString()}.`;
-  if (kind === "step" && goal.stepBudget !== undefined) return `Step limit: ${goal.stepBudget.toLocaleString()}. Used: ${goal.currentStep.toLocaleString()}.`;
-  if (kind === "active-time" && goal.timeBudgetSeconds !== undefined) return `Active time limit: ${Math.round(goal.timeBudgetSeconds / 60).toLocaleString()} minutes. Used: ${Math.floor(goal.elapsedSeconds / 60).toLocaleString()}.`;
+  if (goal.stepBudget !== undefined && (kind === "step" || goal.currentStep >= goal.stepBudget)) return `Step limit: ${goal.stepBudget.toLocaleString()}. Used: ${goal.currentStep.toLocaleString()}.`;
+  if (goal.tokenBudget !== undefined && (kind === "token" || goal.usage.totalTokens >= goal.tokenBudget)) return `Token limit: ${goal.tokenBudget.toLocaleString()}. Used: ${goal.usage.totalTokens.toLocaleString()}.`;
+  if (goal.timeBudgetSeconds !== undefined && (kind === "active-time" || goal.elapsedSeconds >= goal.timeBudgetSeconds)) return `Active time limit: ${Math.round(goal.timeBudgetSeconds / 60).toLocaleString()} minutes. Used: ${Math.floor(goal.elapsedSeconds / 60).toLocaleString()}.`;
   return undefined;
 }
 
@@ -561,7 +561,7 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
           </div>}
         </div>
         : goal.blockedReason && <BlockReason api={api} sessionId={goal.sessionId} recorded={goal.blockedReason} operator={goal.operatorBlockReason} editable={goal.status === "blocked" && !settingsBusy} onSaved={onChange} />}
-    {goal.status !== "running" && reachedLimit(goal) && <small className="chat-goal-limit">{reachedLimit(goal)}</small>}
+    {(goal.status === "paused" || goal.status === "blocked") && !proposal && reachedLimit(goal) && <small className="chat-goal-limit">{reachedLimit(goal)} To resume, raise it with Edit goal.</small>}
     {handoffUrl && <p role="status" style={{minWidth: 0, overflowWrap: "anywhere"}}>{goal.handoffTargetSessionId ? "Work continues in a linked provider chat." : "Continued from a paused harness goal."} <a href={handoffUrl}>{goal.handoffTargetSessionId ? "Open continuation" : "Open source chat"}</a>{goal.handoffReason ? ` Reason: ${goal.handoffReason}` : ""}</p>}
     <div id="chat-goal-details" hidden={!detailsOpen} className="chat-goal-details">
     <details className="chat-goal-objective" open={objectiveOpen} onToggle={event => setObjectiveOpen(event.currentTarget.open)}>

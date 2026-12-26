@@ -49,6 +49,7 @@ from .executions import (
     WorkspaceOperationLock,
     _digest_json,
 )
+from .memory_policy import MemoryEnforcementUnavailable
 from .sandbox import (
     SandboxContainerUser,
     SandboxExecutionKind,
@@ -179,6 +180,16 @@ class ContainerTerminalError(RuntimeError):
         self.code = code
         self.detail = detail
         self.status_code = status_code
+
+    @property
+    def retryable(self) -> bool:
+        """Whether the same request may work later; a held compute path refuses every one."""
+
+        start = self.__cause__
+        held = start is not None and isinstance(
+            start.__cause__, MemoryEnforcementUnavailable
+        )
+        return self.status_code >= 500 and not held
 
 
 class ContainerTerminalPublishedPort(NebulaModel):

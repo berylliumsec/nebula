@@ -7411,8 +7411,13 @@ export class ApiClient {
     return this.request(`engagements/${encodeURIComponent(projectId)}/notebooks`, {method: "POST", body: JSON.stringify({path})});
   }
 
-  readNotebook(projectId: string, path: string): Promise<import("./types").NotebookFile> {
-    return this.request(`engagements/${encodeURIComponent(projectId)}/notebooks/file?path=${encodeURIComponent(path)}`);
+  /** Read a notebook. A poll passes the file it shows and gets that same object back when nothing changed. */
+  async readNotebook(projectId: string, path: string, known?: import("./types").NotebookFile): Promise<import("./types").NotebookFile> {
+    const answer = await this.requestIfChanged<import("./types").NotebookFile>(
+      `engagements/${encodeURIComponent(projectId)}/notebooks/file?path=${encodeURIComponent(path)}`,
+      known && `"notebook-${known.revision}"`,
+    );
+    return answer ? answer.value : known!;
   }
 
   saveNotebookCell(projectId: string, body: {path: string; cellId?: string; source: string; cellType: "code" | "markdown"; expectedRevision?: string; expectedSourceHash?: string}): Promise<import("./types").NotebookFile & {cell_id: string}> {

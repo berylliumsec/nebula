@@ -19146,7 +19146,7 @@ class ChatService:
                     GoalWrite(
                         expected_revision=goal.revision,
                         action="pause",
-                        reason=reason,
+                        reason=goal.pause_reason(reason),
                     ),
                 )
             except (

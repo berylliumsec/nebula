@@ -59,6 +59,9 @@ def test_source_worker_dispatch_does_not_import_cli_or_original_source(tmp_path)
     (package / "v3/runtime_worker.py").write_text(
         "def main():\n    print('retained-worker')\n"
     )
+    notebook_worker = tmp_path / "packaging/notebook/worker.py"
+    notebook_worker.parent.mkdir(parents=True)
+    notebook_worker.write_text("notebook worker")
     ui = tmp_path / "ui"
     ui.mkdir()
     (ui / "index.html").write_text("<html/>")
@@ -78,6 +81,9 @@ def test_source_worker_dispatch_does_not_import_cli_or_original_source(tmp_path)
         env={},
     )
     assert output.strip() == "retained-worker"
+    # Where notebooks.py looks: beside the package, as in a checkout.
+    retained = installed / "packaging/notebook/worker.py"
+    assert retained.read_text() == "notebook worker"
 
 
 def test_runtime_bundle_rejects_tampering_and_symlink_resources(tmp_path):
