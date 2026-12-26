@@ -25,7 +25,6 @@ from uuid import uuid4
 from sqlalchemy import (
     BigInteger,
     ColumnElement,
-    and_,
     cast,
     delete,
     func,
@@ -263,91 +262,6 @@ def pending_storage_dispatches(project_id, dialect: str) -> Any:
             source.engagement_id == project_id,
         )
         .exists()
-    )
-
-
-def project_own_work(project_id, dialect: str) -> Any:
-    """SQL condition: saved work only the project's worker finishes, unasked.
-
-    Nobody has to open or ask for it: a worker that starts takes it up by
-    itself, so without one it would wait for an unrelated reason to start the
-    project. It is what "Running work continues" means for an archived project
-    and does not depend on an open chat:
-
-    - a running goal, which also carries its due schedules, its monitors and
-      its armed retry, and a follow-up queue that sends the next message.
-      Core moves neither on while their chat is archived, so then they do not
-      count;
-    - a response that runs or that Core resumes after it stopped, a harness
-      turn and a subagent;
-    - a Mission that is not settled, including one scheduled for later;
-    - a document still being indexed and an export still being built.
-
-    Work that waits for the operator (a paused goal or queue, a response
-    waiting for an approval) is not included: the decision itself starts the
-    worker.
-    """
-    from sqlalchemy.orm import aliased
-
-    from .query_predicates import (
-        open_claim_row,
-        queue_sends_by_itself,
-        storage_payload_text,
-    )
-
-    def own(row, *conditions):
-        return (
-            select(row.id).where(row.engagement_id == project_id, *conditions).exists()
-        )
-
-    def in_open_chat(row):
-        chat = aliased(EntityRow)
-        return (
-            select(chat.id)
-            .where(
-                chat.id == row.chat_session_id,
-                chat.kind == "chat_sessions",
-                chat.payload["metadata"]["archived_at"].as_string().is_(None),
-            )
-            .exists()
-        )
-
-    goal, queue, turn = (aliased(EntityRow) for _ in range(3))
-    claims = []
-    for kind in ("harness_turns", "chat_subagents", "runs"):
-        row = aliased(EntityRow)
-        claims.append(own(row, open_claim_row(row, kind, dialect)))
-    jobs = []
-    for kind, states in (
-        ("knowledge", ("indexing",)),
-        ("engagement_exports", ("queued", "exporting")),
-    ):
-        row = aliased(EntityRow)
-        jobs.append(
-            own(
-                row,
-                row.kind == kind,
-                storage_payload_text(row, "status", dialect).in_(states),
-            )
-        )
-    return or_(
-        own(goal, open_claim_row(goal, "chat_goals", dialect), in_open_chat(goal)),
-        own(
-            turn,
-            turn.kind == "chat_turns",
-            or_(
-                turn.chat_turn_status.in_(
-                    ("queued", "routing", "finalizing", "waiting_callback")
-                ),
-                and_(
-                    turn.chat_turn_status == "interrupted",
-                    turn.chat_turn_core_resume_pending.is_(True),
-                ),
-            ),
-        ),
-        *claims,
-        own(queue, queue_sends_by_itself(queue, dialect), in_open_chat(queue)),
-        *jobs,
     )
 
 

@@ -15,9 +15,11 @@ from nebula.v3.domain import (
     AgentRun,
     ChatGoal,
     ChatSubagent,
+    EngagementExport,
     HarnessSession,
     HarnessTurn,
     HarnessTurnOrigin,
+    KnowledgeSource,
     utc_now,
 )
 from nebula.v3.query_predicates import OPEN_CLAIM_ROWS
@@ -32,6 +34,8 @@ SETTLED = {
     "harness_sessions": "idle",
     "chat_subagents": "completed",
     "runs": "complete",
+    "knowledge": "ready",
+    "engagement_exports": "ready",
 }
 MODELS = {
     "chat_goals": ChatGoal,
@@ -39,6 +43,8 @@ MODELS = {
     "harness_sessions": HarnessSession,
     "chat_subagents": ChatSubagent,
     "runs": AgentRun,
+    "knowledge": KnowledgeSource,
+    "engagement_exports": EngagementExport,
 }
 
 
@@ -96,6 +102,12 @@ def _record(kind, index, status, stamp):
             status=status,
             finished_at=None if status == "running" else stamp,
         )
+    if kind == "knowledge":
+        return KnowledgeSource(
+            **common, name="note.txt", source_type="document", status=status
+        )
+    if kind == "engagement_exports":
+        return EngagementExport(**common, status=status)
     return AgentRun(**common, objective="run", status=status)
 
 
@@ -158,9 +170,7 @@ async def test_open_claims_saved_before_the_indexes_are_read_through_them(locati
         _migrate(engine, "0056_tool_call_chat_turn_lookup")
         _save_history(engine)
         # Core's own bootstrap migrates inside its transaction.
-        store = NebulaStore(
-            Database(location, pool_settings=PoolSettings(5, 12, 2, 5))
-        )
+        store = NebulaStore(Database(location, pool_settings=PoolSettings(5, 12, 2, 5)))
         await store.database.bootstrap()
         try:
             dialect = store.database.engine.dialect.name
@@ -175,7 +185,9 @@ async def test_open_claims_saved_before_the_indexes_are_read_through_them(locati
                 one = await store.find_entities(
                     model, {"status": open_values[0]}, engagement_id="project-0"
                 )
-                assert {item.status.value for item in one} == {open_values[0]}
+                assert {
+                    str(getattr(item.status, "value", item.status)) for item in one
+                } == {open_values[0]}
                 statement = store._entity_statement(
                     model, {"status": open_values[-1]}, dialect=dialect
                 )

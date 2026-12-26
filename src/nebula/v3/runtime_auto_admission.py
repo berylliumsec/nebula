@@ -45,10 +45,10 @@ from .runtime_coordination import (
     CoordinationConflict,
     ProjectLease,
     pending_storage_dispatches,
-    project_own_work,
     project_worker_commands,
 )
 from .runtime_ipc import RuntimeIpcError
+from .runtime_own_work import ProjectOwnWork
 from .runtime_operations import _DURABLE_OUTCOME_ACTIONS
 from .runtime_view_leases import live_view_lease
 from .setup import bootstrap_scratch_project
@@ -182,6 +182,7 @@ class _AdmissionRetry:
 class RuntimeAutoAdmission:
     def __init__(self, supervisor, *, default_version: str):
         self.supervisor = supervisor
+        self._own_work = ProjectOwnWork()
         self.default_version = default_version
         self.task = None
         # The worker prepared for each project that has not taken it yet. The
@@ -396,8 +397,8 @@ class RuntimeAutoAdmission:
                 )
                 # Work the project started and has not finished, whether or not
                 # it has an open chat or is archived.
-                own_work = project_own_work(
-                    ProjectOwnershipRow.project_id, session.bind.dialect.name
+                own_work = ProjectOwnershipRow.project_id.in_(
+                    await self._own_work.projects(session)
                 )
                 now = asyncio.get_running_loop().time()
                 # Projects waiting out a retry delay must not fill the batch
@@ -2187,14 +2188,6 @@ class RuntimeAutoAdmission:
             project_work = project_worker_commands(
                 ProjectOwnershipRow.project_id, ("queued", "running")
             )
-            # So does work the project had not finished; it counts for an
-            # archived project too.
-            project_work = or_(
-                project_work,
-                project_own_work(
-                    ProjectOwnershipRow.project_id, session.bind.dialect.name
-                ),
-            )
             demanded = or_(
                 open_chat,
                 pending_chat_start,
@@ -2225,6 +2218,15 @@ class RuntimeAutoAdmission:
                     query.order_by(ProjectOwnershipRow.project_id).limit(16)
                 )
             )
+            if owners:
+                # Work the project had not finished needs its worker recovered
+                # too, and counts for an archived project.
+                own_work = await self._own_work.projects(session)
+                owners = [
+                    (owner, work or own, demand or own)
+                    for owner, work, demand in owners
+                    for own in (owner.project_id in own_work,)
+                ]
         # This cursor only schedules bounded scans; operation receipts remain
         # the authority across controller or host restarts.
         self._recovery_cursor = owners[-1][0].project_id if owners else None

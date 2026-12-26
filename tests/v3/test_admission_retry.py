@@ -614,8 +614,13 @@ async def _own_work(value, kind, *, chat_archived=False):
         )
     elif kind == "export":
         record = EngagementExport(engagement_id="one", status="exporting")
-    elif kind == "mission":
-        record = AgentRun(engagement_id="one", objective="Synthetic", status="queued")
+    elif kind in {"mission", "foreign_run"}:
+        record = AgentRun(
+            engagement_id="one",
+            objective="Synthetic",
+            status="queued",
+            metadata={"origin": "api"} if kind == "mission" else {},
+        )
     else:
         items = {
             "follow_up": [
@@ -684,9 +689,9 @@ async def test_project_work_needs_no_open_chat_for_its_worker(admission, kind):
 
 
 @pytest.mark.parametrize(
-    "kind", ["paused_follow_up", "reviewed_follow_up", "sent_follow_up"]
+    "kind", ["paused_follow_up", "reviewed_follow_up", "sent_follow_up", "foreign_run"]
 )
-async def test_work_waiting_for_the_operator_keeps_an_archived_project_idle(
+async def test_work_no_worker_moves_on_keeps_an_archived_project_idle(
     admission, kind
 ):
     value = admission

@@ -1,7 +1,7 @@
 """Stable SQL shapes for the filtered lookup indexes on entities."""
 
 from typing import Any
-from sqlalchemy import JSON, Boolean, String, and_, case, func, literal, or_, select
+from sqlalchemy import Boolean, String, and_, func, literal
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
@@ -43,13 +43,16 @@ STORAGE_OPEN_ROWS: dict[str, tuple[str, tuple[str, ...], bool]] = {
 # recovery and the state auditor read these by status, and settled history
 # grows without bound, so each kind has a partial index over only these rows
 # (0057_open_claim_rows). The database maintains it from the payload on every
-# write, so no writer needs to keep a projection in sync.
+# write, so no writer needs to keep a projection in sync. 0067_open_project_jobs
+# adds the documents still being indexed and the exports still being built.
 OPEN_CLAIM_ROWS: dict[str, tuple[str, ...]] = {
     "chat_goals": ("running",),
     "harness_turns": ("queued", "running", "waiting_approval"),
     "harness_sessions": ("starting", "running", "waiting_approval"),
     "chat_subagents": ("running",),
     "runs": ("queued", "planning", "running", "waiting_approval", "cancelling"),
+    "knowledge": ("indexing",),
+    "engagement_exports": ("queued", "exporting"),
 }
 
 
@@ -60,74 +63,6 @@ def open_claim_row(row, kind: str, dialect: str):
     literals = [literal(item, literal_execute=True) for item in values]
     test = value == literals[0] if len(literals) == 1 else value.in_(literals)
     return and_(row.kind == literal(kind, literal_execute=True), test)
-
-
-def queue_sends_by_itself(row, dialect: str):
-    """A chat queue with a follow-up its worker sends without the operator.
-
-    One is being sent, or the first that is still open is queued in a queue
-    that is not paused. A follow-up that needs review waits for the operator,
-    and so does everything behind it.
-    """
-    if dialect == "sqlite":
-        item = func.json_each(row.payload, "$.items").table_valued("key", "value")
-        status, position = func.json_extract(item.c.value, "$.status"), item.c.key
-        paused = func.json_extract(row.payload, "$.paused").is_(True)
-    else:
-        # PostgreSQL keeps escapes in json that its extraction refuses, and one
-        # refused row would fail the whole admission pass. They only occur in
-        # message text, so a placeholder leaves every status as it is.
-        items = func.regexp_replace(
-            row.payload["items"].cast(String),
-            r"\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})",
-            r"\\u003f",
-            "g",
-        ).cast(JSON)
-        item = (
-            func.json_array_elements(
-                case(
-                    (func.json_typeof(items) == "array", items),
-                    else_=func.json_build_array(),
-                )
-            )
-            .table_valued("value", with_ordinality="position")
-            .render_derived()
-        )
-        status = func.json_extract_path_text(item.c.value, "status")
-        position = item.c.position
-        paused = row.payload["paused"].cast(String) == "true"
-    sending = (
-        select(literal(1))
-        .select_from(item)
-        .where(status.in_(("claiming", "sending")))
-        .correlate(row)
-        .exists()
-    )
-    next_open = (
-        select(status)
-        .select_from(item)
-        .where(status.in_(("queued", "needs_review")))
-        .order_by(position)
-        .limit(1)
-        .correlate(row)
-        .scalar_subquery()
-    )
-    sends = or_(
-        sending,
-        and_(
-            func.coalesce(paused, False).is_(False),
-            next_open == "queued",
-        ),
-    )
-    if dialect == "sqlite":
-        return and_(row.kind == "chat_queues", sends)
-    # The indexed function (0062_actionable_chat_queues) finds the few queues
-    # with any work; it also names those that wait for a review.
-    return and_(
-        row.kind == literal("chat_queues", literal_execute=True),
-        func.nebula_chat_queue_has_work(row.payload),
-        sends,
-    )
 
 
 def storage_payload_text(row, key: str, dialect: str):

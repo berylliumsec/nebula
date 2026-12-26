@@ -26,10 +26,10 @@ from .deployment_protocol import GLOBAL_EXECUTION_PROJECT, ReleaseManifest
 from .runtime_coordination import (
     CoordinationConflict,
     RuntimeCoordination,
-    project_own_work,
     project_worker_commands,
 )
 from .runtime_delivery import HttpIntent
+from .runtime_own_work import ProjectOwnWork
 from .runtime_http import HttpUpstream
 from .runtime_ipc import (
     ProjectRuntimeUnavailable,
@@ -365,14 +365,8 @@ class RuntimeRouting:
             .exists()
         )
         if await session.scalar(
-            select(
-                or_(
-                    project_worker_commands(project_id),
-                    pending_chat_start,
-                    project_own_work(project_id, session.bind.dialect.name),
-                )
-            )
-        ):
+            select(or_(project_worker_commands(project_id), pending_chat_start))
+        ) or await ProjectOwnWork().projects(session, project_id):
             return "starting"
         status = await session.scalar(
             select(EntityRow.payload["status"].as_string()).where(
