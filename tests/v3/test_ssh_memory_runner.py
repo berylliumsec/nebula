@@ -231,7 +231,9 @@ async def test_ssh_tool_runs_in_a_memory_group_and_releases_it(budgets, monkeypa
     runner = FakeSshRunner("lab-a")
     result = await _plugin(controller, monkeypatch, runner).execute(_invocation(), None)
     assert result.exit_code == 0 and result.stdout == "ok\n"
-    assert runner.ran == ['cd "$HOME"/work && uname -a']
+    [script] = runner.ran
+    assert script.startswith('cd "$HOME"/work || ')
+    assert script.endswith("\nuname -a")
     assert result.execution["memory_managed"] is True
     job = await controller.service.get_job(result.execution["memory_job_id"])
     assert job.state == "finished" and job.reserved_bytes == 0

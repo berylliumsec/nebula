@@ -7527,14 +7527,19 @@ export class ApiClient {
     return this.request<WireSshEnvironmentDiscovery>(`ssh-environments${query}`, { signal }).then(mapSshEnvironmentDiscovery);
   }
 
-  saveSshEnvironment(alias: string, change: SshEnvironmentSettingsChange, expectedRevision?: number): Promise<SshEnvironment> {
+  /**
+   * ``expected`` is the revision the change was made from, or ``"absent"``
+   * when no settings were saved then; Core refuses the save if that changed.
+   */
+  saveSshEnvironment(alias: string, change: SshEnvironmentSettingsChange, expected?: number | "absent"): Promise<SshEnvironment> {
     const body: Record<string, unknown> = {};
     if (change.displayName !== undefined) body.display_name = change.displayName;
     if (change.enabled !== undefined) body.enabled = change.enabled;
     if (change.notes !== undefined) body.notes = change.notes;
     if (change.workingDirectory !== undefined) body.working_directory = change.workingDirectory;
     if (change.commandApproval !== undefined) body.command_approval = change.commandApproval;
-    if (expectedRevision !== undefined) body.expected_revision = expectedRevision;
+    if (expected === "absent") body.expected_absent = true;
+    else if (expected !== undefined) body.expected_revision = expected;
     return this.request<WireSshEnvironment>(`ssh-environments/${encodeURIComponent(alias)}`, {
       method: "PUT",
       body: JSON.stringify(body),

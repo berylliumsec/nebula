@@ -1670,7 +1670,10 @@ def test_a_stale_goal_revision_tells_butler_to_reread_before_anything_runs():
         raise_failed_change(
             "Apple", {"detail": str(error), "guided": guided_refusal(error)}
         )
-    assert tool_failure(spec, {}, remote.value, phase="execution")["category"] == "conflict"
+    assert (
+        tool_failure(spec, {}, remote.value, phase="execution")["category"]
+        == "conflict"
+    )
     assert getattr(remote.value, "_nebula_before_execution", False) is True
 
 
@@ -1723,3 +1726,37 @@ def test_a_stale_chat_settings_revision_is_guided_and_still_a_value_error():
     assert isinstance(refused.value, ValueError)
     assert "revision 9, not 7" in refused.value.problem
     assert getattr(refused.value, "_nebula_before_execution", False) is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "command", ["true; rm -rf b", "false || rm -rf b", "\nrm -rf b"]
+)
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+async def test_a_host_command_never_runs_outside_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, shell: str
+) -> None:
+    ops, policy = object.__new__(butler_host_ops.ButlerHostOps), _policy(tmp_path)
+    started: list[list[str]] = []
+
+    async def record(_policy, *, argv, **_kwargs):
+        started.append(argv)
+        return {}
+
+    monkeypatch.setattr(ops, "_exec", record)
+    monkeypatch.setattr(butler_host_ops, "screen_command", lambda *_a, **_k: None)
+    host = next(host for host in policy.hosts.values() if not host.local)
+    (tmp_path / "b").mkdir()
+    for cwd, code in ((str(tmp_path / "missing"), 1), (str(tmp_path), 0)):
+        await ops._run_on(
+            policy,
+            tool="shell",
+            host=host,
+            command=command,
+            timeout=5,
+            cwd=cwd,
+            reason="test",
+        )
+        # The last word is what the remote login shell receives.
+        done = subprocess.run([shell, "-c", started[-1][-1]], cwd=tmp_path)
+        assert (done.returncode != 0, (tmp_path / "b").exists()) == (code == 1,) * 2

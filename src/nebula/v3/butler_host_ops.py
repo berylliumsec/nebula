@@ -227,6 +227,20 @@ def _truncate(policy: SupervisorPolicy, data: bytes) -> tuple[str, bool]:
     return (text if policy.unrestricted else redact(policy, text)), truncated
 
 
+def _in_folder(command: str, cwd: str | None) -> str:
+    """``command`` for the host's login shell, run in ``cwd`` or not at all.
+
+    ``&&`` would guard only the first part of ``a; b`` or ``a || b``. This is
+    kept to what bash, zsh, fish and csh share; the shell's own ``cd`` error
+    names the folder.
+    """
+
+    if not cwd:
+        return command
+    folder = cwd if cwd.startswith("/") else f"./{cwd}"
+    return f"cd {_quote(folder)} || exit 1\n{command}"
+
+
 def _ssh_argv(host: LabHost, command: str) -> list[str]:
     argv = [
         "ssh",
@@ -531,8 +545,7 @@ class ButlerHostOps:
             argv = ["bash", "-o", "pipefail", "-c", command]
             run_cwd = cwd
         else:
-            remote = f"cd {_quote(cwd)} && {command}" if cwd else command
-            argv = _ssh_argv(host, remote)
+            argv = _ssh_argv(host, _in_folder(command, cwd))
             run_cwd = None
         return await self._exec(
             policy,

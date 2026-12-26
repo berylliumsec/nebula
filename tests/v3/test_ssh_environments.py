@@ -3,7 +3,10 @@ from tests.v3.async_test_support import (
     close_database_handles as close_database_handles,
 )
 import asyncio
+import os
+from pathlib import Path
 import shlex
+import shutil
 import subprocess
 from types import SimpleNamespace
 
@@ -44,6 +47,7 @@ from nebula.v3.ssh_environments import (
     parse_resolved_config,
     probe_host,
     remote_command_argv,
+    remote_script,
 )
 
 
@@ -179,7 +183,66 @@ def test_remote_command_runs_in_posix_shell_without_prompts(monkeypatch):
     ]
     remote = shlex.split(argv[8])
     assert remote[:3] == ["exec", "/bin/sh", "-c"]
-    assert remote[3] == "cd \"$HOME\"'/research dir' && ls -la 'a b'"
+    assert remote[3].startswith("cd \"$HOME\"'/research dir' || ")
+    assert remote[3].endswith("\nls -la 'a b'")
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash", "dash", "zsh", "busybox"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "make clean; rm -rf build",
+        "test -d x || rm -rf build",
+        "true\nrm -rf build",
+        "rm -rf build &",
+        "cat <<'EOF' | sh\nrm -rf build\nEOF",
+        "rm -rf build",
+    ],
+)
+def test_nothing_runs_when_the_remote_folder_is_missing(tmp_path, shell, command):
+    if shutil.which(shell) is None:
+        pytest.skip(f"{shell} is not installed")
+    (tmp_path / "build").mkdir()
+    argv = [shell, "sh"] if shell == "busybox" else [shell]
+    for cwd in ("/nebula-missing/it's $HOME \\n", "~/gone", "gone", "-", "-P", "~x"):
+        done = subprocess.run(
+            [*argv, "-c", remote_script(command, cwd)],
+            cwd=tmp_path,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": str(tmp_path),
+                "OLDPWD": str(tmp_path),
+                "CDPATH": "/",
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert done.returncode == 1
+        assert (
+            done.stderr.splitlines()[-1]
+            == f"The command was not run: cannot enter {cwd}"
+        )
+    assert (tmp_path / "build").is_dir()
+
+
+@pytest.mark.parametrize(
+    "cwd", ["~/a b", "a b", "-dash", "~odd", "it's $x", "  ", None]
+)
+def test_every_part_of_a_command_runs_in_the_remote_folder(tmp_path, cwd):
+    name = (cwd or "").strip().removeprefix("~/")
+    (tmp_path / name).mkdir(exist_ok=True)
+    done = subprocess.run(
+        ["/bin/sh", "-c", remote_script("false || pwd; cat <<EOF\nin $PWD\nEOF", cwd)],
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    folder = str(tmp_path / name).rstrip("/")
+    lines = [str(Path(line.removeprefix("in "))) for line in done.stdout.splitlines()]
+    assert (lines, done.stderr) == ([folder, folder], "")
 
 
 @pytest.mark.parametrize("alias", ["", "-oProxyCommand=x", "two words", "bastion-*"])
@@ -478,8 +541,7 @@ def _local_shell(monkeypatch):
     """Run the would-be remote script locally instead of over ssh."""
 
     def argv(alias, command, *, cwd=None, path=None, connect_timeout=10):
-        script = f"cd {shlex.quote(cwd)} && {command}" if cwd else command
-        return ["/bin/sh", "-c", script]
+        return ["/bin/sh", "-c", remote_script(command, cwd)]
 
     monkeypatch.setattr(environments.ssh, "remote_command_argv", argv)
 

@@ -4,12 +4,13 @@ import {MemoryRouter} from "react-router-dom";
 import {beforeEach, describe, expect, it, vi} from "vitest";
 import type {SshEnvironment, SshEnvironmentDiscovery, SshEnvironmentHost} from "../api/types";
 import {DialogProvider} from "./DialogSystem";
+import {ApiError} from "../api/client";
 import {EnvironmentSettings, hostStatus} from "./EnvironmentSettings";
 import {notifyRuntimeSettingsChanged} from "../api/runtimeSettingsEvents";
 
 const api = {discoverSshEnvironments: vi.fn(), saveSshEnvironment: vi.fn(), probeSshEnvironment: vi.fn(), forgetSshEnvironment: vi.fn(), installSshMemoryRunner: vi.fn()};
 vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api, previewMode: false})}));
-vi.mock("../diagnostics", () => ({logCaughtDiagnostic: vi.fn(), DiagnosticErrorNotice: ({error}: {error: string}) => <div role="alert">{error}</div>}));
+vi.mock("../diagnostics", () => ({logCaughtDiagnostic: vi.fn(), rememberDiagnosticErrorPresentation: vi.fn(), DiagnosticErrorNotice: ({error}: {error: string}) => <div role="alert">{error}</div>}));
 
 function environment(alias: string, overrides: Partial<SshEnvironment> = {}): SshEnvironment {
   return {id: `ssh:${alias}`, revision: 1, alias, displayName: "", label: alias, enabled: false, notes: "", commandApproval: "ask", ...overrides};
@@ -72,7 +73,7 @@ describe("environment settings", () => {
     await user.click(await screen.findByRole("switch", {name: "Use research3 from Nebula"}));
 
     await waitFor(() => expect(screen.getByText("Reachable · 38 ms")).toBeVisible());
-    expect(api.saveSshEnvironment).toHaveBeenCalledWith("research3", {enabled: true}, undefined);
+    expect(api.saveSshEnvironment).toHaveBeenCalledWith("research3", {enabled: true}, "absent");
     expect(api.probeSshEnvironment).toHaveBeenCalledWith("research3");
     expect(screen.getByText("macOS 27.0")).toBeVisible();
     expect(screen.getByRole("switch", {name: "Use research3 from Nebula"})).toBeChecked();
@@ -121,6 +122,41 @@ describe("environment settings", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(api.saveSshEnvironment).toHaveBeenCalledWith("research3", expect.objectContaining({displayName: "Research Mac", commandApproval: "allow", enabled: true}), 4);
     expect(screen.getByRole("button", {name: "Research Mac details"})).toBeVisible();
+  });
+
+  it("does not overwrite a host another browser set up first, and says so", async () => {
+    api.discoverSshEnvironments.mockResolvedValueOnce(discovery([host("research3")]));
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("research3", {environment: environment("research3", {notes: "Read only"})})]));
+    api.saveSshEnvironment.mockRejectedValue(new ApiError("SSH settings changed; read the host again", 409));
+    const user = userEvent.setup();
+    renderSettings();
+
+    await user.click(await screen.findByRole("switch", {name: "Use research3 from Nebula"}));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("SSH settings changed");
+    expect(api.saveSshEnvironment).toHaveBeenCalledWith("research3", {enabled: true}, "absent");
+    await waitFor(() => expect(api.discoverSshEnvironments).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByRole("switch", {name: "Use research3 from Nebula"})).not.toBeChecked();
+  });
+
+  it("keeps the details draft when another browser set the host up first", async () => {
+    api.discoverSshEnvironments.mockResolvedValueOnce(discovery([host("research3")]));
+    api.discoverSshEnvironments.mockResolvedValue(discovery([host("research3", {environment: environment("research3", {notes: "Read only"})})]));
+    api.saveSshEnvironment.mockRejectedValue(new ApiError("SSH settings changed; read the host again", 409));
+    const user = userEvent.setup();
+    renderSettings();
+
+    await user.click(await screen.findByRole("button", {name: "research3 details"}));
+    const dialog = screen.getByRole("dialog");
+    await user.type(within(dialog).getByRole("textbox", {name: "Display name"}), "Mine");
+    await user.click(within(dialog).getByRole("button", {name: "Save"}));
+
+    expect(api.saveSshEnvironment).toHaveBeenCalledWith("research3", expect.objectContaining({displayName: "Mine"}), "absent");
+    expect(await within(dialog).findByText(/Settings changed while this form was open/)).toBeVisible();
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("SSH settings changed");
+    expect(within(dialog).getByRole("textbox", {name: "Display name"})).toHaveValue("Mine");
+    expect(within(dialog).getByRole("button", {name: "Save"})).toBeDisabled();
   });
 
   it("explains how to recover from an untrusted host key", async () => {

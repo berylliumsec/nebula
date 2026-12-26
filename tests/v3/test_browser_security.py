@@ -2,7 +2,9 @@ from tests.v3.async_test_support import (
     anyio_backend as anyio_backend,
     close_database_handles as close_database_handles,
 )
+import asyncio
 import base64
+import json
 import time
 from datetime import timedelta
 from itertools import product
@@ -15,6 +17,7 @@ from nebula.v3.api import create_app
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.browser_security import (
     MAX_BROWSER_BODY_ARTIFACT_BYTES,
+    BrowserSecurityService,
     BrowserWorkflowError,
     redact_browser_body,
     redact_browser_headers,
@@ -737,3 +740,36 @@ def test_websocket_protocols_are_redacted_because_they_can_carry_tokens():
     name = "Sec-WebSocket-Protocol"
     stored = redact_browser_headers({name: "bearer, s3cret"})
     assert stored[name].startswith("<redacted:sha256:")
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_opening_a_project_twice_at_once_creates_one_browser_identity(
+    tmp_path, deleted
+):
+    store = NebulaStore(tmp_path / "core.db")
+    project = await store.create(Engagement(name="Opened twice"))
+    # Other parts of the worker open it through their own instance.
+    services = [BrowserSecurityService(store) for _ in range(5)]
+    service = services[0]
+    if deleted:
+        first = await service.workspace(project.id)
+        await store.delete(BrowserSession, first.sessions[0].id)
+        await store.delete(BrowserIdentity, first.identities[0].id)
+    opened = await asyncio.gather(*(item.workspace(project.id) for item in services))
+    again = await service.workspace(project.id)
+    assert len(again.identities) == len(again.sessions) == 1
+    assert again.sessions[0].identity_id == again.identities[0].id
+    if not deleted:
+        assert {item.identities[0].id for item in opened} == {again.identities[0].id}
+
+
+def test_a_captured_json_body_keeps_every_entry_and_redacts_the_last():
+    items = [{"n": index, "token": "secret"} for index in range(1_200)]
+    body = {"items": items, **{f"k{index}": index for index in range(700)}}
+    stored = json.loads(
+        redact_browser_body(json.dumps(body).encode(), "application/json")
+    )
+    assert len(stored) == 701 and stored["k699"] == 699
+    assert stored["items"] == [
+        {"n": index, "token": "<redacted>"} for index in range(1_200)
+    ]

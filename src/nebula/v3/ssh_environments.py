@@ -401,17 +401,25 @@ def remote_command_argv(
 
 
 def remote_script(command: str, cwd: str | None) -> str:
-    """``command`` preceded by entering ``cwd`` (``~`` is the remote home)."""
+    """``command`` preceded by entering ``cwd`` (``~`` is the remote home).
 
-    if not cwd:
+    ``cd dir && command`` would guard only the command's first part: after
+    ``a; b``, ``a || b`` or a line break the rest would run in the home
+    folder. The script therefore ends when the folder cannot be entered.
+    """
+
+    target = (cwd or "").strip()
+    if not target:
         return command
-    target = cwd.strip()
-    quoted = (
-        '"$HOME"' + shlex.quote(target[1:])
-        if target == "~" or target.startswith("~/")
-        else shlex.quote(target)
-    )
-    return f"cd {quoted} && {command}"
+    if target == "~" or target.startswith("~/"):
+        quoted = '"$HOME"' + shlex.quote(target[1:])
+    elif target.startswith("/"):
+        quoted = shlex.quote(target)
+    else:
+        # Never an option, ``-`` (the previous folder) or a CDPATH match.
+        quoted = "./" + shlex.quote(target)
+    message = shlex.quote(f"The command was not run: cannot enter {target}")
+    return f"cd {quoted} || {{ printf '%s\\n' {message} >&2; exit 1; }}\n{command}"
 
 
 _PROBE_SCRIPT = r"""
