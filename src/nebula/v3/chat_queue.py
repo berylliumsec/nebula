@@ -668,9 +668,9 @@ class ChatQueueService:
                 )
             return await transaction.add(queue.model_copy(update=changes))
 
-    async def review(self, queue, item_id, detail):
+    async def review(self, queue, item_id, detail, *, failed_turn_id=None):
         items = [dict(item) for item in queue.items]
-        pause = False
+        changes = {}
         for item in items:
             if item["id"] != item_id:
                 continue
@@ -678,13 +678,16 @@ class ChatQueueService:
                 # A Butler monitor check is Core's, not the operator's: it never
                 # pauses the operator's queue. The monitor offers it again.
                 item.update(status="cancelled", detail=detail, dispatch_failed=True)
+                if failed_turn_id:
+                    # Nor does its failed response hold the operator's next one.
+                    changes["resume_after_turn_id"] = failed_turn_id
             else:
                 item.update(status="needs_review", detail=detail)
-                pause = True
+                changes["paused"] = True
         return await self.store.update(
             ChatQueue,
             queue.id,
-            {"items": items, **({"paused": True} if pause else {})},
+            {"items": items, **changes},
             expected_revision=queue.revision,
         )
 
@@ -886,6 +889,7 @@ class ChatQueueService:
                             queue,
                             sending["id"],
                             f"Response stopped or failed: {turn.error or turn.status}. Inspect its source turn before retrying as a new message",
+                            failed_turn_id=turn.id,
                         )
                     )
                 else:
@@ -900,7 +904,8 @@ class ChatQueueService:
                             {
                                 "items": retire_settled_items(items),
                                 # A stop the operator made to send the next
-                                # follow-up now does not hold the queue.
+                                # follow-up now, or a project hold's stop,
+                                # does not hold the queue.
                                 "paused": queue.paused
                                 or (
                                     turn.status == "cancelled"

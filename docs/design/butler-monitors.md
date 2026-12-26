@@ -205,9 +205,9 @@ below as last offered to Butler, and the pass compares them with the goal now.
 | `status` | goal status (a new goal in a watched project counts as started; without `status`, only what the new goal already did counts) |
 | `step` | `active_plan_index` |
 | `blocked` | `blocked_reason` |
-| `completion` | completion summary present, `completion_requires_review` |
+| `completion` | completion summary present; an agent's completion starts to await closure review (`awaiting_completion_review`). The `completion_requires_review` setting is no event |
 | `evidence` | number of completion evidence entries |
-| `subgoals` | number of child goal chats |
+| `subgoals` | number of child goal chats, and how many of their goals completed or were cancelled. A child's end writes only the child, so the pass also reads the target's ended children |
 | `stalled` | `consecutive_stalls` reaching 3; a resume that resets it is no event |
 | `needs_you` | the goal chat's latest turn starts to wait for an approval or answer, once per request. A harness turn waits without writing its goal, so the pass also reads the target's waiting turns; an answer is no event |
 | `quiet_subagent` | a bulk-tier subagent of the goal reached the Goal models bulk check-in (tool calls without a report or `message_parent`); monitors watching `stalled` wake for it too. The subagent keeps running |
@@ -216,7 +216,8 @@ below as last offered to Butler, and the pass compares them with the goal now.
 The default is every event except `replies`. Changes to fields not chosen are
 recorded without a wake. A reply held back by the interval keeps its old mark,
 and `seen_through` does not advance, so it is offered once due. The wake packet
-lists each goal's events. The operator chooses events in the create forms and
+lists each goal's events. Marks saved before a field was added lack it, and that
+alone is no event. The operator chooses events in the create forms and
 edits them on a monitor; Butler uses `wake_on` on `nebula.monitors.create` and
 `nebula.monitors.update`.
 
