@@ -640,4 +640,34 @@ describe("ButlerOversight", () => {
     expect(await screen.findByText("Action 6")).toBeVisible();
     expect(request).toHaveBeenCalledWith("engagements/project-a/butler/overview?action_offset=5", { signal: expect.any(AbortSignal) });
   });
+
+  it("keeps an unsaved authority choice across a reconnect and flags a change made elsewhere", async () => {
+    let revision = 1;
+    const request = vi.fn(async (path: string) => path.includes("authority")
+      ? { project_id: "project-a", revision, authority: revision === 1 ? "watch" : "steer", delegate_actions: [], supported_actions: [] }
+      : { ...overview, capabilities: { ...overview.capabilities, authority_levels: ["watch", "steer", "delegate", "act"] } });
+    const api = client(request);
+    const user = userEvent.setup();
+    const panel = (coreState: "online" | "offline") => <ButlerOversight api={api} projectId="project-a" coreState={coreState} />;
+    const reads = () => request.mock.calls.filter(([path]) => String(path).includes("authority")).length;
+    const view = render(panel("online"));
+    await user.click(await screen.findByText("Oversight settings"));
+    await user.selectOptions(await screen.findByLabelText("Butler authority"), "act");
+
+    view.rerender(panel("offline"));
+    view.rerender(panel("online"));
+    await waitFor(() => expect(reads()).toBe(2));
+    expect(screen.getByLabelText("Butler authority")).toHaveValue("act");
+    await waitFor(() => expect(screen.getByLabelText("Butler authority")).toBeEnabled());
+    expect(screen.queryByText(/Authority changed elsewhere/)).not.toBeInTheDocument();
+
+    revision = 2;
+    view.rerender(panel("offline"));
+    view.rerender(panel("online"));
+    expect(await screen.findByText(/Authority changed elsewhere/)).toBeVisible();
+    expect(screen.getByLabelText("Butler authority")).toHaveValue("act");
+    await user.click(screen.getByRole("button", { name: "Reload saved authority" }));
+    await waitFor(() => expect(screen.getByLabelText("Butler authority")).toHaveValue("steer"));
+    expect(screen.queryByText(/Authority changed elsewhere/)).not.toBeInTheDocument();
+  });
 });

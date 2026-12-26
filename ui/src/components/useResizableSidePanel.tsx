@@ -38,6 +38,7 @@ export function useResizableSidePanel({
 }: ResizableSidePanelOptions) {
   const panelRef = useRef<HTMLElement | null>(null);
   const drag = useRef<{ pointerId: number; startWidth: number; startX: number } | undefined>(undefined);
+  // The chosen width; a window too narrow for it only limits what is shown.
   const [width, setWidth] = useState(() => storedWidth(storageKey, defaultWidth));
   const [userSized, setUserSized] = useState(() => {
     try { return globalThis.localStorage?.getItem(storageKey) !== null; }
@@ -62,13 +63,13 @@ export function useResizableSidePanel({
     if (!enabled) return;
     const update = () => {
       const available = panelRef.current?.parentElement?.clientWidth;
-      resizeTo(defaultWidthRatio && !userSized && available ? available * defaultWidthRatio : width);
+      if (defaultWidthRatio && !userSized && available) resizeTo(available * defaultWidthRatio);
       setViewportRevision((value) => value + 1);
     };
     update();
     globalThis.addEventListener("resize", update);
     return () => globalThis.removeEventListener("resize", update);
-  }, [defaultWidthRatio, enabled, resizeTo, userSized, width]);
+  }, [defaultWidthRatio, enabled, resizeTo, userSized]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -76,10 +77,13 @@ export function useResizableSidePanel({
     try { globalThis.localStorage?.setItem(storageKey, String(width)); } catch { /* diagnostic-expected: device-local preferences may be unavailable. */ }
   }, [defaultWidthRatio, enabled, storageKey, userSized, width]);
 
+  const { min, max } = bounds();
+  const effectiveWidth = Math.max(min, Math.min(max, width));
+
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!enabled || event.button !== 0) return;
     setUserSized(true);
-    drag.current = { pointerId: event.pointerId, startWidth: width, startX: event.clientX };
+    drag.current = { pointerId: event.pointerId, startWidth: effectiveWidth, startX: event.clientX };
     event.currentTarget.focus();
     event.currentTarget.setPointerCapture(event.pointerId);
     event.preventDefault();
@@ -97,8 +101,6 @@ export function useResizableSidePanel({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
 
-  const { min, max } = bounds();
-  const effectiveWidth = Math.max(min, Math.min(max, width));
   useEffect(() => {
     onWidthChange?.(enabled ? effectiveWidth : undefined);
   }, [effectiveWidth, enabled, onWidthChange]);

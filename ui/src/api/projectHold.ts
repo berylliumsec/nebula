@@ -167,7 +167,7 @@ export class ProjectHoldWatch {
       `engagements/${encodeURIComponent(projectId)}/hold/${encodeURIComponent(holdId)}/release`,
       { method: "POST", body: JSON.stringify({ reason: reason ?? "Released from the interface" }) },
     );
-    this.publish(projectId, holdState(view));
+    this.settle(projectId, holdState(view));
     return holdState(view);
   }
 
@@ -190,7 +190,7 @@ export class ProjectHoldWatch {
         }),
       },
     );
-    this.publish(projectId, holdState(view));
+    this.settle(projectId, holdState(view));
     return {
       batchId: view.batch_id ?? undefined,
       sessionIds: (view.holds ?? []).map(hold => hold.session_id).filter((id): id is string => Boolean(id)),
@@ -213,7 +213,7 @@ export class ProjectHoldWatch {
         reason: "Released from the interface",
       }),
     });
-    this.publish(projectId, holdState(view));
+    this.settle(projectId, holdState(view));
     const restoredGoals = (view.released ?? []).flatMap((hold) => (hold.restored_goals ?? []).map((item) => ({ goalId: item.goal_id, outcome: item.outcome })));
     return { ...holdState(view), restoredGoals };
   }
@@ -237,8 +237,21 @@ export class ProjectHoldWatch {
     if (controller.signal.aborted || this.projects.get(projectId) !== watched) return;
     this.publish(projectId, next);
     // A Core older than project holds has no route: stop asking it.
-    if (unsupported) return;
-    watched.timer = setTimeout(() => void this.read(projectId), next.held ? HELD_POLL_MS : OPEN_POLL_MS);
+    if (!unsupported) this.scheduleRead(projectId, watched);
+  }
+
+  /** Show what a hold or release returned; a read begun before it finished may be older. */
+  private settle(projectId: string, state: ProjectHoldState): void {
+    const watched = this.projects.get(projectId);
+    if (!watched) return;
+    watched.controller?.abort();
+    this.publish(projectId, state);
+    this.scheduleRead(projectId, watched);
+  }
+
+  private scheduleRead(projectId: string, watched: Watched): void {
+    if (watched.timer) clearTimeout(watched.timer);
+    watched.timer = setTimeout(() => void this.read(projectId), watched.state.held ? HELD_POLL_MS : OPEN_POLL_MS);
   }
 
   private publish(projectId: string, state: ProjectHoldState): void {

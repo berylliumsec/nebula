@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
@@ -61,5 +61,36 @@ describe("Code & files in the iPhone app", () => {
     api.listWorkspace.mockRejectedValueOnce(new Error("Project worker is starting."));
     files();
     expect(await screen.findByRole("alert")).toHaveTextContent("Project worker is starting.");
+  });
+
+  const file = (path: string, kind = "file") => ({ path, name: path, kind, size: 0, modifiedAt: "" });
+  function pagedFiles() {
+    let resolve!: (value: unknown) => void;
+    let reject!: (error: Error) => void;
+    const more = new Promise((done, failed) => { resolve = done; reject = failed; });
+    api.listWorkspace.mockImplementation((project: string, path: string, offset: number) => offset ? more
+      : Promise.resolve(path ? { entries: [file("inner")] } : { entries: [file(`${project}-root`), file("sub", "directory")], nextOffset: project === "a" ? 2 : undefined }));
+    return { resolve, reject };
+  }
+
+  it("does not add one project's files to another project's folder", async () => {
+    const { resolve } = pagedFiles();
+    const page = (projectId: string) => <ButlerPhoneFiles api={api as unknown as ApiClient} projectId={projectId} projectPicker={null} onOpenPath={vi.fn()} onOpenBrief={vi.fn()} onAskAbout={vi.fn()} />;
+    const view = render(page("a"));
+    await userEvent.click(await screen.findByRole("button", { name: "Show more files" }));
+    view.rerender(page("b"));
+    await screen.findByText("b-root");
+    await act(async () => resolve({ entries: [file("a-only")] }));
+    expect(screen.queryByText("a-only")).not.toBeInTheDocument();
+  });
+
+  it("does not report a failed page in the folder opened since", async () => {
+    const { reject } = pagedFiles();
+    files({ projectId: "a" });
+    await userEvent.click(await screen.findByRole("button", { name: "Show more files" }));
+    await userEvent.click(screen.getByRole("button", { name: "sub" }));
+    await screen.findByText("inner");
+    await act(async () => reject(new Error("Page failed")));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

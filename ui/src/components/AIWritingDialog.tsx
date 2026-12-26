@@ -73,10 +73,9 @@ export function AIWritingDialog({
     setRuntimeKey(nextRuntimeKey);
     setModel(nextModel);
     setCloudConfirmed(false);
-    setResult(undefined);
-    setDraft("");
-    setError(undefined);
-  }, [model, runtimeKey, runtimes, selectedRuntime]);
+    // A runtime going away does not take back a draft the operator already has.
+    if (!result) setError(undefined);
+  }, [model, result, runtimeKey, runtimes, selectedRuntime]);
 
   const selectRuntime = (nextKey: string) => {
     const runtime = runtimes.find((item) => item.key === nextKey);

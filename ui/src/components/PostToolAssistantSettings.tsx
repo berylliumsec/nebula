@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, Cpu, LoaderCircle, RefreshCw } from "lucide-react";
 import {notifyProjectDataChanged, PROJECT_DATA_CHANGED_EVENT, type ProjectDataChange} from "../api/projectDataEvents";
 import { readWhenProjectReady } from "../api/projectRuntime";
@@ -49,6 +49,8 @@ export function PostToolAssistantSettings({ api, engagementId, providers, previe
   const [reloadVersion, setReloadVersion] = useState(0);
   const [externallyChanged, setExternallyChanged] = useState(false);
   const [loadedProject, setLoadedProject] = useState<string>();
+  const projectRef = useRef(engagementId);
+  projectRef.current = engagementId;
 
   useEffect(() => {
     let active = true;
@@ -139,13 +141,16 @@ export function PostToolAssistantSettings({ api, engagementId, providers, previe
     setError(undefined);
     try {
       const saved = await api.setPostToolAssistant(engagementId, { ...config, model: config.model?.trim() || undefined, cloudConfirmed: remote ? config.cloudConfirmed : false });
-      setConfig(saved);
       notifyProjectDataChanged({ projectId: engagementId, resource: "post-tool-settings" });
-      setExternallyChanged(false);
+      // The form may show another project by now: leave that one's settings alone.
+      if (projectRef.current === engagementId) {
+        setConfig(saved);
+        setExternallyChanged(false);
+      }
       announceSettingsSaved("Tool follow-up settings saved for this project.");
     } catch (caught) {
       void logCaughtDiagnostic("interface.post_tool_assistant_settings.save_failed", "Post-tool assistant settings could not be saved.", caught, "post_tool_assistant_settings");
-      setError(caught instanceof Error ? caught.message : "Could not save tool follow-up settings.");
+      if (projectRef.current === engagementId) setError(caught instanceof Error ? caught.message : "Could not save tool follow-up settings.");
     } finally {
       setSaving(false);
     }

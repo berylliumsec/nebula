@@ -170,6 +170,8 @@ function ResourceRow({ resource, onNavigate }: { resource: ButlerResource; onNav
   </li>;
 }
 
+const AUTHORITY_CHANGED = "Authority changed elsewhere. Reload the saved setting before trying again.";
+
 type AuthorityEditorState = {
   projectId: string;
   policy?: ButlerAuthorityPolicy;
@@ -182,6 +184,14 @@ type AuthorityEditorState = {
   conflict?: boolean;
   saved?: boolean;
 };
+
+function authorityDraftChanged(editor: AuthorityEditorState): boolean {
+  const { policy, draftAuthority } = editor;
+  if (!policy) return false;
+  return draftAuthority !== policy.authority || ((draftAuthority === "delegate" || draftAuthority === "act")
+    && (editor.pauseUrgentMachineBlocker !== policy.delegateActions.includes("pause_urgent_machine_blocker")
+      || editor.forceOneTaskPlan !== policy.delegateActions.includes("force_one_task_plan")));
+}
 
 function AuthorityEditor({ api, projectId, coreState, overview, onSaved }: {
   api?: ApiClient;
@@ -205,15 +215,29 @@ function AuthorityEditor({ api, projectId, coreState, overview, onSaved }: {
   useEffect(() => {
     if (!open || !editable || !api || coreState !== "online") return;
     const controller = new AbortController();
-    setEditor({ projectId, draftAuthority: "watch", pauseUrgentMachineBlocker: false, forceOneTaskPlan: false, loading: true, saving: false });
+    // Reopening or reconnecting rereads the saved policy but keeps an unsaved choice.
+    const unsaved = (previous: AuthorityEditorState | undefined): previous is AuthorityEditorState & { policy: ButlerAuthorityPolicy } =>
+      previous?.projectId === projectId && previous.policy !== undefined && authorityDraftChanged(previous);
+    setEditor((previous) => unsaved(previous) ? previous
+      : { projectId, draftAuthority: "watch", pauseUrgentMachineBlocker: false, forceOneTaskPlan: false, loading: true, saving: false });
     void getButlerAuthority(api, projectId, controller.signal).then((policy) => {
-      if (!controller.signal.aborted) setEditor({ projectId, policy, draftAuthority: policy.authority,
-        pauseUrgentMachineBlocker: policy.delegateActions.includes("pause_urgent_machine_blocker"), forceOneTaskPlan: policy.delegateActions.includes("force_one_task_plan"), loading: false, saving: false });
+      if (controller.signal.aborted) return;
+      setEditor((previous) => {
+        if (unsaved(previous)) {
+          // A save still in progress reports its own result.
+          if (previous.saving) return previous;
+          if (previous.policy.revision === policy.revision) return { ...previous, policy, conflict: false, error: undefined };
+          return { ...previous, conflict: true, error: AUTHORITY_CHANGED };
+        }
+        return { projectId, policy, draftAuthority: policy.authority,
+          pauseUrgentMachineBlocker: policy.delegateActions.includes("pause_urgent_machine_blocker"), forceOneTaskPlan: policy.delegateActions.includes("force_one_task_plan"), loading: false, saving: false };
+      });
     }).catch((caught) => {
       if (controller.signal.aborted) return;
       void logCaughtDiagnostic("interface.butler_oversight.authority_load_failed", "Butler authority could not be loaded.", caught, "butler_oversight");
-      setEditor({ projectId, draftAuthority: "watch", pauseUrgentMachineBlocker: false, forceOneTaskPlan: false,
-        loading: false, saving: false, error: caught instanceof Error ? caught.message : "Could not load saved authority." });
+      const error = caught instanceof Error ? caught.message : "Could not load saved authority.";
+      setEditor((previous) => unsaved(previous) ? { ...previous, error }
+        : { projectId, draftAuthority: "watch", pauseUrgentMachineBlocker: false, forceOneTaskPlan: false, loading: false, saving: false, error });
     });
     return () => controller.abort();
   }, [api, coreState, editable, open, projectId, reload]);
@@ -238,7 +262,7 @@ function AuthorityEditor({ api, projectId, coreState, overview, onSaved }: {
       void logCaughtDiagnostic("interface.butler_oversight.authority_save_failed", "Butler authority could not be saved.", caught, "butler_oversight");
       const conflict = caught instanceof ApiError && caught.status === 409;
       setEditor((previous) => previous?.projectId === projectId ? { ...previous, saving: false, conflict,
-        error: conflict ? "Authority changed elsewhere. Reload the saved setting before trying again."
+        error: conflict ? AUTHORITY_CHANGED
           : caught instanceof Error ? caught.message : "Could not save authority. Try again." } : previous);
     }
   };
@@ -255,17 +279,14 @@ function AuthorityEditor({ api, projectId, coreState, overview, onSaved }: {
         ? "Delegate can ask for a plan reassessment and pause a running main goal after a reviewed, urgent agent-reported machine blocker."
         : supportedReassess ? "Delegate can ask the parent main agent to reassess its plan. An urgent pause requires the separate grant below."
           : "No automatic Delegate actions are available in this build.";
-  const savedGrant = current?.policy?.delegateActions.includes("pause_urgent_machine_blocker") ?? false;
-  const savedPlanGrant = current?.policy?.delegateActions.includes("force_one_task_plan") ?? false;
-  const dirty = current?.policy && (current.draftAuthority !== current.policy.authority
-    || ((current.draftAuthority === "delegate" || current.draftAuthority === "act") && (current.pauseUrgentMachineBlocker !== savedGrant || current.forceOneTaskPlan !== savedPlanGrant)));
+  const dirty = current && authorityDraftChanged(current);
 
   return <details className={styles.disclosure} onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary>Oversight settings</summary>
     <div className={styles.settings}>
       {!editable ? <p><strong>Authority:</strong> Watch · Butler watches running goals automatically.</p> : <>
         {current?.loading && <p role="status" className={styles.note}>Loading saved authority…</p>}
-        {current?.error && <div className={styles.error} role="alert"><span>{current.error}</span><button className="button quiet" type="button" disabled={coreState !== "online"} onClick={() => setReload((value) => value + 1)}>{current.conflict ? "Reload saved authority" : "Retry"}</button></div>}
+        {current?.error && <div className={styles.error} role="alert"><span>{current.error}</span><button className="button quiet" type="button" disabled={coreState !== "online"} onClick={() => { if (current.conflict) setEditor(undefined); setReload((value) => value + 1); }}>{current.conflict ? "Reload saved authority" : "Retry"}</button></div>}
         {current?.policy && <>
           <label className={styles.settingsLabel} htmlFor={selectId}>Butler authority</label>
           <select id={selectId} className={styles.authoritySelect} value={current.draftAuthority} disabled={coreState !== "online" || current.saving || current.conflict || !levels.includes(current.policy.authority)} onChange={(event) => {

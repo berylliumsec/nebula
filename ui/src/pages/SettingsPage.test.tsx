@@ -329,6 +329,10 @@ describe("settings page dialogs", () => {
     expect(within(dialog).getByRole("checkbox", { name: /Require zero data retention/ })).not.toBeChecked();
     await user.click(within(dialog).getByRole("checkbox", { name: /Require zero data retention/ }));
     await user.click(within(dialog).getByRole("button", { name: "JSON" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Upstream provider allowlist JSON" }), { target: { value: '["relace",]' } });
+    await user.click(within(dialog).getByRole("button", { name: "Add provider" }));
+    expect(within(dialog).getByText(/Correct the upstream provider allowlist before saving/)).toBeVisible();
+    expect(workspace.addProvider).not.toHaveBeenCalled();
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Upstream provider allowlist JSON" }), { target: { value: '["relace"]' } });
     await user.click(within(dialog).getByRole("button", { name: "Add provider" }));
 

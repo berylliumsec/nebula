@@ -198,4 +198,17 @@ describe("AIWritingDialog", () => {
     ));
     expect(await screen.findByRole("textbox", { name: "AI writing draft" })).toHaveValue("Generated report prose.");
   });
+
+  it("keeps an edited draft when its runtime goes on hold", async () => {
+    const user = userEvent.setup();
+    const api = { transformWriting: vi.fn().mockResolvedValue(response) } as unknown as ApiClient;
+    const other = { ...provider, id: "provider-2", name: "Second writer" } as ProviderHealth;
+    const dialog = (providers: ProviderHealth[]) => <AIWritingDialog api={api} engagementId="e" providers={providers} purpose="note" title="Draft" description="" sourceLabel="Note" sourceText="text" initialInstruction="Make it concise." onApply={vi.fn()} onClose={vi.fn()} />;
+    const view = render(dialog([provider, other]));
+    await user.click(screen.getByRole("button", { name: "Generate draft" }));
+    await user.type(await screen.findByRole("textbox", { name: "AI writing draft" }), " My edit.");
+    view.rerender(dialog([{ ...provider, enabled: false }, other]));
+    expect(screen.getByRole("combobox", { name: "AI writing runtime" })).toHaveValue("provider:provider-2");
+    expect(screen.getByRole("textbox", { name: "AI writing draft" })).toHaveValue("Generated report prose. My edit.");
+  });
 });

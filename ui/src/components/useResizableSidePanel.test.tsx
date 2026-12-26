@@ -57,4 +57,22 @@ describe("useResizableSidePanel", () => {
     expect(handle).toHaveAttribute("aria-valuenow", "560");
     expect(handle).toHaveClass("panel-left");
   });
+
+  it("returns to the chosen width after the window was narrow for a while", () => {
+    localStorage.setItem("nebula.test-panel.width", "640");
+    const original = window.innerWidth;
+    try {
+      render(<Harness />);
+      const handle = screen.getByRole("separator");
+      window.innerWidth = 720;
+      fireEvent(window, new Event("resize"));
+      expect(handle).toHaveAttribute("aria-valuenow", "400");
+      window.innerWidth = original;
+      fireEvent(window, new Event("resize"));
+      expect(handle).toHaveAttribute("aria-valuenow", "640");
+      expect(localStorage.getItem("nebula.test-panel.width")).toBe("640");
+    } finally {
+      window.innerWidth = original;
+    }
+  });
 });
