@@ -359,6 +359,10 @@ protocol. Settings > Environments labels these hosts "Watchdog limit", never
   or when its exec environment (`KERN_PROCARGS2`) carries the job's marker.
   Tracked processes stay tracked after reparenting to launchd; each is
   remembered by PID and start time, so a reused PID is never mistaken for it.
+  A session or process group counts only while a process of the job is in it.
+  After a supervisor restart or a reboot, a saved group with no recognized
+  process is dropped and its members are left alone unless they carry the
+  job's marker.
 - **Limit.** About every 0.25 s the watchdog sums the tracked processes'
   `phys_footprint` (`proc_pid_rusage`). Compressed and swapped pages are part of
   that footprint, so they count against `max_bytes` and the swap allowance is

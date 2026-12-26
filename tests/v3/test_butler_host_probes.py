@@ -27,6 +27,7 @@ from nebula.v3.butler_host_probes import (
     parse_lsof_listen,
     parse_mem,
     parse_scutil_nc,
+    parse_socket_table,
     parse_tls_chain,
 )
 from nebula.v3.butler_supervisor_policy import (
@@ -34,6 +35,7 @@ from nebula.v3.butler_supervisor_policy import (
     SupervisorDisabled,
     load_policy,
 )
+from nebula.v3.operator_action_requests import probe_outcome
 
 
 HOSTS = json.dumps(
@@ -326,6 +328,38 @@ async def test_listening_ports_and_empty_lsof(tmp_path: Path, fake: FakeExec) ->
     assert found["listening"] is True and found["listeners"][0]["pid"] == 4242
     empty = await probes.probe({"kind": "lsof_port", "port": 9})
     assert empty["ok"] is True and empty["listening"] is False
+
+
+@pytest.mark.anyio
+async def test_port_probe_sees_other_users_listeners_or_says_unknown(
+    tmp_path: Path, fake: FakeExec
+) -> None:
+    # lsof as a plain user: no output, exit 1, for a port root listens on.
+    fake.respond("lsof -nP", "", 1)
+    fake.respond("ss -Hltn", "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n")
+    probes = _probes(tmp_path)
+    found = await probes.probe({"kind": "lsof_port", "port": 22})
+    assert found["listening"] is True and found["listeners"][0]["pid"] is None
+    closed = await probes.probe({"kind": "lsof_port", "port": 9})
+    assert closed["listening"] is False and closed["other_users_checked"] is True
+    everything = await probes.probe({"kind": "listening_ports"})
+    assert [row["port"] for row in everything["listeners"]] == [22]
+
+    fake.responses[1] = ("ss -Hltn", "", 127)
+    unknown = await probes.probe({"kind": "lsof_port", "port": 22})
+    assert unknown["ok"] is False and unknown["listening"] is None
+    # An operator request waiting for the port to close must not pass on it.
+    assert probe_outcome("lsof_port", {"expect": False}, unknown)[0] is None
+
+
+def test_socket_table_reads_linux_and_macos_netstat() -> None:
+    assert parse_socket_table(
+        "Proto Recv-Q Send-Q  Local Address  Foreign Address  (state)\n"
+        "tcp4       0      0  *.22           *.*              LISTEN\n"
+        "tcp6       0      0  ::1.631        *.*              LISTEN\n"
+        "tcp4       0      0  10.0.0.2.50000 10.0.0.3.443     ESTABLISHED\n"
+        "tcp   0  0  127.0.0.1:53  0.0.0.0:*  LISTEN  -\n"
+    ) == [("*.22", 22), ("::1.631", 631), ("127.0.0.1:53", 53)]
 
 
 @pytest.mark.anyio

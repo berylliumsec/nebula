@@ -761,7 +761,7 @@ def probe_outcome(
     if kind == "lsof_port":
         listening = result.get("listening")
         if not isinstance(listening, bool):
-            return None, "listener state unknown"
+            return None, "listener state unknown (other users' sockets not visible)"
         return listening == expect, "listening" if listening else "not listening"
     if kind == "disk_free":
         disk = result.get("disk")

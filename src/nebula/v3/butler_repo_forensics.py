@@ -9,13 +9,16 @@ known-good commit and commits only those paths.
 
 Every git call uses an argument list (no shell), ``core.quotepath=off``,
 literal pathspecs and a timeout. The restore never pushes, never bypasses
-hooks, and never commits a path it was not given.
+hooks, and never commits a path it was not given. It refuses a path whose
+working-tree or staged content is in no commit, because overwriting that would
+lose another goal's unsaved work.
 """
 
 from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import os
 import re
 import subprocess
@@ -635,6 +638,67 @@ def _index_blob(repo: str, path: str) -> str | None:
     return fields[1] if len(fields) >= 2 else None
 
 
+def _worktree_blob(repo: str, path: str, like: str) -> str | None:
+    """The blob id of the working-tree file (None when it is absent).
+
+    ``like`` is any blob id of this repository; its length names the hash.
+    """
+
+    full = os.path.join(repo, path)
+    parent = os.path.dirname(path)
+    while parent:
+        above = os.path.join(repo, parent)
+        if os.path.lexists(above) and not os.path.isdir(above):
+            raise GuardrailViolation(
+                "uncommitted_changes",
+                f"{parent!r} is a file where {path!r} needs a directory; "
+                "restoring would delete it",
+            )
+        parent = os.path.dirname(parent)
+    if os.path.islink(full):
+        target = os.fsencode(os.readlink(full))
+        algorithm = hashlib.sha256 if len(like) == 64 else hashlib.sha1
+        return algorithm(b"blob %d\0" % len(target) + target).hexdigest()
+    if not os.path.lexists(full):
+        return None
+    if not os.path.isfile(full):
+        raise GuardrailViolation(
+            "uncommitted_changes",
+            f"{path!r} is not a regular file in the working tree; "
+            "restoring would replace it",
+        )
+    return _git(repo, ["hash-object", f"--path={path}", "--", full]).stdout.strip()
+
+
+def _in_a_commit(repo: str, blob: str, path: str) -> bool:
+    """Whether some commit holds this content at this path."""
+
+    found = _git(
+        repo,
+        ["log", "--all", "-1", "--format=%H", f"--find-object={blob}", "--", path],
+    )
+    return bool(found.stdout.strip())
+
+
+def _refuse_unsaved(repo: str, before: dict[str, dict[str, str | None]]) -> None:
+    unsaved = []
+    for path, blobs in before.items():
+        known = {blobs["head_blob"], blobs["source_blob"], None}
+        for blob in (blobs["index_blob"], blobs["worktree_blob"]):
+            if blob in known:
+                continue
+            if not _in_a_commit(repo, str(blob), path):
+                unsaved.append(path)
+                break
+            known.add(blob)
+    if unsaved:
+        raise GuardrailViolation(
+            "uncommitted_changes",
+            f"these paths hold uncommitted edits a restore would destroy: {unsaved}; "
+            "nothing was changed. Have the owner commit or save them elsewhere first",
+        )
+
+
 def _restore(
     policy: SupervisorPolicy,
     repo: str,
@@ -689,8 +753,21 @@ def _restore(
             "head_blob": _blob_at(repo, "HEAD", path),
             "index_blob": _index_blob(repo, path),
             "source_blob": _blob_at(repo, source, path),
+            "worktree_blob": _worktree_blob(repo, path, source),
         }
         for path in paths
+    }
+    _refuse_unsaved(repo, before)
+    # The index or the working tree can differ from the source while HEAD
+    # already equals it, so what the restore changes is asked separately.
+    rewritten = {
+        item
+        for scope in ([], ["--cached"])
+        for item in _git(
+            repo,
+            ["diff", "--name-only", "--no-renames", "-z", *scope, source, "--", *paths],
+        ).stdout.split("\x00")
+        if item
     }
 
     _git(
@@ -717,6 +794,7 @@ def _restore(
         "previous_head": head,
         "restored_paths": paths,
         "changed_vs_head": changed,
+        "changed_files": [path for path in paths if path in rewritten],
         "before": before,
         "pushed": False,
     }
@@ -725,7 +803,8 @@ def _restore(
         result["state"] = "restored_staged"
         result["new_commit"] = None
     elif not changed:
-        result["state"] = "no_change"
+        # HEAD already holds this content, so there is nothing to commit.
+        result["state"] = "worktree_restored" if rewritten else "no_change"
         result["new_commit"] = None
     else:
         committed = _git(
@@ -935,7 +1014,12 @@ class ButlerRepoForensics:
                         "then commit only those paths with the repository's hooks. "
                         "Refuses globs, '..', absolute paths, the pull-only "
                         "production mirror, and repos with a merge, rebase or index "
-                        "lock in progress. Never pushes; never bypasses hooks. A "
+                        "lock in progress. Also refuses (uncommitted_changes) when a "
+                        "path holds working-tree or staged edits that are in no "
+                        "commit; nothing is changed then. changed_files lists what "
+                        "the restore rewrote; state worktree_restored means HEAD "
+                        "already matched and only local copies changed. "
+                        "Never pushes; never bypasses hooks. A "
                         "hook rejection leaves the restore staged and returns the "
                         "hook output."
                     ),

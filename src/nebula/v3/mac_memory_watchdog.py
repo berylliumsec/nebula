@@ -56,7 +56,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 PROTOCOL = "nebula.memory-runner/v1"
 ENFORCEMENT = "watchdog"
@@ -234,6 +234,10 @@ class Job:
         self.tracked: Dict[int, int] = {}
         # The session/process group the command was started in (its first pid).
         self.leaders: List[int] = []
+        # Leaders whose session or group held a process of this job in this
+        # supervisor's last pass. Never saved: after a restart or a reboot the
+        # number may name someone else's group, so it is proved again first.
+        self.confirmed: Set[int] = set()
         self.current = 0
         self.peak = 0
         self.kills = 0
@@ -353,7 +357,7 @@ class Watchdog:
             for pid, start in job.tracked.items()
             if pid in table and table[pid].start == start and not table[pid].zombie
         }
-        leaders = set(job.leaders)
+        leaders = self._owned_leaders(job, table, live)
         user = os.getuid()
         # Parents start before their children, so one ordered pass usually
         # reaches a fixed point; repeat until nothing new joins.
@@ -386,8 +390,45 @@ class Watchdog:
                 if joined:
                     live[proc.pid] = proc.start
                     changed = True
-        job.tracked = live
-        return live != before
+        # A group with no process of this job left is over; its number is free
+        # for any other process, so it is forgotten rather than matched later.
+        # A command not yet reaped here still reserves its number.
+        held = self._groups_of(live, table)
+        kept = [pid for pid in job.leaders if pid in held or pid in job.processes]
+        changed_leaders = kept != job.leaders
+        job.tracked, job.leaders, job.confirmed = live, kept, set(kept)
+        return live != before or changed_leaders
+
+    @staticmethod
+    def _groups_of(live: Dict[int, int], table: Dict[int, Proc]) -> Set[int]:
+        """The process groups and sessions the given live processes are in."""
+
+        groups: Set[int] = set()
+        for pid in live:
+            groups.add(table[pid].pgid)
+            session = _session(pid)
+            if session is not None:
+                groups.add(session)
+        return groups
+
+    def _owned_leaders(
+        self, job: Job, table: Dict[int, Proc], live: Dict[int, int]
+    ) -> Set[int]:
+        """The saved leaders whose session or group is still this job's."""
+
+        held = self._groups_of(live, table)
+        owned = set()
+        for pid in job.leaders:
+            if pid in held or pid in job.processes:
+                owned.add(pid)
+            elif pid in job.confirmed:
+                # Seen a moment ago, so a member that forked and lost its
+                # parent since then belongs here, unless a new process already
+                # leads under this number.
+                proc = table.get(pid)
+                if proc is None or proc.zombie:
+                    owned.add(pid)
+        return owned
 
     def _mark(self, proc: Proc) -> str:
         key = (proc.pid, proc.start)
@@ -421,8 +462,9 @@ class Watchdog:
         return total
 
     def refresh(self) -> Dict[int, Proc]:
-        table = self.table.scan()
         with self.lock:
+            # Read under the lock: a table older than a spawn would lack it.
+            table = self.table.scan()
             for job in list(self.jobs.values()):
                 if self._track(job, table):
                     self._save(job)
@@ -431,8 +473,8 @@ class Watchdog:
     def sample(self) -> None:
         """One watchdog pass: track every job's tree and enforce its limit."""
 
-        table = self.table.scan()
         with self.lock:
+            table = self.table.scan()
             self._prune_marks(table)
             for job in list(self.jobs.values()):
                 changed = self._track(job, table)
@@ -815,22 +857,25 @@ class Watchdog:
 def _receive(connection) -> Tuple[Dict[str, Any], List[int]]:
     buffer = b""
     fds: List[int] = []
-    while not buffer.endswith(b"\n"):
-        data, received, _flags, _address = socket.recv_fds(connection, 65536, 8)
-        fds.extend(received)
-        if not data:
-            break
-        buffer += data
-        if len(buffer) > MAX_REQUEST_BYTES:
-            raise RunnerError("invalid", "request is too large")
     try:
-        message = json.loads(buffer)
-    except ValueError as error:
+        while not buffer.endswith(b"\n"):
+            data, received, _flags, _address = socket.recv_fds(connection, 65536, 8)
+            fds.extend(received)
+            if not data:
+                break
+            buffer += data
+            if len(buffer) > MAX_REQUEST_BYTES:
+                raise RunnerError("invalid", "request is too large")
+        try:
+            message = json.loads(buffer)
+        except ValueError as error:
+            raise RunnerError("invalid", "request is not JSON") from error
+        if not isinstance(message, dict):
+            raise RunnerError("invalid", "request must be an object")
+    except BaseException:
         for descriptor in fds:
             os.close(descriptor)
-        raise RunnerError("invalid", "request is not JSON") from error
-    if not isinstance(message, dict):
-        raise RunnerError("invalid", "request must be an object")
+        raise
     return message, fds
 
 

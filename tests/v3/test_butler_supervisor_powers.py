@@ -3,10 +3,13 @@ independent-review completion gate."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import signal
 import subprocess
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -360,6 +363,55 @@ async def test_shell_timeout_kills_the_process_group(tmp_path: Path) -> None:
     )
     assert result["timed_out"] is True
     assert _audit(tmp_path)[0]["outcome"] == "timeout"
+
+
+@pytest.mark.anyio
+async def test_cancelled_shell_stops_its_command_and_is_audited(tmp_path: Path) -> None:
+    started, finished = tmp_path / "started", tmp_path / "finished"
+    call = asyncio.create_task(
+        _ops(tmp_path).shell(
+            {
+                "host": "core",
+                "command": f"echo begun; touch {started}; sleep 2; touch {finished}",
+                "reason": "cancel test",
+            }
+        )
+    )
+    while not started.exists():
+        await asyncio.sleep(0.02)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    [entry] = _audit(tmp_path)
+    assert entry["outcome"] == "cancelled" and entry["stdout_bytes"] == len("begun\n")
+    await asyncio.sleep(2.2)
+    assert not finished.exists()
+
+
+@pytest.mark.anyio
+async def test_shell_limit_holds_and_keeps_output_when_a_child_detached(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "pid"
+    began = time.monotonic()
+    try:
+        result = await _ops(tmp_path).shell(
+            {
+                "host": "core",
+                "command": f"echo before; setsid sh -c 'echo $$ > {pid_file}; "
+                "exec sleep 12' & sleep 30",
+                "timeout_seconds": 1,
+                "reason": "timeout test",
+            }
+        )
+        assert time.monotonic() - began < 8
+        assert result["timed_out"] is True and result["stdout"] == "before\n"
+        assert result["left_running"] is True
+        assert _audit(tmp_path)[0]["left_running"] is True
+    finally:
+        # The detached child is this test's own process.
+        with suppress(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.anyio

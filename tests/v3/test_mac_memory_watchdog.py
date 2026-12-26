@@ -169,6 +169,44 @@ def test_a_reused_pid_is_not_mistaken_for_a_tracked_process(mac):
     assert killed == [] and 100 in table.procs
 
 
+def test_a_restart_does_not_adopt_a_reused_process_group(mac):
+    runner, table, killed = mac
+    job = _start(runner, table)
+    runner._save(job)
+    # The Mac rebooted: an unrelated program now leads group 100. The job's own
+    # survivor, which only its environment names, is still found.
+    table.procs.clear()
+    table.add(100, 1)
+    table.add(101, 100, pgid=100)
+    marker = f"\0{watchdog.JOB_MARKER}={job.group}\0".encode()
+    table.add(102, 1, env=b"sleep\0" + marker)
+    restarted = watchdog.Watchdog(runner.state, table=table)
+    restarted.prepare()
+    assert restarted.jobs["job"].tracked.keys() == {102}
+    final = restarted.remove({"job_id": "job"})
+    assert final["group_empty"] is True and killed == [102]
+    assert {100, 101} <= table.procs.keys()
+
+
+def test_a_group_is_followed_only_while_the_job_is_in_it(mac):
+    runner, table, killed = mac
+    job = _start(runner, table)
+    runner.sample()
+    # The command forked and exited between two passes: its child is adopted.
+    del table.procs[100]
+    table.add(101, 1, pgid=100)
+    runner.sample()
+    assert job.tracked.keys() == {101}
+    # Once the group is empty its number means nothing to the job.
+    del table.procs[101]
+    runner.sample()
+    assert job.tracked == {} and job.leaders == []
+    table.add(100, 1)
+    table.add(103, 100, pgid=100)
+    runner.remove({"job_id": "job"})
+    assert killed == []
+
+
 # -- Core's SSH path with a watchdog host ------------------------------------------
 
 

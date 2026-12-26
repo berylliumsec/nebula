@@ -25,7 +25,7 @@ All of these are reached through Butler's existing gateway
 
 | Operation | Effect |
 |---|---|
-| `nebula.supervisor.shell` | Runs one command on an allowlisted lab host: the Core host, or a lab host over SSH. |
+| `nebula.supervisor.shell` | Runs one command on an allowlisted lab host: the Core host, or a lab host over SSH. A timeout or a cancelled call kills the command's process group and is audited; `left_running: true` means a child that left the group may survive. |
 | `nebula.supervisor.signal` | Sends one signal to one process. The process's command line is re-checked at signal time. |
 | `nebula.supervisor.runner_control` | Starts, stops or restarts the runner service, or starts or stops the ingress service. It runs `sudo -n <script> <verb>` with the operator's configured control scripts. |
 | `nebula.supervisor.repo_publish` | Runs the operator's configured prepare or publish script. With a publish repository allowlist, it passes the named `repository` and, for `publish` (required) or `prepare` (optional), the exact 40-hex `commit` as arguments. |
@@ -33,14 +33,14 @@ All of these are reached through Butler's existing gateway
 | `nebula.supervisor.github_issue` | Creates (title, optional body and labels), comments on, views, lists (labels that must all match, state `open`/`closed`/`all`, limit 1-100) or closes (optional closing comment) issues on an allowlisted repository through the operator's configured issue script, as an argument list with no shell. Labels must match `^[a-z0-9][a-z0-9:._-]{0,63}$`, so Butler can key one issue per `gap:<signature>` and comment on it instead of filing a duplicate. Bodies and comments go through a private temporary file. Private strings and operator-only patterns in the title, body, comment or labels are refused. Raw shell `gh issue`/`gh api` stays refused. |
 | `nebula.supervisor.run_gate` | Runs one deterministic gate script. The gate must be committed and unmodified, and sit under an allowlisted root. It returns `gate.passed`. |
 | `nebula.supervisor.repo_audit` | Finds three kinds of commit: wide commits, foreign deletes, and stale-blob reverts of paths outside the committing goal's project. |
-| `nebula.supervisor.repo_restore` | Restores exact paths from a known-good commit and commits only those paths. The repository's hooks run, and nothing is pushed. |
+| `nebula.supervisor.repo_restore` | Restores exact paths from a known-good commit and commits only those paths. The repository's hooks run, and nothing is pushed. A path whose working-tree or staged content is in no commit is refused (`uncommitted_changes`) and nothing is changed. |
 | `nebula.supervisor.independent_review` | Core runs a fresh closure review on the operator's reviewer model (any model, the goal's own included), then records and applies the verdict. It is tool-free, except that in unrestricted mode a harness reviewer gets Butler's host access and verifies for itself. |
 | `nebula.supervisor.hygiene_tick` | Runs the deterministic goal hygiene: null budgets, resume after transient pauses, and staged Work items. |
 | `nebula.supervisor.must_do_resolve` | Closes one review must-do with a verified artifact: a commit `git cat-file` confirms, or a file under the evidence roots. It never waives. |
 | `nebula.supervisor.must_do_waive` | Listed only with `NEBULA_BUTLER_MUST_DO_WAIVERS=1`. Waives named open must-dos, or all of them, with a reason Core records as `butler:<project>`. |
 | `nebula.supervisor.recover_stuck_turn` | Lists goal turns with no progress past the threshold, and cancels then resumes one as a single action. |
 | `nebula.supervisor.post_goal_note` | Posts a supervisor note with a release condition, optionally restarting the goal's turn so the note takes effect at once. |
-| `nebula.supervisor.probe` | Runs one fixed, read-only probe on an allowlisted host, or `verify_blocker` to test a goal's claimed blocker. |
+| `nebula.supervisor.probe` | Runs one fixed, read-only probe on an allowlisted host, or `verify_blocker` to test a goal's claimed blocker. For `lsof_port` and `listening_ports`, `listening: null` means unknown, not closed; a listener with no `pid` belongs to another user. |
 | `nebula.supervisor.tmp_cleanup` | Finds idle full-repository exports under the cleanup roots; deletes only after a dry run. |
 | `nebula.supervisor.log_writer_status` | Reads the health of Core's file log writer. |
 | `nebula.supervisor.request_operator_action`, `list_operator_actions`, `close_operator_action` | Raise, list and close typed requests for things only the operator can do. |
