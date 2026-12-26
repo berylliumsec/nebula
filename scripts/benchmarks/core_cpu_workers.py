@@ -1,7 +1,10 @@
 """Stress one disposable authenticated Core with explicitly injected CPU workers.
 
 This fixture owns all data and processes. It cannot target an existing Core.
-Workers=0 keeps the ordinary threaded renderer; 1–3 enable the experiment.
+Workers=0 uses Core's own PDF path; 1–3 inject the experimental worker pool.
+PDFs render only in the host memory runner (nebula-memory-runner@<core user>).
+The first render checks that, and that injected workers receive the jobs; when
+either is not so, the run stops there because it would measure nothing.
 No provider, command or security tool executes. Fault endpoints exist only in
 this script's owned app and operate only on its own render tasks/child handles.
 """
@@ -326,6 +329,9 @@ async def serve(args):
         task.cancel()
         return {"cancel_requested": True}
 
+    # Uvicorn raises the stop signal again after a graceful shutdown. Ignore that
+    # repeat, so the store is disposed below and this process exits with 0.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     (
         await uvicorn.Server(
             uvicorn.Config(
@@ -611,6 +617,19 @@ async def drive(args, token, process):
             )
             return result
 
+        # Every later number is about PDF work, so prove that one PDF renders where
+        # this run says it does before spending time on load.
+        (identity,) = await seed("preflight", 1, "small")
+        first = await finish(await submit(identity), allow_failure=True)
+        if first["status"] != "completed":
+            raise SystemExit(f"Cannot measure PDF work on this host: {first['error']}")
+        if args.workers and not any(
+            worker["completed"] for worker in (await metrics())["pool"]["workers"]
+        ):
+            raise SystemExit(
+                "Cannot measure --workers: this Core rendered the PDF without the "
+                "injected CPU workers. Use --workers 0."
+            )
         phases = []
         phases.append(
             await batch("cold", max(1, args.workers), "small", max(1, args.workers))
@@ -712,7 +731,7 @@ async def main():
     parser.add_argument("--directory")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--queued", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--jobs", type=int, default=8)

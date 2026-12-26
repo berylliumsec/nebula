@@ -86,91 +86,100 @@ class Adapter(HarnessAdapter):
         )
 
 
-with tempfile.TemporaryDirectory(prefix="nebula-reconnect-") as directory:
-    root = Path(directory)
-    store = NebulaStore(root / "core.db")
-    project = store.create(
-        Engagement(id="reconnect-project", name="Connection recovery")
-    )
-    runtime = HarnessRuntimeService(
-        store,
-        credential_store=CredentialStore(),
-        workspace_resolver=lambda _: root,
-        adapter_factory=lambda _: Adapter(),
-    )
-    app = create_app(
-        store,
-        harness_runtime_service=runtime,
-        artifact_store=ArtifactStore(root / "artifacts"),
-        auth_token="reconnect-test-token",
-        allow_insecure_device_pairing=True,
-        static_dir=Path(__file__).resolve().parents[2] / "ui" / "dist",
-    )
-
-    def auth(request):
-        if request.headers.get("authorization") != "Bearer reconnect-test-token":
-            raise HTTPException(401)
-
-    @app.post("/fixture/chat/{vendor}")
-    async def create_chat(vendor: str, request: Request):
-        auth(request)
-        identity = str(uuid4())
-        profile = store.create(
-            HarnessProfile(
-                id="profile-" + identity,
-                name="Test harness",
-                kind=vendor,
-                executable="/nonexistent/fixture",
-                default_model="test-model",
-                privacy={"local_only": True, "permits_sensitive_data": True},
-            )
+async def main():
+    with tempfile.TemporaryDirectory(prefix="nebula-reconnect-") as directory:
+        root = Path(directory)
+        store = NebulaStore(root / "core.db")
+        project = await store.create(
+            Engagement(id="reconnect-project", name="Connection recovery")
         )
-        session = store.create(
-            HarnessSession(
-                id="session-" + identity,
-                engagement_id=project.id,
-                harness_profile_id=profile.id,
-                model="test-model",
-                status="idle",
-            )
+        runtime = HarnessRuntimeService(
+            store,
+            credential_store=CredentialStore(),
+            workspace_resolver=lambda _: root,
+            adapter_factory=lambda _: Adapter(),
         )
-        chat = store.create(
-            ChatSession(
-                id=identity,
-                engagement_id=project.id,
-                title="Connection test",
-                backend="harness",
-                harness_profile_id=profile.id,
-                harness_session_id=session.id,
-                model="test-model",
-                metadata={"initial_title_state": "operator"},
-            )
+        app = create_app(
+            store,
+            harness_runtime_service=runtime,
+            artifact_store=ArtifactStore(root / "artifacts"),
+            auth_token="reconnect-test-token",
+            allow_insecure_device_pairing=True,
+            static_dir=Path(__file__).resolve().parents[2] / "ui" / "dist",
         )
-        return {"id": chat.id}
 
-    @app.post("/fixture/release/{identity}")
-    async def release(identity: str, request: Request):
-        auth(request)
-        key = store.get(ChatSession, identity).harness_session_id
-        releases.setdefault(key, asyncio.Event()).set()
-        return {"executions": executions.get(key, 0)}
+        def auth(request):
+            if request.headers.get("authorization") != "Bearer reconnect-test-token":
+                raise HTTPException(401)
 
-    @app.get("/fixture/executions/{identity}")
-    async def count(identity: str, request: Request):
-        auth(request)
-        key = store.get(ChatSession, identity).harness_session_id
-        return {"executions": executions.get(key, 0)}
+        @app.post("/fixture/chat/{vendor}")
+        async def create_chat(vendor: str, request: Request):
+            auth(request)
+            identity = str(uuid4())
+            profile = await store.create(
+                HarnessProfile(
+                    id="profile-" + identity,
+                    name="Test harness",
+                    kind=vendor,
+                    executable="/nonexistent/fixture",
+                    default_model="test-model",
+                    privacy={"local_only": True, "permits_sensitive_data": True},
+                )
+            )
+            session = await store.create(
+                HarnessSession(
+                    id="session-" + identity,
+                    engagement_id=project.id,
+                    harness_profile_id=profile.id,
+                    model="test-model",
+                    status="idle",
+                )
+            )
+            chat = await store.create(
+                ChatSession(
+                    id=identity,
+                    engagement_id=project.id,
+                    title="Connection test",
+                    backend="harness",
+                    harness_profile_id=profile.id,
+                    harness_session_id=session.id,
+                    model="test-model",
+                    metadata={"initial_title_state": "operator"},
+                )
+            )
+            return {"id": chat.id}
 
-    # Fixture controls precede the production SPA's catch-all static mount.
-    controls = [
-        route
-        for route in app.router.routes
-        if getattr(route, "path", "").startswith("/fixture/")
-    ]
-    app.router.routes[:] = controls + [
-        route for route in app.router.routes if route not in controls
-    ]
+        @app.post("/fixture/release/{identity}")
+        async def release(identity: str, request: Request):
+            auth(request)
+            key = (await store.get(ChatSession, identity)).harness_session_id
+            releases.setdefault(key, asyncio.Event()).set()
+            return {"executions": executions.get(key, 0)}
 
-    uvicorn.run(
-        app, host="0.0.0.0", port=int(os.environ.get("NEBULA_MODEL_TEST_PORT", "19448"))
-    )
+        @app.get("/fixture/executions/{identity}")
+        async def count(identity: str, request: Request):
+            auth(request)
+            key = (await store.get(ChatSession, identity)).harness_session_id
+            return {"executions": executions.get(key, 0)}
+
+        # Fixture controls precede the production SPA's catch-all static mount.
+        controls = [
+            route
+            for route in app.router.routes
+            if getattr(route, "path", "").startswith("/fixture/")
+        ]
+        app.router.routes[:] = controls + [
+            route for route in app.router.routes if route not in controls
+        ]
+
+        await uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host="0.0.0.0",
+                port=int(os.environ.get("NEBULA_MODEL_TEST_PORT", "19448")),
+            )
+        ).serve()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

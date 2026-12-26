@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import ipaddress
 import json
 import os
@@ -60,6 +61,34 @@ def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+async def _settle(value: Any) -> Any:
+    """The result of a call into either build: the baseline's storage is sync."""
+    return await value if inspect.isawaitable(value) else value
+
+
+async def _close(store: Any) -> None:
+    # An open aiosqlite connection thread keeps this process from exiting.
+    if hasattr(store, "event_history"):
+        await _settle(store.event_history.close())
+    database = store.database
+    await _settle(getattr(database, "dispose", database.engine.dispose)())
+
+
+def _unmeasured(phase: dict[str, Any]) -> list[str]:
+    """Parts of a load phase that recorded no work, so cannot support a result."""
+    missing = [
+        name
+        for name, path in phase["paths"].items()
+        if not path["success"] + path["timeouts"]
+    ]
+    missing += [
+        name for name in ("turn_updates", "events") if not phase["writers"][name]
+    ]
+    if not phase["event_loop_lag"]["samples"]:
+        missing.append("event_loop_lag")
+    return missing
+
+
 async def _seed(args: argparse.Namespace) -> None:
     from nebula.v3.domain import (
         ChatSession,
@@ -80,50 +109,58 @@ async def _seed(args: argparse.Namespace) -> None:
     root.mkdir(parents=True, exist_ok=True)
     db = root / "nebula.db"
     store = NebulaStore(db)
-    project = await store.create(
-        Engagement(id="bench-project", name="Synthetic active turns")
+    project = await _settle(
+        store.create(Engagement(id="bench-project", name="Synthetic active turns"))
     )
-    archived = await store.create(
-        Engagement(
-            id="bench-archived",
-            name="Synthetic archive",
-            status=EngagementStatus.ARCHIVED,
+    archived = await _settle(
+        store.create(
+            Engagement(
+                id="bench-archived",
+                name="Synthetic archive",
+                status=EngagementStatus.ARCHIVED,
+            )
         )
     )
-    provider = await store.create(
-        ProviderProfile(
-            id="bench-inert-provider",
-            name="Inert local fixture",
-            provider_type="vllm",
-            is_local=True,
-            model_allowlist=["fixture-model"],
-            metadata={
-                "default_model": "fixture-model",
-                "endpoint": "http://127.0.0.1:9/v1",
-            },
+    provider = await _settle(
+        store.create(
+            ProviderProfile(
+                id="bench-inert-provider",
+                name="Inert local fixture",
+                provider_type="vllm",
+                is_local=True,
+                model_allowlist=["fixture-model"],
+                metadata={
+                    "default_model": "fixture-model",
+                    "endpoint": "http://127.0.0.1:9/v1",
+                },
+            )
         )
     )
-    harness = await store.create(
-        HarnessProfile(
-            id="bench-inert-harness",
-            name="Inert harness fixture",
-            kind=HarnessKind.CODEX_APP_SERVER,
-            executable="/bin/true",
-            default_model="fixture-model",
-            privacy={"local_only": True, "permits_sensitive_data": False},
+    harness = await _settle(
+        store.create(
+            HarnessProfile(
+                id="bench-inert-harness",
+                name="Inert harness fixture",
+                kind=HarnessKind.CODEX_APP_SERVER,
+                executable="/bin/true",
+                default_model="fixture-model",
+                privacy={"local_only": True, "permits_sensitive_data": False},
+            )
         )
     )
     session_count = args.interrupted + args.active
     session_ids = []
     for index in range(session_count):
-        chat = await store.create(
-            ChatSession(
-                id=f"bench-session-{index:04d}",
-                engagement_id=project.id,
-                title=f"Synthetic agent {index:04d}",
-                provider_profile_id=provider.id,
-                model="fixture-model",
-                metadata={"allow_agent_messaging": True},
+        chat = await _settle(
+            store.create(
+                ChatSession(
+                    id=f"bench-session-{index:04d}",
+                    engagement_id=project.id,
+                    title=f"Synthetic agent {index:04d}",
+                    provider_profile_id=provider.id,
+                    model="fixture-model",
+                    metadata={"allow_agent_messaging": True},
+                )
             )
         )
         session_ids.append(chat.id)
@@ -135,37 +172,43 @@ async def _seed(args: argparse.Namespace) -> None:
             ("Archived project", {}, archived),
         )
     ):
-        chat = await store.create(
-            ChatSession(
-                id=f"bench-extra-session-{extra_index}",
-                engagement_id=engagement.id,
-                title=name,
-                provider_profile_id=provider.id,
-                model="fixture-model",
-                metadata={"allow_agent_messaging": True, **metadata},
+        chat = await _settle(
+            store.create(
+                ChatSession(
+                    id=f"bench-extra-session-{extra_index}",
+                    engagement_id=engagement.id,
+                    title=name,
+                    provider_profile_id=provider.id,
+                    model="fixture-model",
+                    metadata={"allow_agent_messaging": True, **metadata},
+                )
             )
         )
         (
-            await store.create(
-                ChatTurn(
-                    id=f"bench-extra-turn-{extra_index}",
-                    engagement_id=engagement.id,
-                    session_id=chat.id,
-                    provider_profile_id=provider.id,
-                    model="fixture-model",
-                    status=ChatTurnStatus.ROUTING,
+            await _settle(
+                store.create(
+                    ChatTurn(
+                        id=f"bench-extra-turn-{extra_index}",
+                        engagement_id=engagement.id,
+                        session_id=chat.id,
+                        provider_profile_id=provider.id,
+                        model="fixture-model",
+                        status=ChatTurnStatus.ROUTING,
+                    )
                 )
             )
         )
     for index in range(args.active):
         (
-            await store.create(
-                WorkItem(
-                    id=f"bench-work-{index:04d}",
-                    engagement_id=project.id,
-                    title=f"Synthetic work {index:04d}",
-                    status="in_progress",
-                    assignee_session_id=session_ids[args.interrupted + index],
+            await _settle(
+                store.create(
+                    WorkItem(
+                        id=f"bench-work-{index:04d}",
+                        engagement_id=project.id,
+                        title=f"Synthetic work {index:04d}",
+                        status="in_progress",
+                        assignee_session_id=session_ids[args.interrupted + index],
+                    )
                 )
             )
         )
@@ -247,26 +290,40 @@ async def _seed(args: argparse.Namespace) -> None:
                 rows,
             )
             connection.commit()
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(entities)")}
+        if "chat_turn_status" in columns:
+            # Builds that index turn status read it from these columns, which the
+            # direct inserts above leave empty. No fixture turn awaits a resume.
+            connection.execute(
+                "UPDATE entities SET chat_turn_status=json_extract(payload,'$.status'),"
+                "chat_turn_core_resume_pending=0,chat_turn_recovery_visible="
+                "coalesce(json_extract(payload,'$.request_snapshot.recovery.required'),"
+                "json_extract(payload,'$.request_snapshot.recovery.automatic_retry_pending'),0)"
+                " WHERE kind='chat_turns' AND id LIKE 'bench-turn-%'"
+            )
+            connection.commit()
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         connection.close()
     expected_results = {
         "http": [
             item.model_dump(mode="json")
-            for item in (await WorkService(store).active_agents())
+            for item in (await _settle(WorkService(store).active_agents()))
         ],
         "work.agents": [
             item.model_dump(mode="json")
-            for item in (await WorkService(store).agent_roster(project.id))
+            for item in (await _settle(WorkService(store).agent_roster(project.id)))
         ],
         "agent.list": (
-            await AgentMessageService(store).peers(
-                ChatSession(
-                    engagement_id=project.id,
-                    title="Benchmark gateway",
-                    provider_profile_id=provider.id,
-                    model="fixture-model",
-                    metadata={"allow_agent_messaging": True},
+            await _settle(
+                AgentMessageService(store).peers(
+                    ChatSession(
+                        engagement_id=project.id,
+                        title="Benchmark gateway",
+                        provider_profile_id=provider.id,
+                        model="fixture-model",
+                        metadata={"allow_agent_messaging": True},
+                    )
                 )
             )
         ),
@@ -290,6 +347,7 @@ async def _seed(args: argparse.Namespace) -> None:
             "expected_results": expected_results,
         },
     )
+    await _close(store)
     print(
         json.dumps(
             {
@@ -324,7 +382,14 @@ async def _serve(args: argparse.Namespace) -> None:
         return None
 
     ChatService.recovery_tick = no_recovery_tick
-    ChatService.resume_turns_stopped_by_core = lambda self, candidates=None: []
+
+    async def no_resume(self: ChatService, candidates: Any = None) -> list[str]:
+        return []
+
+    if inspect.iscoroutinefunction(ChatService.resume_turns_stopped_by_core):
+        ChatService.resume_turns_stopped_by_core = no_resume
+    else:  # the baseline build
+        ChatService.resume_turns_stopped_by_core = lambda self, candidates=None: []
     runtime = HarnessRuntimeService(
         store,
         credential_store=CredentialStore(),
@@ -362,34 +427,40 @@ async def _serve(args: argparse.Namespace) -> None:
         fixture["interrupted"], fixture["interrupted"] + fixture["active_routing"] - 4
     ):
         (
-            await store.update(
-                ChatTurn,
-                f"bench-turn-{index:05d}",
-                {"status": ChatTurnStatus.ROUTING, "request_snapshot": {}},
+            await _settle(
+                store.update(
+                    ChatTurn,
+                    f"bench-turn-{index:05d}",
+                    {"status": ChatTurnStatus.ROUTING, "request_snapshot": {}},
+                )
             )
         )
     for index in range(4):
         (
-            await store.update(
-                ChatTurn,
-                f"bench-extra-turn-{index}",
-                {"status": ChatTurnStatus.ROUTING, "request_snapshot": {}},
+            await _settle(
+                store.update(
+                    ChatTurn,
+                    f"bench-extra-turn-{index}",
+                    {"status": ChatTurnStatus.ROUTING, "request_snapshot": {}},
+                )
             )
         )
     gateways: list[McpGatewaySession] = []
     gateway_details = []
     for _ in range(args.clients):
-        chat, _, turn = await runtime.prepare_chat(
-            engagement_id=fixture["project_id"],
-            profile_id=fixture["harness_profile_id"],
-            model=None,
-            prompt="Synthetic gateway lookup",
-            chat_session_id=None,
-            harness_session_id=None,
-            mcp_server_ids=[],
-            title="Benchmark gateway",
+        chat, _, turn = await _settle(
+            runtime.prepare_chat(
+                engagement_id=fixture["project_id"],
+                profile_id=fixture["harness_profile_id"],
+                model=None,
+                prompt="Synthetic gateway lookup",
+                chat_session_id=None,
+                harness_session_id=None,
+                mcp_server_ids=[],
+                title="Benchmark gateway",
+            )
         )
-        session = await store.get(HarnessSession, turn.harness_session_id)
+        session = await _settle(store.get(HarnessSession, turn.harness_session_id))
         runtime._active[session.id] = SimpleNamespace(
             turn_id=turn.id, connection=None, task=None
         )
@@ -448,6 +519,7 @@ async def _serve(args: argparse.Namespace) -> None:
         lag_task.cancel()
         await asyncio.gather(lag_task, return_exceptions=True)
         await asyncio.gather(*(gateway.close() for gateway in gateways))
+        await _close(store)
 
 
 class _MultiplexGateway:
@@ -661,10 +733,12 @@ async def _load(args: argparse.Namespace) -> None:
         while not stop_writes.is_set() and time.monotonic() < deadline:
             try:
                 (
-                    await store.update(
-                        ChatTurn,
-                        fixture["writer_turn_id"],
-                        {"error": f"synthetic update {iteration}"},
+                    await _settle(
+                        store.update(
+                            ChatTurn,
+                            fixture["writer_turn_id"],
+                            {"error": f"synthetic update {iteration}"},
+                        )
                     )
                 )
                 write_counts["turn_updates"] += 1
@@ -672,6 +746,7 @@ async def _load(args: argparse.Namespace) -> None:
                 write_counts["errors"].append(f"turn: {type(exc).__name__}: {exc}")
             iteration += 1
             stop_writes.wait(0.5)
+        await _close(store)
 
     async def append_events() -> None:
         store = NebulaStore(args.db)
@@ -679,8 +754,12 @@ async def _load(args: argparse.Namespace) -> None:
         while not stop_writes.is_set() and time.monotonic() < deadline:
             try:
                 (
-                    await store.append_event(
-                        "synthetic-benchmark-stream", "benchmark.tick", {"n": iteration}
+                    await _settle(
+                        store.append_event(
+                            "synthetic-benchmark-stream",
+                            "benchmark.tick",
+                            {"n": iteration},
+                        )
                     )
                 )
                 write_counts["events"] += 1
@@ -688,10 +767,21 @@ async def _load(args: argparse.Namespace) -> None:
                 write_counts["errors"].append(f"event: {type(exc).__name__}: {exc}")
             iteration += 1
             stop_writes.wait(0.2)
+        await _close(store)
+
+    # Each writer owns a thread, an event loop and a store, so the readers below
+    # cannot slow it down.
+    def write(writer: Any) -> None:
+        try:
+            asyncio.run(writer())
+        except Exception as exc:
+            write_counts["errors"].append(
+                f"{writer.__name__}: {type(exc).__name__}: {exc}"
+            )
 
     threads = [
-        threading.Thread(target=update_turns),
-        threading.Thread(target=append_events),
+        threading.Thread(target=write, args=(writer,))
+        for writer in (update_turns, append_events)
     ]
     for thread in threads:
         thread.start()
@@ -776,39 +866,40 @@ async def _load(args: argparse.Namespace) -> None:
         key: round(after[key] - before[key], 3)
         for key in ("cpu_seconds", "rchar", "wchar", "read_bytes", "write_bytes")
     }
-    _write_json(
-        args.output,
-        {
-            "clients_per_path": args.clients,
-            "reader_path": args.path,
-            "simultaneous_reader_tasks": args.clients,
-            "mcp_gateway_sessions": args.clients,
-            "duration_seconds": args.duration,
-            "wall_seconds": round(ended - started, 2),
-            "request_timeout_seconds": args.timeout,
-            "think_seconds": 2,
-            "paths": {
-                **{
-                    name: {
-                        "success": len(values),
-                        "timeouts": timeouts[name],
-                        "errors": errors[name][:10],
-                        "mismatches": mismatches.get(name, 0),
-                        "mismatch_examples": mismatch_examples.get(name, []),
-                        "throughput_per_second": round(
-                            len(values) / (ended - started), 3
-                        ),
-                        "latency_ms": _percentiles(values),
-                    }
-                    for name, values in records.items()
-                },
-                **probes,
+    phase = {
+        "clients_per_path": args.clients,
+        "reader_path": args.path,
+        "simultaneous_reader_tasks": args.clients,
+        "mcp_gateway_sessions": args.clients,
+        "duration_seconds": args.duration,
+        "wall_seconds": round(ended - started, 2),
+        "request_timeout_seconds": args.timeout,
+        "think_seconds": 2,
+        "paths": {
+            **{
+                name: {
+                    "success": len(values),
+                    "timeouts": timeouts[name],
+                    "errors": errors[name][:10],
+                    "mismatches": mismatches.get(name, 0),
+                    "mismatch_examples": mismatch_examples.get(name, []),
+                    "throughput_per_second": round(len(values) / (ended - started), 3),
+                    "latency_ms": _percentiles(values),
+                }
+                for name, values in records.items()
             },
-            "event_loop_lag": _lag_stats(args.lag, started, ended),
-            "core_process": {"delta": delta, "rss_bytes_end": after["rss_bytes"]},
-            "writers": write_counts,
+            **probes,
         },
-    )
+        "event_loop_lag": _lag_stats(args.lag, started, ended),
+        "core_process": {"delta": delta, "rss_bytes_end": after["rss_bytes"]},
+        "writers": write_counts,
+    }
+    _write_json(args.output, phase)
+    if missing := _unmeasured(phase):
+        raise SystemExit(
+            f"measured nothing for: {', '.join(missing)}; "
+            f"writer errors: {write_counts['errors'][:3]}"
+        )
 
 
 def _query_plans(db: Path, project_id: str, *, indexed: bool) -> dict[str, list[str]]:
@@ -846,7 +937,9 @@ async def _migrate(args: argparse.Namespace) -> None:
 
     started = time.monotonic()
     store = NebulaStore(args.db)
-    (await store.database.engine.dispose())
+    if hasattr(store.database, "initialize"):
+        await store.database.initialize()
+    await _close(store)
     print(json.dumps({"migration_seconds": round(time.monotonic() - started, 2)}))
 
 
@@ -1142,6 +1235,8 @@ def _run(args: argparse.Namespace) -> None:
                             or path["errors"]
                             or path["mismatches"]
                         }
+                        if phase["writers"]["errors"]:
+                            failures["writers"] = phase["writers"]["errors"][:2]
                         if failures:
                             raise RuntimeError(
                                 f"candidate {path_name} load failed at {clients} clients: {failures}"

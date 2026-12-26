@@ -4,8 +4,11 @@ The eval itself drives a real Core; these tests keep its measuring stick honest
 without a network or a model.
 """
 
+import functools
+import json
 import re
 
+import httpx
 import pytest
 
 from scripts.context_retention_eval import (
@@ -22,6 +25,7 @@ from scripts.context_retention_eval import (
     classify,
     estimate_cost,
     foreign_projects,
+    main,
     parse_args,
     pricing_from_descriptor,
     produced_ids,
@@ -867,3 +871,62 @@ def test_compaction_latency_is_the_wait_before_a_compacting_turn_started():
     markdown = render_markdown(report)
     assert "3, 1.0 failed; 37 s each (max 61 s)" in markdown
     assert "complete, salvaged; 2 dropped; reused 2 of 5 segments" in markdown
+
+
+@pytest.mark.parametrize("stop", ["cost", "http"])
+def test_a_run_that_stops_early_keeps_the_turns_it_paid_for(
+    stop, tmp_path, monkeypatch, capsys
+):
+    projects = []
+
+    def core(request):
+        path = request.url.path
+        if path == "/api/v1/engagements" and request.method == "POST":
+            projects.append(path)
+            if stop == "http" and len(projects) == 2:
+                raise httpx.ConnectError("Core went away")
+            return httpx.Response(200, json={"id": "project"})
+        if path == "/api/v1/engagements":
+            return httpx.Response(200, json=[])
+        if path == "/api/v1/chat/completions":
+            tokens = 10_000_000 if stop == "cost" else 10
+            done = {
+                "turn_id": "turn",
+                "session_id": "chat",
+                "message": {"content": "READY"},
+                "usage": {"input_tokens": tokens, "output_tokens": 1},
+            }
+            return httpx.Response(
+                200, text=f"event: done\ndata: {json.dumps(done)}\n\n"
+            )
+        if path.endswith("/verify"):
+            return httpx.Response(200, json={"verification": {"status": "verified"}})
+        return httpx.Response(200, json={"id": "provider", "revision": 1})
+
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        functools.partial(httpx.Client, transport=httpx.MockTransport(core)),
+    )
+    out = tmp_path / "report"
+    arguments = ["--base-url", "http://core", "--token", "t", "--out", str(out)]
+    arguments += ["--scenarios", "s3", "--repeat", "2", "--max-cost-usd", "5"]
+    arguments += ["--price-input", "1", "--price-output", "1"]
+
+    assert main(arguments) == 1
+
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["complete"] is False
+    assert "Incomplete" in (tmp_path / "report.md").read_text()
+    if stop == "cost":
+        assert "passed --max-cost-usd" in report["error"]
+        assert report["runs"] == []
+        assert [turn["answer"] for turn in report["unfinished_run"]["turns"]] == [
+            "READY"
+        ]
+        assert report["total_cost_usd"] == pytest.approx(10.000001)
+    else:
+        assert "Core went away" in report["error"]
+        assert [run["repeat"] for run in report["runs"]] == [1]
+        assert "unfinished_run" not in report
+    assert "error:" in capsys.readouterr().err

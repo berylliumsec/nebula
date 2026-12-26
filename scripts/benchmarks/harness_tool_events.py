@@ -201,6 +201,14 @@ async def serve(args):
     runtime._record_tool_event = record
     queries = []
 
+    def explain(conn, statement, parameters):
+        cursor = conn.connection.cursor()
+        try:
+            cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)
+            return [tuple(row) for row in cursor.fetchall()]
+        finally:
+            cursor.close()
+
     def capture(conn, cursor, statement, parameters, context, executemany):
         if (
             statement.startswith("SELECT")
@@ -213,9 +221,7 @@ async def serve(args):
                 {
                     "sql": statement,
                     "parameters": parameters,
-                    "plan": cursor.connection.execute(
-                        "EXPLAIN QUERY PLAN " + statement, parameters
-                    ).fetchall(),
+                    "plan": explain(conn, statement, parameters),
                 }
             )
 
@@ -250,6 +256,9 @@ async def serve(args):
                 )
 
     app.router.lifespan_context = monitored
+    # Uvicorn raises the stop signal again after a graceful shutdown. Ignore that
+    # repeat, so the store is disposed below and this process exits with 0.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     (
         await uvicorn.Server(
             uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")

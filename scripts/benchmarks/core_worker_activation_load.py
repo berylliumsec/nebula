@@ -1,4 +1,9 @@
-"""Owned LAN stress of real GUI-activated PDF workers, resizing and draining."""
+"""Owned LAN stress of real GUI-activated PDF workers, resizing and draining.
+
+PDFs render only in the host memory runner (nebula-memory-runner@<core user>).
+The first render checks that, and that the activated workers receive the jobs;
+when either is not so, the run stops there because it would measure nothing.
+"""
 
 from __future__ import annotations
 
@@ -86,6 +91,24 @@ async def exercise(origin, paragraphs):
         limit = min(3, build["policy"]["maximum_worker_cpus"])
         await save(True, limit)
         initial = await wait_state("running")
+        # Prove one PDF renders in the activated workers before applying load.
+        first = await request(
+            "POST", "/api/v1/reports/report/renders", {"report_revision": 1}
+        )
+        async with asyncio.timeout(120):
+            while first["status"] in {"queued", "rendering"}:
+                await asyncio.sleep(0.05)
+                first = await request("GET", f"/api/v1/report-renders/{first['id']}")
+        if first["status"] != "completed":
+            raise SystemExit(
+                f"Cannot measure PDF work on this host: {first['error_detail']}"
+            )
+        workers = (await control({}))["pool_stats"]["workers"]
+        if not any(worker["completed"] for worker in workers):
+            raise SystemExit(
+                "Cannot measure the activated workers: this Core rendered the PDF "
+                "without them."
+            )
 
         async def probe():
             while not stop.is_set():

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -188,3 +190,47 @@ def test_entity_lookup_benchmark_measures_a_migrated_copy(tmp_path):
     assert report["artifact_hit"]["rows"] == 3
     assert report["recovery_candidates"]["rows"] == 3
     assert all(query["plan"] for query in report["queries"])
+
+
+def test_no_fixture_or_benchmark_drops_its_async_functions():
+    root = Path(__file__).parents[1]
+    paths = [*root.glob("tests/v3/*_fixture.py"), *root.glob("scripts/**/*.py")]
+    dropped = []
+    for path in paths:
+        tree = ast.parse(path.read_text())
+        functions = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        names = {f.name for f in functions if isinstance(f, ast.AsyncFunctionDef)}
+        names -= {f.name for f in functions if isinstance(f, ast.FunctionDef)}
+        for node in ast.walk(tree):
+            # A bare call statement, or a thread given a coroutine function.
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                called = node.value.func
+            elif isinstance(node, ast.keyword) and node.arg == "target":
+                called = node.value
+            else:
+                continue
+            if isinstance(called, ast.Name) and called.id in names:
+                dropped.append(f"{path.relative_to(root)}:{node.value.lineno}")
+    assert paths and dropped == []
+
+
+def test_the_turn_status_benchmark_seeds_and_rejects_a_phase_without_work(tmp_path):
+    script = SCRIPTS / "benchmarks/chat_turn_status_load.py"
+    seed = [sys.executable, str(script), "seed", "--root", str(tmp_path)]
+    seed += ["--turns", "12", "--interrupted", "4", "--active", "2"]
+    # An unclosed store keeps the process alive after its work is done.
+    subprocess.run(seed + ["--payload-chars", "10"], check=True, timeout=60)
+    assert json.loads((tmp_path / "fixture.json").read_text())["active_routing"] == 6
+
+    phase = {
+        "paths": {"http": {"success": 3, "timeouts": 0}},
+        "writers": {"turn_updates": 0, "events": 4},
+        "event_loop_lag": {"samples": 9},
+    }
+    assert load("benchmarks/chat_turn_status_load.py")._unmeasured(phase) == [
+        "turn_updates"
+    ]
