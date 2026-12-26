@@ -2,12 +2,13 @@
 
 Nobody has to open or ask for this work: a worker that starts takes it up by
 itself, so without one it would wait for an unrelated reason to start the
-project. It is what "Running work continues" means for an archived project and
-does not depend on an open chat:
+project. It is what "Running work continues" means for an archived project and,
+except for the first entry, does not depend on an open chat:
 
 - a running goal, which also carries its due schedules, its monitors and its
-  armed retry, and a follow-up queue that sends the next message. Core moves
-  neither on while their chat is archived, so then they do not count;
+  armed retry, and a follow-up queue that sends the next message. Neither
+  starts a worker while its chat is archived. Core leaves such a goal alone; a
+  worker that is there still sends the follow-ups, so they keep it;
 - a response that runs or that Core resumes after it stopped, a harness turn
   and a subagent;
 - a Mission that is due and not settled. A run no service of the worker takes
@@ -20,9 +21,14 @@ the memory of a project the operator opens meanwhile.
 
 Work that waits for the operator starts none either: a paused goal or queue, a
 response or Mission waiting for an approval, and a goal, follow-up or subagent
-whose chat waits for one. The decision itself starts the worker. A harness
-approval is different. It ends with the process that asked, and recovery then
-continues the goal by itself, so that turn counts.
+whose chat waits for one. The decision itself starts the worker. A response
+parked on subagents that still run waits like them; one parked on a command
+counts, because its worker notices the command's end. A harness approval is
+different. It ends with the process that asked, and recovery then continues the
+goal by itself, so that turn counts.
+
+Follow-ups under a project or chat hold wait for its release. They neither
+start a worker nor keep one; they count again once the hold is released.
 
 A record that fails validation does not count: every service skips it, so no
 worker would ever finish it.
@@ -38,13 +44,14 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import and_, func, literal, or_, select, union_all
 
-from .database import EntityRow, ProjectOwnershipRow
+from .database import ChatTurnStepEventRow, EntityRow, ProjectOwnershipRow
 from .domain import (
     ENTITY_MODEL_BY_KIND,
     AgentRun,
     ChatBackend,
     ChatGoal,
     ChatQueue,
+    ChatSession,
     ChatSubagent,
     ChatTurn,
     ChatTurnStatus,
@@ -53,6 +60,7 @@ from .domain import (
     RunStatus,
     utc_now,
 )
+from .project_hold_gate import ACTIVE_HOLD_STATUSES, MAX_HOLD_DEPTH, is_child_chat
 from .query_predicates import open_claim_row
 from .storage import readable_entities
 
@@ -88,6 +96,7 @@ class _Work:
     chat: str | None = None
     parent: str | None = None
     waits: bool = False
+    parked: bool = False
 
 
 def _work(record: Any) -> _Work:
@@ -107,6 +116,7 @@ def _work(record: Any) -> _Work:
                 counts=not waits,
                 chat=record.session_id,
                 waits=waits and record.backend != ChatBackend.HARNESS,
+                parked=record.status == ChatTurnStatus.WAITING_CALLBACK,
             )
         case HarnessTurn():
             # A Mission's stages are saved with it, long before it is due.
@@ -172,13 +182,17 @@ class ProjectOwnWork:
             ],
             project_id,
         )
+        held = await self._held_queues(session, rows, work)
 
         keeps: set[str] = set()
         candidates = []
         waiting: set[str | None] = set()
         parents: set[str | None] = set()
+        subagents: set[str] = set()
         now = utc_now()
         for row in rows:
+            if row.id in held:
+                continue
             item = work.get(row.id)
             counts = item is not None and item.counts
             if counts or row.kind not in _READ_WHILE_OWNED:
@@ -189,12 +203,29 @@ class ProjectOwnWork:
                 waiting.add(item.chat)
             if row.kind == "chat_subagents":
                 parents.add(item.parent)
+                subagents.add(row.id)
             if counts and (item.due is None or item.due <= now):
                 candidates.append((row, item))
+
+        delegated = await self._waits_for_subagents(
+            session,
+            [
+                row.id
+                for row, item in candidates
+                if item.parked and item.chat in parents
+            ],
+            subagents,
+        )
+        delegating = {item.chat for row, item in candidates if row.id in delegated}
 
         starts: set[str] = set()
         in_chat: dict[str, set[str]] = defaultdict(set)
         for row, item in candidates:
+            if row.id in delegated:
+                continue
+            if row.kind == "chat_subagents" and item.chat in delegating:
+                # It waits for subagents of its own, which count themselves.
+                continue
             if row.kind in {"chat_goals", "chat_queues", "chat_subagents"}:
                 if item.chat in waiting:
                     continue
@@ -220,6 +251,106 @@ class ProjectOwnWork:
         starts.discard(None)
         keeps.discard(None)
         return OwnWork(starts, keeps)
+
+    async def _held_queues(self, session, rows, work) -> set[str]:
+        """Queues with a follow-up that a project or chat hold stops.
+
+        The same rule as ``active_hold``, which the queue service asks, for
+        many chats at once.
+        """
+
+        queues = [
+            row
+            for row in rows
+            if row.kind == "chat_queues"
+            and (item := work.get(row.id)) is not None
+            and item.counts
+        ]
+        if not queues:
+            return set()
+        projects: set[str] = set()
+        chats: dict[str, set[str]] = defaultdict(set)
+        for project, chat in await session.execute(
+            select(
+                EntityRow.engagement_id,
+                EntityRow.payload["session_id"].as_string(),
+            ).where(
+                _kind("project_holds"),
+                EntityRow.engagement_id.in_({row.engagement_id for row in queues}),
+                EntityRow.payload["status"].as_string().in_(ACTIVE_HOLD_STATUSES),
+            )
+        ):
+            if chat:
+                chats[project].add(chat)
+            else:
+                projects.add(project)
+        held = {row.id for row in queues if row.engagement_id in projects}
+        # The chat each remaining queue is looked up by, then its parents.
+        climbing = {
+            row.id: (row.engagement_id, work[row.id].chat)
+            for row in queues
+            if row.id not in held and row.engagement_id in chats
+        }
+        for _ in range(MAX_HOLD_DEPTH + 1):
+            for queue, (project, chat) in list(climbing.items()):
+                if chat in chats[project]:
+                    held.add(queue)
+                    del climbing[queue]
+            if not climbing:
+                break
+            stored = await session.execute(
+                select(
+                    EntityRow.id,
+                    EntityRow.payload["parent_session_id"].as_string(),
+                    EntityRow.payload["metadata"],
+                ).where(
+                    EntityRow.id.in_({chat for _, chat in climbing.values()}),
+                    EntityRow.kind == "chat_sessions",
+                )
+            )
+            parents = {
+                chat: parent
+                for chat, parent, metadata in stored
+                if is_child_chat(ChatSession.model_construct(metadata=metadata))
+            }
+            climbing = {
+                queue: (project, parent)
+                for queue, (project, chat) in climbing.items()
+                if (parent := parents.get(chat))
+            }
+        return held
+
+    async def _waits_for_subagents(
+        self, session, turns: list[str], running: set[str]
+    ) -> set[str]:
+        """The parked ``turns`` whose saved wait ends with a running subagent.
+
+        The turn's last recorded step says what it is parked on: subagents, a
+        reply or a command.
+        """
+
+        step = (
+            select(ChatTurnStepEventRow.payload)
+            .where(ChatTurnStepEventRow.turn_id == EntityRow.id)
+            .order_by(ChatTurnStepEventRow.sequence.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        waiting = set()
+        for start in range(0, len(turns), _READ_BATCH):
+            for turn, entry in await session.execute(
+                select(EntityRow.id, step).where(
+                    EntityRow.id.in_(turns[start : start + _READ_BATCH])
+                )
+            ):
+                wait = (entry or {}).get("subagent_wait")
+                if not isinstance(wait, dict) or wait.get("reply_to"):
+                    continue
+                runs = [str(item) in running for item in wait.get("ids") or []]
+                # As in ``wait_satisfied``: one that ended can end the wait.
+                if runs and (all if wait.get("mode") == "any" else any)(runs):
+                    waiting.add(turn)
+        return waiting
 
     async def _open_rows(self, session, project_id: str | None):
         dialect = session.bind.dialect.name

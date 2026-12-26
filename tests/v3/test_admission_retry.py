@@ -18,6 +18,9 @@ from nebula.v3.database import (
     ProjectOwnershipRow,
     RuntimeProcessRow,
 )
+from nebula.v3.chat import ChatCompletionRequest, ChatService
+from nebula.v3.chat_queue import ChatQueueService, QueueWrite
+from nebula.v3.chat_turn_ledger import ChatTurnLedger
 from nebula.v3.deployment_recovery import checkpoint as operation_checkpoint
 from nebula.v3.domain import (
     AgentRun,
@@ -30,8 +33,10 @@ from nebula.v3.domain import (
     EngagementExport,
     HarnessTurn,
     KnowledgeSource,
+    ProjectHold,
     utc_now,
 )
+from nebula.v3.project_holds import HoldRelease, ProjectHoldService
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
 from nebula.v3.runtime_own_work import ProjectOwnWork
 from nebula.v3.runtime_coordination import (
@@ -40,6 +45,7 @@ from nebula.v3.runtime_coordination import (
     ProjectLease,
 )
 from nebula.v3.supervisor import RuntimeSupervisor
+from tests.v3.test_chat import FakeProvider, _profile
 from tests.v3.test_deployment_lifecycle import host as host, manifest, worker
 from tests.v3.test_runtime_coordination import location as location
 
@@ -708,7 +714,8 @@ async def test_work_no_worker_moves_on_keeps_an_archived_project_idle(admission,
 
 @pytest.mark.parametrize("kind", ["goal", "follow_up"])
 async def test_work_of_an_archived_chat_wakes_no_project(admission, kind):
-    # Core moves neither on while their chat is archived.
+    # Core leaves such a goal alone; only a worker that is there anyway still
+    # sends the follow-up.
     value = admission
     await _own_work(value, kind, chat_archived=True)
     for _pass in range(2):
@@ -915,3 +922,190 @@ async def test_a_recreated_queue_is_read_again(admission):
         await session.delete(await session.get(EntityRow, queue.id))
     assert await starts() == set()
     assert own_work._known == {}
+
+
+async def _follow_up_under_hold(value, scope):
+    """A real queued follow-up of project ``one``, and the hold that stops it."""
+    store = value.store
+    profile = await store.create(_profile(local=True))
+
+    async def chat(title, **changes):
+        return await store.create(
+            ChatSession(
+                engagement_id="one",
+                title=title,
+                provider_profile_id=profile.id,
+                model="model-a",
+                **changes,
+            )
+        )
+
+    top = await chat("Top")
+    queued = top
+    if scope in {"parent", "fork"}:
+        # A hold covers the goal-child chats of its chat, never a fork of it.
+        queued = await chat(
+            "Below",
+            parent_session_id=top.id,
+            metadata=(
+                {"delegated_from_session_id": top.id} if scope == "parent" else {}
+            ),
+        )
+    provider = FakeProvider(profile.id, local=True)
+    service = ChatService(store, provider_factory=lambda _: provider)
+    queue = ChatQueueService(store, service, None)
+    request = ChatCompletionRequest(
+        provider_id=profile.id,
+        engagement_id="one",
+        session_id=queued.id,
+        model="model-a",
+        messages=[{"role": "user", "content": "Synthetic follow-up"}],
+        include_knowledge=False,
+        tools_enabled=False,
+    )
+    await queue.write(
+        queued.id,
+        QueueWrite(
+            action="enqueue", expected_revision=0, idempotency_key="k", request=request
+        ),
+    )
+    hold = await store.create(
+        ProjectHold(
+            engagement_id="one",
+            session_id=None if scope == "project" else top.id,
+            status="held",
+            reason="Synthetic",
+        )
+    )
+    async with value.coordinator.database.session() as session:
+        await value.coordinator.coordination._ensure_project(session, "one")
+    return service, queue, queued.id, hold
+
+
+@pytest.mark.parametrize("scope", ["project", "chat", "parent"])
+async def test_a_held_follow_up_waits_for_its_release_and_is_then_sent(
+    admission, scope
+):
+    value = admission
+    service, queue, chat_id, hold = await _follow_up_under_hold(value, scope)
+    try:
+        assert await _reconciled_archived(value) == []
+        async with value.coordinator.database.session() as session:
+            # A worker that is there may go: the hold keeps it from sending.
+            assert await ProjectOwnWork().projects(session, 0) == (set(), set())
+        [saved] = await queue.queues()
+        await queue.step(saved)
+        assert (await queue.get(chat_id)).items[0]["status"] == "queued"
+
+        async def no_turn(*_args):
+            raise AssertionError("nothing runs")
+
+        await ProjectHoldService(
+            value.store, stop_provider_turn=no_turn, stop_harness_turn=no_turn
+        ).release("one", hold.id, HoldRelease(reason="Synthetic"))
+        # The release alone brings the worker, which sends the follow-up.
+        await value.automatic.reconcile()
+        assert await _owner(value, "one") == ("retry-worker-0", 1)
+        await queue.startup()
+        for _wait in range(200):
+            if (await queue.get(chat_id)).items[0]["status"] == "complete":
+                break
+            await asyncio.sleep(0.05)
+        assert (await queue.get(chat_id)).items[0]["status"] == "complete"
+        (turn,) = await value.store.find_entities(ChatTurn, {}, limit=2)
+        assert (turn.session_id, turn.status) == (chat_id, "complete")
+    finally:
+        await queue.shutdown()
+        await service.shutdown()
+
+
+async def test_a_hold_does_not_reach_a_fork_of_its_chat(admission):
+    value = admission
+    service, queue, _chat_id, _hold = await _follow_up_under_hold(value, "fork")
+    assert await _reconciled_archived(value) == ["retry-worker-0"]
+    await queue.shutdown()
+    await service.shutdown()
+
+
+async def test_a_held_follow_up_does_not_keep_an_idle_worker(admission):
+    value = admission
+    asked = []
+
+    async def retire_idle(project_id):
+        asked.append(project_id)
+
+    value.automatic.supervisor.host.retire_idle_project = retire_idle
+    value.automatic._idle_retirement["retry"] = True
+    await _own_work(value, "follow_up")
+    await _reconciled_archived(value)
+    assert (await _owner(value, "one"))[0] == "retry-worker-0"
+    (chat,) = await value.store.find_entities(ChatSession, {}, limit=1)
+    await value.store.update(
+        ChatSession,
+        chat.id,
+        {"metadata": {"archived_at": "2026-11-14T00:00:00+00:00"}},
+        expected_revision=chat.revision,
+    )
+    await value.automatic.reconcile()
+    # The worker would still send it, so it stays.
+    assert asked == []
+    await value.store.create(
+        ProjectHold(engagement_id="one", status="held", reason="Synthetic")
+    )
+    await value.automatic.reconcile()
+    assert asked == ["one"]
+
+
+@pytest.mark.parametrize(
+    ("parked_on", "starts"),
+    [
+        ("subagent", False),
+        ("nested", False),
+        ("any_ended", True),
+        ("command", True),
+        ("reply", True),
+    ],
+)
+async def test_a_turn_parked_on_its_subagent_waits_like_it(
+    admission, parked_on, starts
+):
+    # The subagent waits for an approval, so nothing moves until the operator
+    # decides. A command ends without a decision, and its worker notices that.
+    value = admission
+    await _own_work(value, "goal")
+    (top,) = await value.store.find_entities(ChatSession, {}, limit=1)
+    ledger = ChatTurnLedger(value.coordinator.database)
+
+    async def delegate(parent, wait):
+        child = await _chat(value, "one")
+        turn = _turn(parent, status="waiting_callback")
+        subagent = ChatSubagent(
+            engagement_id="one",
+            parent_session_id=parent.id,
+            parent_turn_id=turn.id,
+            child_session_id=child.id,
+            name="child",
+            task="Synthetic",
+        )
+        await _add(value, turn, subagent)
+        step = {"step": 0, "tool_call_id": "call", "name": "synthetic"}
+        await ledger.append(turn.id, {**step, "status": "running"})
+        await ledger.append(
+            turn.id, {**step, "status": "waiting_callback", **wait(subagent.id)}
+        )
+        return child
+
+    waits = {
+        "any_ended": lambda one: {"subagent_wait": {"ids": [one, "x"], "mode": "any"}},
+        "command": lambda _one: {"process_id": "synthetic-process"},
+        "reply": lambda _one: {"subagent_wait": {"reply_to": "synthetic-question"}},
+    }
+
+    def waits_for_all(one):
+        return {"subagent_wait": {"ids": [one], "mode": "all"}}
+
+    child = await delegate(top, waits.get(parked_on, waits_for_all))
+    if parked_on == "nested":
+        child = await delegate(child, waits_for_all)
+    await _add(value, _turn(child, status="waiting_approval"))
+    assert await _reconciled_archived(value) == (["retry-worker-0"] if starts else [])
