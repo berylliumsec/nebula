@@ -480,7 +480,8 @@ fields (text, textarea, select, radio, checkbox, file list), choices whose
 options depend on another field, character limits, fixed values, and prose
 sections that are joined into a target field in template order. Nebula ships
 no program-specific template; an operator imports one under Settings › Project
-Policy › Report templates and may mark one default. A report created from a
+Policy › Report templates and may mark one default; Core moves that mark in one
+save, so a project never has two. A report created from a
 template keeps its own copy of it, so changing or removing the template never
 rewrites existing reports, and the generic edit route refuses to swap a
 report's template copy.

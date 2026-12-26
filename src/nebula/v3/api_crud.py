@@ -30,12 +30,14 @@ from .domain import (
     ProviderVerificationStatus,
     Report,
     ReportStatus,
+    ReportTemplate,
     ScopePolicy,
     ToolCall,
     utc_now,
 )
 from .knowledge import knowledge_summary
 from .relations import LEGACY_RELATION_MODELS, ResourceRelationService
+from .report_template_default import save_default_template
 from .setup import create_engagement_with_default_scope
 from .deployment_protocol import RESERVED_PROJECT_IDS
 from .provider_settings import provider_contract_fingerprint
@@ -366,6 +368,8 @@ def _register_crud_routes(
                 if isinstance(entity, Engagement)
                 else (await relation_service.create_legacy_entity(entity))
                 if isinstance(entity, LEGACY_RELATION_MODELS)
+                else (await save_default_template(store, entity))
+                if isinstance(entity, ReportTemplate) and entity.is_default
                 else (await store.create(entity))
             )
             if after_create is not None:
@@ -558,6 +562,16 @@ def _register_crud_routes(
                 return await relation_service.replace_legacy_entity(
                     current, entity, expected_revision=expected_revision
                 )
+            if isinstance(entity, ReportTemplate) and entity.is_default:
+                return await save_default_template(
+                    store,
+                    entity,
+                    entity.model_dump(
+                        mode="python",
+                        exclude={"id", "created_at", "updated_at", "revision"},
+                    ),
+                    expected_revision=expected_revision,
+                )
             saved = await store.replace(
                 model, entity_id, entity, expected_revision=expected_revision
             )
@@ -633,6 +647,10 @@ def _register_crud_routes(
             if isinstance(current, LEGACY_RELATION_MODELS):
                 return await relation_service.replace_legacy_entity(
                     current, candidate, expected_revision=expected_revision
+                )
+            if isinstance(candidate, ReportTemplate) and changes.get("is_default"):
+                return await save_default_template(
+                    store, candidate, changes, expected_revision=expected_revision
                 )
             saved = await store.update(
                 model,
