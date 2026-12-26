@@ -2320,6 +2320,7 @@ def create_execution_kernel(
     provider_chat.startup_complete = startup_complete
     harness_runtime.startup_complete = startup_complete
     if automation_runtime is not None:
+        automation_runtime.startup_complete = startup_complete
         automation_runtime.bind_process_terminal_observer(
             provider_chat.continue_after_tool_callback
         )

@@ -23,6 +23,7 @@ from nebula.v3.database import (
     WorkspaceProvenanceOwnerRow,
 )
 from nebula.v3.domain import (
+    utc_now,
     ChatSession,
     ChatTurn,
     ChatTurnStatus,
@@ -348,13 +349,19 @@ async def test_a_project_worker_reads_only_its_own_open_observations(tmp_path):
     await begin("eng", "turn", "turn-b", "chat:b")
     assert await services["eng"].open_tool_observations() == [(mine, "call")]
 
-    await services["eng"].abandon(mine, "owner_process_ended")
+    await services["eng"].abandon([mine], "owner_process_ended")
     assert await services["eng"].open_tool_observations() == []
     assert await services["other"].open_tool_observations() == [(theirs, "call-other")]
 
     # An approved call is observed again, then closed when it ends.
     call = {"engagement_id": "eng", "scope_kind": "tool", "scope_id": "call"}
+    before_restart = utc_now()
     await services["eng"].restart(root, **call)
+    assert await services["eng"].open_tool_observations() == [(mine, "call")]
+    # The clean-up of an earlier Core's records leaves the new one alone.
+    await services["eng"].abandon(
+        [mine], "owner_process_ended", started_before=before_restart
+    )
     assert await services["eng"].open_tool_observations() == [(mine, "call")]
     await services["eng"].settle(root, **call)
     assert (await services["eng"].get(**call)).confidence == "uncertain_parallel_turns"
