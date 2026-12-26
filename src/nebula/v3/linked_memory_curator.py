@@ -22,6 +22,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -60,6 +61,7 @@ from .linked_memory_rules import (
     ENTRY_TIME_CAP_SECONDS,
     common_entry_words,
     entry_words,
+    kill_switch_engaged,
     normalize_text,
     project_stream_id,
     select_entry_cards,
@@ -78,6 +80,11 @@ from .providers import (
 from .storage import ConflictError, NebulaStore, NotFoundError
 
 MAX_GOAL_SESSIONS = 33  # the goal's own chat and up to 32 child chats
+STAGE_OFF_REASON = "linked memory is off"
+
+
+class _RunDeleted(Exception):
+    """The run went with its deleted chat or project; nothing is left to curate."""
 
 
 @dataclass(frozen=True)
@@ -134,6 +141,8 @@ class _ProjectState:
     cooldown_until: float = 0.0
     chunk_failures: int = 0
     rechecked: bool = False
+    # Open runs are marked, and the kill switch is applied, once per off period.
+    stood_down: bool = False
 
 
 class HostCurationLock:
@@ -308,9 +317,9 @@ class LinkedMemoryCurator:
             self._registered = True
         self._last_live = time.monotonic()
         try:
-            stages = await self.memory.enabled_stages()
-            projects = list(stages)
-            self._stages.update(stages)
+            self._stages.update(await self.memory.enabled_stages())
+            # Under the kill switch these loops only stand their project down.
+            projects = list(await self.memory.saved_stages())
         except Exception as error:
             record_caught_exception(
                 "knowledge",
@@ -621,30 +630,58 @@ class LinkedMemoryCurator:
         state = self._projects.setdefault(project_id, _ProjectState())
         while self._loop is not None:
             state.signal.clear()
-            stage = await self.memory.effective_stage(project_id)
-            self._stages[project_id] = stage
-            if stage == "off":
-                state.paused_reason = None
-                self._cards.pop(project_id, None)
+            more = await self._curate_open_runs(project_id, state)
+            # No await between this check and the return: a later event finds
+            # the task done and starts a new loop.
+            if not more and not state.signal.is_set():
                 return
-            if not state.rechecked:
-                state.rechecked = True
-                await self._recheck_cards(project_id)
-            if project_id not in self._cards:
-                await self._refresh_cards(project_id)
-            await self._consume_events(project_id)
-            runs = await self.memory.open_runs(project_id)
-            if not runs:
-                state.paused_reason = None
-                return
-            stopped = False
-            for run in runs:
+
+    async def _curate_open_runs(self, project_id: str, state: _ProjectState) -> bool:
+        """One pass over the project's work. False when nothing is left to do now."""
+
+        stage = await self.memory.effective_stage(project_id)
+        self._stages[project_id] = stage
+        if stage == "off":
+            await self._stand_down(project_id, state)
+            return False
+        state.stood_down = False
+        if not state.rechecked:
+            state.rechecked = True
+            await self._recheck_cards(project_id)
+        if project_id not in self._cards:
+            await self._refresh_cards(project_id)
+        await self._consume_events(project_id)
+        runs = await self.memory.open_runs(project_id)
+        if not runs:
+            state.paused_reason = None
+            return False
+        for run in runs:
+            try:
                 outcome = await self._curate(project_id, run, state)
-                if outcome == "stop":
-                    stopped = True
-                    break
-            if stopped:
-                return
+            except _RunDeleted:
+                # diagnostic-expected: the chat was deleted while its goal was curated.
+                continue
+            if outcome == "stop":
+                if await self.memory.effective_stage(project_id) == "off":
+                    await self._stand_down(project_id, state)
+                return False
+        return True
+
+    async def _stand_down(self, project_id: str, state: _ProjectState) -> None:
+        """Curation is off: open runs keep their position until it is on again."""
+
+        state.paused_reason = None
+        self._cards.pop(project_id, None)
+        if state.stood_down:
+            return
+        if kill_switch_engaged():
+            # Goals that complete while the switch is on are not curated later.
+            await self.memory.clear_cursor(project_id)
+        for run in await self.memory.open_runs(project_id):
+            with contextlib.suppress(_RunDeleted):
+                # diagnostic-expected: the run went with its deleted chat.
+                await self._set_state(run, "paused", reason=STAGE_OFF_REASON)
+        state.stood_down = True
 
     async def _recheck_cards(self, project_id: str) -> None:
         """Quarantine saved cards that today's verification would not keep.
@@ -684,6 +721,9 @@ class LinkedMemoryCurator:
         )
 
     async def _consume_events(self, project_id: str) -> None:
+        if await self.memory.effective_stage(project_id) == "off":
+            # Turned off while a run waited: its goals are not curated.
+            return
         cursor = await self.memory.cursor(project_id)
         if cursor is None:
             cursor = await self.memory.latest_event_sequence(project_id)
@@ -741,9 +781,30 @@ class LinkedMemoryCurator:
                     error,
                     stage="goal_run",
                 )
-        run = await self.memory.create_run(
-            project_id, goal_id, session_ids[:MAX_GOAL_SESSIONS]
-        )
+        known = await self.memory.run(goal_id)
+        if known is None:
+            run = await self.memory.create_run(
+                project_id, goal_id, session_ids[:MAX_GOAL_SESSIONS]
+            )
+        else:
+            # A review sent the completed goal back and it completed again, or
+            # the event is replayed. Each chat continues after its last curated
+            # message; the saved order stays, because the position indexes it.
+            session_ids = [
+                *known.session_ids,
+                *(key for key in session_ids if key not in known.session_ids),
+            ][:MAX_GOAL_SESSIONS]
+            read = await self._read_through(known)
+            position = {
+                "session": 0,
+                "after": read.get(session_ids[0], 0),
+                "read": read,
+            }
+            try:
+                run = await self.memory.resume_run(known, session_ids, position)
+            except ConflictError:
+                # diagnostic-expected: the goal's chat was deleted with its run.
+                return
         record_diagnostic(
             "info",
             "knowledge",
@@ -836,6 +897,8 @@ class LinkedMemoryCurator:
         """Wait at a chunk boundary until the gates clear. False means stop."""
 
         while self._loop is not None:
+            if await self.memory.effective_stage(project_id) == "off":
+                return run, False
             reason = await self._gate(state, starting=starting)
             if reason is None:
                 state.paused_reason = None
@@ -848,15 +911,12 @@ class LinkedMemoryCurator:
             if state.paused_reason != reason:
                 state.paused_reason = reason
                 run = await self._set_state(run, "paused", reason=reason)
-            if await self.memory.effective_stage(project_id) == "off":
-                return run, False
-            signaled = False
             with contextlib.suppress(TimeoutError):
                 # diagnostic-expected: the poll interval elapsed; the gates are checked again.
                 await asyncio.wait_for(
                     state.signal.wait(), timeout=self.config.poll_seconds
                 )
-                signaled = True
+            signaled = state.signal.is_set()
             state.signal.clear()
             if signaled:
                 # A goal that completes while this run waits gets its run now.
@@ -868,14 +928,45 @@ class LinkedMemoryCurator:
             return await self.memory.set_run_state(run, value, **fields)
         except ConflictError:
             # diagnostic-expected: another writer moved the run; continue from its latest record.
-            latest = await self.memory.run(run.goal_id)
-            return latest or run
+            return await self._latest(run)
+
+    async def _latest(self, run: GoalRun) -> GoalRun:
+        latest = await self.memory.run(run.goal_id)
+        if latest is None:
+            raise _RunDeleted
+        return latest
+
+    async def _skip_chunk(
+        self,
+        run: GoalRun,
+        position: dict[str, Any],
+        reason: str | None,
+        *,
+        model: str = "",
+    ) -> GoalRun:
+        """Move past a chunk that no model call curates."""
+
+        try:
+            run, _counts = await self.memory.commit_chunk(
+                run,
+                cards=[],
+                links=[],
+                position=position,
+                usage={},
+                model=model,
+                reason=reason,
+            )
+        except ConflictError:
+            # diagnostic-expected: another writer moved the run; continue from its latest record.
+            return await self._latest(run)
+        return run
 
     # Curation -----------------------------------------------------------------------
 
     async def _curate(self, project_id: str, run: GoalRun, state: _ProjectState) -> str:
         sessions: dict[str, tuple[ChatSession, list[dict[str, Any]]]] = {}
         starting = True
+        goal_revision: int | None = None
         while self._loop is not None:
             run, proceed = await self._wait_for_gate(
                 project_id, run, state, starting=starting
@@ -883,6 +974,20 @@ class LinkedMemoryCurator:
             if not proceed:
                 return "stop"
             starting = False
+            try:
+                goal = await self.store.get(ChatGoal, run.goal_id)
+            except NotFoundError:
+                # diagnostic-expected: a deleted goal has nothing left to curate.
+                await self._set_state(run, "done", reason="goal deleted")
+                return "next"
+            if goal.status != ChatGoalStatus.COMPLETED:
+                # Its next completion resumes the run from this position.
+                await self._set_state(run, "done", reason="goal reopened")
+                return "next"
+            if goal.revision != goal_revision:
+                # Reopened and completed again meanwhile: read its new messages.
+                sessions.clear()
+                goal_revision = goal.revision
             if run.chunks >= self.config.max_chunks_per_goal or (
                 run.input_tokens + run.output_tokens >= self.config.max_tokens_per_goal
             ):
@@ -906,18 +1011,10 @@ class LinkedMemoryCurator:
             session, entries, position = chunk
             skip = self._skip_reason(session)
             if skip is not None or not entries:
-                run, _counts = await self.memory.commit_chunk(
-                    run,
-                    cards=[],
-                    links=[],
-                    position=position,
-                    usage={},
-                    model="",
-                    reason=skip,
-                )
+                run = await self._skip_chunk(run, position, skip)
                 continue
             outcome, run = await self._curate_chunk(
-                project_id, run, state, session, entries, position
+                project_id, run, state, session, goal, entries, position
             )
             if outcome == "stop":
                 return "stop"
@@ -932,6 +1029,32 @@ class LinkedMemoryCurator:
             return "chat has no provider model"
         return None
 
+    async def _read_through(self, run: GoalRun) -> dict[str, int]:
+        """The last curated message sequence of each of the run's chats."""
+
+        saved = run.position.get("read")
+        if isinstance(saved, dict):
+            return {str(key): int(value) for key, value in saved.items()}
+        # A position saved before it recorded each chat: the chats before it
+        # were curated to their end, as of the run's last change.
+        index = int(run.position.get("session", 0))
+        after = int(run.position.get("after", 0))
+        read = {}
+        if after and index < len(run.session_ids):
+            read[run.session_ids[index]] = after
+        moved = datetime.fromisoformat(run.updated_at)
+        for session_id in run.session_ids[:index]:
+            sequences = [
+                message.sequence
+                for message in await self.store.list_session_entities(
+                    ChatMessage, session_id
+                )
+                if message.created_at <= moved
+            ]
+            if sequences:
+                read[session_id] = max(sequences)
+        return read
+
     async def _read_chunk(
         self,
         run: GoalRun,
@@ -940,6 +1063,14 @@ class LinkedMemoryCurator:
         position = dict(run.position)
         index = int(position.get("session", 0))
         after = int(position.get("after", 0))
+        read = await self._read_through(run)
+
+        def following() -> tuple[int, int]:
+            later = index + 1
+            if later >= len(run.session_ids):
+                return later, 0
+            return later, read.get(run.session_ids[later], 0)
+
         while index < len(run.session_ids):
             session_id = run.session_ids[index]
             if session_id not in cache:
@@ -948,13 +1079,13 @@ class LinkedMemoryCurator:
                     session = await self.store.get(ChatSession, session_id)
                 except NotFoundError:
                     # diagnostic-expected: a deleted child chat is skipped.
-                    index, after = index + 1, 0
+                    index, after = following()
                     continue
                 cache[session_id] = (session, await self._session_entries(session))
             session, entries = cache[session_id]
             pending = [entry for entry in entries if entry["sequence"] > after]
             if not pending:
-                index, after = index + 1, 0
+                index, after = following()
                 continue
             selected: list[dict[str, Any]] = []
             chars = 0
@@ -974,7 +1105,15 @@ class LinkedMemoryCurator:
             selected = [
                 entry for entry in selected if entry["sequence"] <= last_sequence
             ]
-            return session, selected, {"session": index, "after": last_sequence}
+            return (
+                session,
+                selected,
+                {
+                    "session": index,
+                    "after": last_sequence,
+                    "read": read | {session_id: last_sequence},
+                },
+            )
         return None
 
     async def _session_entries(self, session: ChatSession) -> list[dict[str, Any]]:
@@ -1055,6 +1194,7 @@ class LinkedMemoryCurator:
         run: GoalRun,
         state: _ProjectState,
         session: ChatSession,
+        goal: ChatGoal,
         entries: list[dict[str, Any]],
         position: dict[str, Any],
     ) -> tuple[str, GoalRun]:
@@ -1062,40 +1202,17 @@ class LinkedMemoryCurator:
         try:
             profile = await self.store.get(ProviderProfile, session.provider_profile_id)
             project = await self.store.get(Engagement, project_id)
-            goal = await self.store.get(ChatGoal, run.goal_id)
         except NotFoundError:
             # diagnostic-expected: the chat's provider was removed; its turns are skipped.
-            run, _ = await self.memory.commit_chunk(
-                run,
-                cards=[],
-                links=[],
-                position=position,
-                usage={},
-                model="",
-                reason="provider removed",
-            )
+            run = await self._skip_chunk(run, position, "provider removed")
             return "next_chunk", run
         model = session.model or str(profile.metadata.get("default_model") or "")
         if not routable(profile) or not model:
-            run, _ = await self.memory.commit_chunk(
-                run,
-                cards=[],
-                links=[],
-                position=position,
-                usage={},
-                model="",
-                reason="provider disabled",
-            )
+            run = await self._skip_chunk(run, position, "provider disabled")
             return "next_chunk", run
         if not profile.is_local and not profile.privacy.permits_sensitive_data:
-            run, _ = await self.memory.commit_chunk(
-                run,
-                cards=[],
-                links=[],
-                position=position,
-                usage={},
-                model="",
-                reason="provider not authorized for background project data",
+            run = await self._skip_chunk(
+                run, position, "provider not authorized for background project data"
             )
             return "next_chunk", run
         provider = self.provider_factory(profile)
@@ -1109,14 +1226,8 @@ class LinkedMemoryCurator:
                 error,
                 stage="provider_call",
             )
-            run, _ = await self.memory.commit_chunk(
-                run,
-                cards=[],
-                links=[],
-                position=position,
-                usage={},
-                model="",
-                reason="project privacy policy forbids the provider",
+            run = await self._skip_chunk(
+                run, position, "project privacy policy forbids the provider"
             )
             return "next_chunk", run
         limits = resolve_context_limits(profile, model=model)
@@ -1164,14 +1275,11 @@ class LinkedMemoryCurator:
                 error,
                 stage="prepare",
             )
-            run, _ = await self.memory.commit_chunk(
+            run = await self._skip_chunk(
                 run,
-                cards=[],
-                links=[],
-                position=position,
-                usage={},
+                position,
+                "chunk skipped: the helper could not prepare it",
                 model=model,
-                reason="chunk skipped: the helper could not prepare it",
             )
             return "next_chunk", run
         except HelperUnavailable as error:
@@ -1186,6 +1294,14 @@ class LinkedMemoryCurator:
             return "wait", await self._set_state(
                 run, "paused", reason="helper unavailable"
             )
+        through = prompt.get("through")
+        if through is not None and through < position["after"]:
+            # Messages the prompt has no room for wait for the next chunk.
+            position = {
+                **position,
+                "after": through,
+                "read": position["read"] | {session.id: through},
+            }
         if not self.host_lock.try_acquire():
             state.cooldown_until = time.monotonic() + self.config.poll_seconds
             return "wait", run
@@ -1224,14 +1340,11 @@ class LinkedMemoryCurator:
             state.chunk_failures += 1
             if state.chunk_failures >= self.config.max_chunk_failures:
                 state.chunk_failures = 0
-                run, _ = await self.memory.commit_chunk(
+                run = await self._skip_chunk(
                     run,
-                    cards=[],
-                    links=[],
-                    position=position,
-                    usage={},
+                    position,
+                    f"chunk skipped after {self.config.max_chunk_failures} failed calls",
                     model=model,
-                    reason=f"chunk skipped after {self.config.max_chunk_failures} failed calls",
                 )
                 return "next_chunk", run
             state.cooldown_until = time.monotonic() + self.config.poll_seconds * 6
@@ -1320,10 +1433,9 @@ class LinkedMemoryCurator:
                 error,
                 stage="commit",
             )
-            latest = await self.memory.run(run.goal_id)
-            return "wait", latest or run
+            return "wait", await self._latest(run)
         self.chunks_curated += 1
-        if counts["cards"] or counts["superseded"]:
+        if counts["cards"] or counts["superseded"] or counts["reactivated"]:
             await self._refresh_cards(project_id)
         record_diagnostic(
             "info",
@@ -1340,6 +1452,7 @@ class LinkedMemoryCurator:
                 "rejected": len(verified.get("rejected") or []),
                 "cards": counts["cards"],
                 "attached": counts["attached"],
+                "reactivated": counts["reactivated"],
                 "links": counts["links"],
                 "superseded": counts["superseded"],
                 "input_tokens": usage["input_tokens"],

@@ -41,9 +41,12 @@ Implemented:
   actions `nebula.settings.linked_memory` and
   `nebula.settings.set_linked_memory`, and the kill switch
   `NEBULA_LINKED_MEMORY_DISABLED`;
-- the `goal.completed` trigger with a durable cursor. Enabling a project
-  starts the cursor at the current event, so goals completed earlier are not
-  curated;
+- the `goal.completed` trigger with a durable cursor. Every change from off to
+  on starts the cursor at the current event, so goals completed earlier or
+  while it was off are not curated. This includes the end of a kill switch:
+  Core drops the cursor when a project's worker runs under the switch, and
+  curation starts at the event current when it next runs. Changing between
+  `shadow` and `inject` keeps the cursor;
 - chunked, resumable goal runs over the goal's chat, goal children and
   subagent descendants, with a per-goal cap of 200 chunks and 400,000 tokens;
 - extraction with the chat's own model, quote verification, authority from
@@ -271,7 +274,10 @@ first token is added if it is not yet recorded. While curation runs, Core
 compares live time to first token and turn-start time with a rolling baseline
 taken while curation was idle. If the p95 rises above the baseline by more than
 a set margin, curation pauses for a cool-down period and status records the
-trip. The `off` stage and the Core-wide kill switch stop curation completely.
+trip. The `off` stage and the Core-wide kill switch stop curation completely. A
+goal run already open stops at its next chunk boundary and stays paused with the
+reason `linked memory is off`. Its goal completed while linked memory was on, so
+it resumes from its recorded position when linked memory is on again.
 
 ## What it builds on
 
@@ -374,7 +380,14 @@ next leased.
   chats. The curator works through them oldest first, records its position in
   `linked_memory_goal_runs`, and resumes from there after a restart. A per-goal spend
   cap bounds the run. Work beyond the cap is recorded as skipped, with the
-  reason.
+  reason. The position passes a message only once a prompt has shown it;
+  messages the prompt has no room for go to the next chunk. One message whose
+  tool steps alone exceed the prompt is shown with its own text and the leading
+  steps that fit.
+- **Completed again.** When a review sends a completed goal back, its run stops
+  at the next chunk boundary. The next completion opens the same run, and each
+  of its chats continues after its last curated message. The spend cap covers
+  the goal across completions.
 
 ### Curator placement
 
@@ -409,6 +422,11 @@ All three go through the same verifier. The verifier assigns authority from the
 strongest verified evidence, removes duplicates, applies the authority rule to
 `supersedes`, and either saves the card or rejects it. Rejection reasons go to
 diagnostics only.
+
+A proposal identical to a saved card adds its source to that card. If the card
+was superseded, it becomes active again, with the new evidence's authority, when
+that authority is equal to or stronger than every active card that replaced it.
+Quarantined, retracted and contradicted cards never become active this way.
 
 ### Linking
 
@@ -693,7 +711,7 @@ table.
 | `linked_memory_episodes` | `id`, `scope`, `scope_key`, `subject`, `root_card_id`, `current_card_id`, `updated_at` |
 | `linked_memory_proposals` | One row per proposal from any producer: claim, kind, evidence, producer, turn, state, rejection reason |
 | `linked_memory_cursors` | `project_id`, `last_event_sequence` |
-| `linked_memory_goal_runs` | `goal_id`, `project_id`, covered `session_ids`, `state` (`pending`, `running`, `paused`, `done`, `capped`, `failed`), position (the last turn curated), spend, MCP query count, `reason` (including why a run is paused), timestamps |
+| `linked_memory_goal_runs` | `goal_id`, `project_id`, covered `session_ids`, `state` (`pending`, `running`, `paused`, `done`, `capped`, `failed`), position (the last message curated in each chat), spend, MCP query count, `reason` (including why a run is paused), timestamps |
 | `linked_memory_source_bindings` | MCP `profile_id`, `tool_name`, `schema_digest`, argument and result mapping, `state` (`proposed`, `confirmed`, `disabled`), who confirmed it and when |
 | `linked_memory_tool_lessons` | `card_id`, `tool_source` (`core` or `mcp:<profile id>`), `tool_name`, `schema_digest`, `form` (`argument_rule`, `call_order`, `note`), `field`, `signature`, `shown_count`, `recurrence_count`, `rewrites`, model counts, `last_shown_at`. A tool's notes in the current rollup are selected by (`tool_source`, `tool_name`, `schema_digest`). |
 | `linked_memory_failure_signatures` | `tool_source`, `tool_name`, `category`, `invalid_input`, `error_code`, failure and recovery counts, model counts, `last_seen_at`. This feeds the `tool-misuse` report and the recurrence check. |
@@ -906,7 +924,7 @@ Core, so the switch takes three releases:
   - curation spend;
   - the curation helper's state: running or paused and why, memory use, and
     automatic-stop trips;
-  - the last error;
+  - the last error of a run that is still open;
   - what a given turn received, read from its `request_snapshot`.
 - **Naming.** Always say **linked memory**. "Memory" already means RAM budgets
   (`nebula.settings.memory_budget`) and Butler memory.
