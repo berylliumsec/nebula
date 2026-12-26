@@ -60,7 +60,7 @@ from nebula.v3.execution_scope import (
     global_check_reads,
     observer_reads,
 )
-from nebula.v3 import butler_recovery, runtime_butler_actions
+from nebula.v3 import butler_recovery, runtime_butler_actions, work_priority
 from nebula.v3.database import EntityRow
 from nebula.v3.runtime_butler_actions import (
     BUTLER_ACTION_RESULT,
@@ -85,6 +85,15 @@ AUTHORITY = {"anchor": "act", "steered": "act", "watched": "watch"}
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def fresh_priorities():
+    """These tests reuse chat IDs, and priorities are cached per process."""
+
+    work_priority.forget()
+    yield
+    work_priority.forget()
 
 
 async def _projects(store, provider_id):
@@ -496,7 +505,6 @@ async def test_scheduled_checklist_excludes_held_goals_and_freezes_membership(ne
 
 
 async def test_scheduled_checklist_covers_only_prioritized_goals(nebula):
-    from nebula.v3 import work_priority
 
     session = nebula.chats["steered"]
     await nebula.store.update(
@@ -1097,14 +1105,124 @@ async def test_a_cloud_runtime_never_learns_a_local_only_projects_name(nebula):
         await cloud.project({"project_id": "private"})
     assert "Private Lab" not in str(refused.value)
     assert "local" not in str(refused.value).lower().replace("local models", "")
-    roster = await cloud.roster()
-    assert "private" not in {row["project_id"] for row in roster["act_projects"]}
+    # The first roster page freezes the check's projects, so a local runtime
+    # has to read first to list the private one.
     local = ButlerGlobalActions(
         nebula.store, nebula.work, nebula.root, nebula.case.id, runtime_local=True
     )
     assert "private" in {
         row["project_id"] for row in (await local.roster())["act_projects"]
     }
+    roster = await cloud.roster()
+    assert "private" not in {row["project_id"] for row in roster["act_projects"]}
+
+
+async def test_a_cloud_rerun_drops_private_goals_a_local_run_listed(nebula):
+    """An interrupted check may run again on another account.
+
+    The checklist a local account froze names local-only projects and quotes
+    their goals; a cloud account taking the check over must not read them, nor
+    be held to review them.
+    """
+
+    await _private_act_project(nebula.store)
+    chat = await nebula.store.create(
+        ChatSession(
+            engagement_id="private",
+            title="Secret title",
+            provider_profile_id=nebula.chats["anchor"].provider_profile_id,
+            model="model-a",
+        )
+    )
+    goal = await nebula.store.create(
+        ChatGoal(
+            engagement_id="private",
+            session_id=chat.id,
+            objective="Secret objective",
+            completion_criteria=["Evidence"],
+            status=ChatGoalStatus.PAUSED,
+        )
+    )
+
+    def actions(local):
+        return ButlerGlobalActions(
+            nebula.store,
+            nebula.work,
+            nebula.root,
+            nebula.case.id,
+            runtime_local=local,
+        )
+
+    listed = await actions(True).roster()
+    assert goal.id in listed["goal_coverage"]["missing_goal_ids"]
+    assert listed["roster_page"]["goals_total"] == 3
+
+    taken_over = await actions(False).roster()
+    sent = json.dumps(taken_over)
+    assert "Private Lab" not in sent and "Secret" not in sent
+    assert goal.id not in sent
+    assert taken_over["roster_page"]["goals_total"] == 2
+    assert set(taken_over["goal_coverage"]["missing_goal_ids"]) == {
+        nebula.goals[name].id for name in ("anchor", "steered")
+    }
+    with pytest.raises(ValueError, match="not in this check's eligible snapshot"):
+        await actions(False).record_goal_checks(
+            {
+                "reviews": [
+                    {
+                        "goal_id": goal.id,
+                        "source_revision": goal.revision,
+                        "verdict": "no_action_needed",
+                        "evidence": "Core roster shows this goal remains open.",
+                        "next_step": "Continue current work.",
+                    }
+                ]
+            }
+        )
+
+
+async def test_a_cloud_check_never_reads_an_earlier_private_recovery_report(nebula):
+    await _private_act_project(nebula.store)
+    chat = await nebula.store.create(
+        ChatSession(
+            engagement_id="private",
+            title="Secret title",
+            provider_profile_id=nebula.chats["anchor"].provider_profile_id,
+            model="model-a",
+        )
+    )
+    goal = await nebula.store.create(
+        ChatGoal(
+            engagement_id="private",
+            session_id=chat.id,
+            objective="Secret objective",
+            completion_criteria=["Evidence"],
+            status=ChatGoalStatus.BLOCKED,
+            blocked_reason="Secret finding",
+        )
+    )
+    case = await nebula.store.get(ButlerRecoveryCase, nebula.case.id)
+    case = await nebula.store.update(
+        ButlerRecoveryCase,
+        case.id,
+        {"recovery_goal_ids": [goal.id]},
+        expected_revision=case.revision,
+    )
+    agent = ButlerRecoveryAgent(
+        nebula.store,
+        provider_factory=lambda _: None,
+        harness_runtime=None,
+        artifact_store=None,
+        work=nebula.work,
+        memory=None,
+        instructions_root=nebula.root,
+    )
+
+    assert "Secret finding" in await agent._packet(case, runtime_local=True)
+    cloud = await agent._packet(
+        await nebula.store.get(ButlerRecoveryCase, case.id), runtime_local=False
+    )
+    assert "Secret" not in cloud and goal.id not in cloud
 
 
 class _PacketBuilt(Exception):

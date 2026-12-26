@@ -176,9 +176,8 @@ async def test_home_butler_focused_on_an_act_project_hosts_and_investigates(
         assert await recovery.fire_global_periodic_check("target", WORKER)
 
         assert await recovery.capture_events("target", WORKER) == 1
-        (case,) = await worker.find_entities(
-            ButlerRecoveryCase, {}, engagement_id="target"
-        )
+        case = await recovery._claim_case("target", WORKER)
+        assert case is not None and case.signal == "butler.global_periodic_check"
         agent = _agent(worker, tmp_path)
         with pytest.raises(_Stop):
             await agent._run(case)

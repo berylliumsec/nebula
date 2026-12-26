@@ -975,6 +975,13 @@ async def test_provider_goal_turn_offers_core_reports_and_ingests_machine_alert(
             profile.id,
             {
                 "capabilities": capabilities,
+                # A goal's own tools do not fit the 8K window Core assumes for an
+                # OpenRouter model whose route publishes no limits.
+                "metadata": {
+                    "model_descriptors": [
+                        {"id": "model", "primary_route_context_window": 32_768}
+                    ]
+                },
                 "capability_verifications": {
                     "model": {"model": "model", "status": "verified"}
                 },

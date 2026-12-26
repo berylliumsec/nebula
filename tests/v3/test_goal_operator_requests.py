@@ -273,6 +273,13 @@ async def _provider_goal(tmp_path, monkeypatch):
         profile.id,
         {
             "capabilities": capabilities,
+            # A goal's own tools do not fit the 8K window Core assumes for an
+            # OpenRouter model whose route publishes no limits.
+            "metadata": {
+                "model_descriptors": [
+                    {"id": "model", "primary_route_context_window": 32_768}
+                ]
+            },
             "capability_verifications": {
                 "model": {"model": "model", "status": "verified"}
             },

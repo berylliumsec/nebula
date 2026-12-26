@@ -362,12 +362,55 @@ class ButlerGlobalActions:
         )
         return projects, policies
 
+    async def _without_private_projects(
+        self, case: ButlerRecoveryCase
+    ) -> ButlerRecoveryCase:
+        """Drop local-only projects from a checklist a local runtime froze.
+
+        An interrupted check runs again and may land on a cloud account. The
+        saved rows name those projects and quote their goals, and the cloud
+        run could never read the goals to review them.
+        """
+
+        if self.runtime_local:
+            return case
+        private: set[str] = set()
+        with global_check_reads():
+            for row in case.goal_checklist_projects:
+                project = await self.store.find_entity(
+                    Engagement, "id", row["project_id"]
+                )
+                if project is None or not project.scope_policy_id:
+                    continue
+                scope = await self.store.get(ScopePolicy, project.scope_policy_id)
+                if scope.engagement_id != project.id or scope.local_only:
+                    private.add(project.id)
+        if not private:
+            return case
+        return await self.store.update(
+            ButlerRecoveryCase,
+            case.id,
+            {
+                "goal_checklist": [
+                    item
+                    for item in case.goal_checklist
+                    if item["project_id"] not in private
+                ],
+                "goal_checklist_projects": [
+                    row
+                    for row in case.goal_checklist_projects
+                    if row["project_id"] not in private
+                ],
+            },
+            expected_revision=case.revision,
+        )
+
     async def _checklist(self) -> ButlerRecoveryCase:
         """Freeze eligible goal IDs once, before the first scheduled roster page."""
 
         case = await self._case()
         if case.goal_checklist_started_at is not None:
-            return case
+            return await self._without_private_projects(case)
         entries: list[dict[str, Any]] = []
         project_rows: list[dict[str, Any]] = []
         held = 0
