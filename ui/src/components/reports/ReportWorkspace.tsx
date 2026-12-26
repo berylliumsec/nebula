@@ -6,6 +6,7 @@ import { aiRuntimeOptions } from "../aiRuntimes";
 import { ModalSurface, useConfirmation } from "../DialogSystem";
 import { PageHeader, PageHeaderAction } from "../PageHeader";
 import { StandardEmptyState } from "../SurfacePrimitives";
+import { UnreadCollection, unreadState } from "../UnreadCollection";
 import { useWorkspace } from "../../state/WorkspaceContext";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../../diagnostics";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -72,9 +73,11 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     observations,
     providers,
     reports,
+    resourceStatus,
     signOffReport,
     updateReport,
   } = useWorkspace();
+  const unread = engagement && unreadState(resourceStatus, "reports");
   const [selectedId, setSelectedId] = useState("");
   const selected = reports.find((report) => report.id === selectedId);
   // Agents propose edits through Core; read the open report again so they appear without a reload.
@@ -508,8 +511,8 @@ export function ReportWorkspace({ resourceId, routeFor, embedded = false, onOpen
     <div className={embedded ? "reports-page reports-embedded" : "page reports-page"}>
       {!embedded && <PageHeader title="Reports" description="Draft and refine reports from goals, findings and evidence." actions={selected ? <PageHeaderAction label="New report" icon={<Plus size={16} />} disabled={!engagement} onClick={() => void openCreate()} /> : undefined} />}
       {error && <DiagnosticErrorNotice error={error} fallback="The operation could not be completed." />}
-      {missingResourceId && <div className="workspace-state-banner degraded" role="alert"><span><strong>Report unavailable</strong><small>The linked report was deleted, is inaccessible, or belongs to another project.</small></span><button className="button quiet" type="button" onClick={() => navigate(routeFor())}>Return to reports</button></div>}
-      {!selected ? <StandardEmptyState className="report-empty-state" icon={<FileText size={28} />} title="Create your first report" explanation="Turn verified findings and evidence into a reviewable deliverable." primaryAction={<button className="button primary" type="button" disabled={!engagement} onClick={() => void openCreate()}><Plus size={15} /> New report</button>} /> : <div className={selected?.template ? "report-layout report-layout-template" : "report-layout"}>
+      {missingResourceId && !unread && <div className="workspace-state-banner degraded" role="alert"><span><strong>Report unavailable</strong><small>The linked report was deleted, is inaccessible, or belongs to another project.</small></span><button className="button quiet" type="button" onClick={() => navigate(routeFor())}>Return to reports</button></div>}
+      {!selected && !reports.length && unread ? <UnreadCollection name="reports" state={unread} /> : !selected ? <StandardEmptyState className="report-empty-state" icon={<FileText size={28} />} title="Create your first report" explanation="Turn verified findings and evidence into a reviewable deliverable." primaryAction={<button className="button primary" type="button" disabled={!engagement} onClick={() => void openCreate()}><Plus size={15} /> New report</button>} /> : <div className={selected?.template ? "report-layout report-layout-template" : "report-layout"}>
         <aside className="panel report-outline" aria-label="Report list">
           <header><div><span>{reports.length} report{reports.length === 1 ? "" : "s"}</span><strong>{engagement?.name}</strong></div>{embedded && <button className="icon-button subtle" type="button" aria-label="New report" title="New report" disabled={!engagement} onClick={() => void openCreate()}><Plus size={16} /></button>}</header>
           <nav aria-label="Reports">{reports.map((report) => <button className={report.id === selected.id ? "active" : undefined} type="button" title={report.title} key={report.id} onClick={() => void selectReport(report.id)}><FileText size={15} /><span className="report-list-label">{report.title}<small>{report.template ? `${report.template.name} · ` : ""}{report.status}{report.proposedEdits.length ? ` · ${report.proposedEdits.length} proposal${report.proposedEdits.length === 1 ? "" : "s"}` : ""}</small></span></button>)}</nav>

@@ -22,6 +22,7 @@ import { AssistantMarkdown } from "../components/AssistantMarkdown";
 import { PageHeader } from "../components/PageHeader";
 import { DeleteMissionButton, NewMissionButton, RetryMissionButton, StopMissionButton } from "../components/MissionControls";
 import { useWorkspace, useWorkspaceEvents, useWorkspaceMissions } from "../state/WorkspaceContext";
+import { UnreadCollection, unreadState } from "../components/UnreadCollection";
 import { useChrome } from "../state/ChromeContext";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { MissionPromotionDialog } from "../components/MissionPromotionDialog";
@@ -70,7 +71,8 @@ export function AgentsPage({ embedded = false, followUp, onReview }: {
   onReview?: (candidate: FencedRunCandidate) => void;
 }) {
   const { setActivityOpen } = useChrome();
-  const { api, approvals, previewMode } = useWorkspace();
+  const { api, approvals, engagement, previewMode, resourceStatus } = useWorkspace();
+  const unread = engagement && unreadState(resourceStatus, "activity");
   const { run, runs, selectMission, streamState } = useWorkspaceMissions();
   const events = useWorkspaceEvents();
   const [steeringText, setSteeringText] = useState("");
@@ -174,11 +176,11 @@ export function AgentsPage({ embedded = false, followUp, onReview }: {
           <div>{run?.supervisorChatSessionId ? <button className="button secondary" type="button" onClick={openSupervisor}><MessageSquare size={15} /> Open supervisor chat</button> : run?.backend === "harness" && <button className="button secondary" type="button" disabled={Boolean(discussingRunId)} onClick={() => void discuss()}><MessageSquare size={15} /> {discussingRunId === run.id ? "Opening chat…" : "Discuss in chat"}</button>}{terminal && !run?.restartRecovery?.required && <RetryMissionButton />}<StopMissionButton /><DeleteMissionButton /><NewMissionButton /></div>
         </section>
         <section className="panel mission-picker" aria-label="Missions">
-          <header><div><strong>Mission history</strong><small>Select a named mission to inspect its result</small></div><span>{runs.length}</span></header>
+          <header><div><strong>Mission history</strong><small>Select a named mission to inspect its result</small></div><span>{unread && !runs.length ? "—" : runs.length}</span></header>
           {(runs.length > 6 || missionQuery !== "" || missionStatus !== "all") && <div className="mission-picker-tools"><label><span className="sr-only">Search missions</span><input type="search" value={missionQuery} placeholder="Search mission names…" onChange={(event) => { setMissionQuery(event.target.value); setVisibleMissionCount(12); }} /></label><label><span className="sr-only">Filter missions by status</span><select aria-label="Filter missions by status" value={missionStatus} onChange={(event) => { setMissionStatus(event.target.value); setVisibleMissionCount(12); }}><option value="all">All statuses</option><option value="active">Active</option><option value="complete">Complete</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option><option value="interrupted">Interrupted</option></select></label><small>{filteredRuns.length} matching</small></div>}
           <nav aria-label="Mission history">{visibleRuns.map((item) => <button type="button" aria-current={item.id === run?.id ? "true" : undefined} className={item.id === run?.id ? "active" : undefined} onClick={() => selectMission(item.id)} key={item.id}><span><strong>{item.title}</strong><small>{item.status === "queued" && item.scheduledFor ? `Scheduled ${new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(item.scheduledFor))}${item.repeatIntervalSeconds ? item.repeatIntervalSeconds === 86_400 ? " · daily" : item.repeatIntervalSeconds === 604_800 ? " · weekly" : " · recurring" : ""}` : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(item.updatedAt))}</small></span><em className={`mission-picker-status ${item.status}`}>{item.status.replaceAll("_", " ")}</em></button>)}</nav>
           {visibleMissionCount < filteredRuns.length && <footer><button className="button quiet" type="button" onClick={() => setVisibleMissionCount((count) => count + 12)}>Show 12 more</button><small>Showing {visibleRuns.length} of {filteredRuns.length}</small></footer>}
-          {!runs.length ? <p>No missions yet.</p> : !filteredRuns.length && <p>No missions match this search.</p>}
+          {!runs.length && unread ? <UnreadCollection name="missions" state={unread} /> : !runs.length ? <p>No missions yet.</p> : !filteredRuns.length && <p>No missions match this search.</p>}
         </section>
         {run?.status === "failed" && <div className="callout mission-failure-callout" role="alert"><CircleAlert size={19} /><div><strong>This mission failed</strong><p>Open Diagnostics to review the recorded cause, correlation details, and recovery guidance.</p></div><a className="button secondary" href="/settings#diagnostics-settings">View diagnostics</a></div>}
         {run?.recurrenceError && <div className="callout mission-failure-callout" role="alert"><CircleAlert size={19} /><div><strong>The next run is not scheduled</strong><p>{run.status === "complete" ? "Fix the cause; Nebula schedules the next run when Core restarts." : "The series ended with this run. Start a new repeating mission to continue it."} Reason: {run.recurrenceError}</p></div></div>}

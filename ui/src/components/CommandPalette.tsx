@@ -9,6 +9,7 @@ import { logCaughtDiagnostic } from "../diagnostics";
 import { settingCatalog, settingCatalogText, type SettingCatalogEntry } from "../settingsCatalog";
 import type { ContextualCommand } from "../state/ChromeContext";
 import { useOptionalGuides } from "../guides/GuideProvider";
+import { shortcutHint } from "./shortcutLabel";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -374,7 +375,7 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
                   <small>{action.description}</small>
                   {action.meta && <em className="palette-result-meta">{action.meta}</em>}
                 </span>
-                {action.shortcut && <kbd>{action.shortcut}</kbd>}
+                {shortcutHint(action.shortcut) && <kbd>{shortcutHint(action.shortcut)}</kbd>}
                 {action.resource && <ChevronRight size={17} aria-label="Show actions" />}
               </button>
             );

@@ -9,7 +9,8 @@ import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { WorkspaceEntryContextMenu, type WorkspaceEntryMenuState } from "./WorkspaceEntryContextMenu";
 import { EditorWorkspaceSearch } from "./EditorWorkspaceSearch";
 import { LoadingSurface } from "./SurfacePrimitives";
-import { WorkspaceBreadcrumbs, WorkspaceExplorer, generatedEntry, parentPath, useWorkspaceBrowse, useWorkspaceTree } from "./WorkspaceExplorer";
+import { WorkspaceBreadcrumbs, WorkspaceExplorer, generatedEntry, parentPath, useWorkspaceBrowse, useWorkspaceTree, type WorkspacePosition } from "./WorkspaceExplorer";
+import { WorkspacePreviewText } from "./WorkspacePreviewText";
 import { FileGlyphIcon } from "./fileIcons";
 
 interface WorkspacePanelProps {
@@ -50,11 +51,13 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
   const selectedPath = prefs.selected;
   const selected = selectedPath ? entries.find((entry) => entry.path === selectedPath) ?? { path: selectedPath, name: selectedPath.split("/").at(-1) ?? selectedPath, kind: "file" as const, size: -1, modifiedAt: "" } : undefined;
   const previewPath = selected?.kind === "file" ? selected.path : undefined;
-  const [previewState, setPreviewState] = useState<{ path: string; value?: WorkspacePreview; binary?: boolean; error?: string }>();
-  const preview = previewState?.path === previewPath ? previewState?.value : undefined;
-  const previewBinary = previewState?.path === previewPath && previewState?.binary;
-  const previewError = previewState?.path === previewPath && previewState?.error;
-  const previewPending = Boolean(previewPath && previewState?.path !== previewPath);
+  const { line: matchLine, column: matchColumn } = prefs.match ?? {};
+  const previewKey = `${previewPath}:${matchLine ?? ""}:${matchColumn ?? ""}`;
+  const [previewState, setPreviewState] = useState<{ key: string; value?: WorkspacePreview; binary?: boolean; error?: string }>();
+  const preview = previewState?.key === previewKey ? previewState?.value : undefined;
+  const previewBinary = previewState?.key === previewKey && previewState?.binary;
+  const previewError = previewState?.key === previewKey && previewState?.error;
+  const previewPending = Boolean(previewPath && previewState?.key !== previewKey);
   const [previewAttempt, retryPreview] = useState(0);
   const [newName, setNewName] = useState<string>();
   const [showDetail, setShowDetail] = useState(Boolean(selectedPath));
@@ -74,27 +77,28 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
     if (!previewPath) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void readWhenProjectReady(api.projectRuntime, () => api.previewWorkspaceFile(engagementId, previewPath, signal), signal).then((value) => {
-      if (!signal.aborted) setPreviewState({ path: previewPath, value });
+    void readWhenProjectReady(api.projectRuntime, () => api.previewWorkspaceFile(engagementId, previewPath, signal, matchLine && matchColumn ? { line: matchLine, column: matchColumn } : undefined), signal).then((value) => {
+      if (!signal.aborted) setPreviewState({ key: previewKey, value });
     }).catch((error: unknown) => {
       if (signal.aborted) return;
       if (error instanceof ApiError && error.status === 415) {
-        setPreviewState({ path: previewPath, binary: true });
+        setPreviewState({ key: previewKey, binary: true });
         return;
       }
       void logCaughtDiagnostic("interface.workspace_panel.preview", "A file preview could not be loaded.", error, "workspace_panel");
-      setPreviewState({ path: previewPath, error: error instanceof Error ? error.message : "Could not preview the file." });
+      setPreviewState({ key: previewKey, error: error instanceof Error ? error.message : "Could not preview the file." });
     });
     return () => controller.abort();
-  }, [api, engagementId, previewAttempt, previewPath]);
+  }, [api, engagementId, matchColumn, matchLine, previewAttempt, previewKey, previewPath]);
 
   useEffect(() => () => uploadAbortRef.current?.abort(), []);
 
   const loadResetStatus = useCallback(async (signal?: AbortSignal) => {
     setResetStatusLoading(true);
     try {
-      setResetStatus(await api.workspaceResetStatus(engagementId, signal));
+      setResetStatus(await readWhenProjectReady(api.projectRuntime, () => api.workspaceResetStatus(engagementId, signal), signal));
     } catch (statusError) {
+      if (signal?.aborted) return; // diagnostic-expected: the panel closed while its project started.
       void logCaughtDiagnostic("interface.workspace_panel.reset_status_failed", "Workspace reset readiness could not be checked.", statusError, "workspace_panel");
       if (!signal?.aborted) setError(statusError instanceof Error ? statusError.message : "Could not check whether the workspace can be reset.");
     } finally {
@@ -173,9 +177,9 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
     setNotice(undefined);
     setShowDetail(false);
   };
-  const openEntry = (entry: WorkspaceEntry) => {
+  const openEntry = (entry: WorkspaceEntry, position?: WorkspacePosition) => {
     if (entry.kind === "directory") { openFolder(entry.path); return; }
-    navigate(parentPath(entry.path), entry.path, entry.kind === "file");
+    navigate(parentPath(entry.path), entry.path, entry.kind === "file", position);
     setError(undefined);
     setNotice(undefined);
     setShowDetail(true);
@@ -183,7 +187,7 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
   const openSearchMatch = (match: WorkspaceSearchMatch) => {
     setSearchOpen(false);
     if (match.kind === "directory") { openFolder(match.path); return; }
-    openEntry({ path: match.path, name: match.path.split("/").at(-1) ?? match.path, kind: "file", size: -1, modifiedAt: "" });
+    openEntry({ path: match.path, name: match.path.split("/").at(-1) ?? match.path, kind: "file", size: -1, modifiedAt: "" }, match.line ? { line: match.line, column: match.column ?? 1 } : undefined);
   };
 
   const download = async () => {
@@ -365,7 +369,7 @@ export function WorkspacePanel({ api, engagementId, engagementName, onUseWithAss
                 {preview && onUseWithAssistant && <button className="button quiet" type="button" onClick={() => onUseWithAssistant({ text: preview.text, sourceKind: "workspace_file", sourceId: selected.path, sourceLabel: selected.name, truncated: preview.truncated })}><MessageSquareText size={15} /> Use with Assistant</button>}
                 <button className="button quiet" type="button" onClick={() => void promote()}><FileCheck2 size={15} /> Preserve as Evidence</button>
               </div></header>
-            {preview ? <><pre data-selection-source-kind="workspace_file" data-selection-source-id={selected.path} data-selection-source-label={selected.name}>{preview.text}</pre>{preview.truncated && <p>Preview stops at 256 KiB. Download or preserve uses exact full bytes.</p>}</> : previewPending ? <LoadingSurface label="Loading preview" /> : previewError ? <div className="workspace-tree-status"><span role="alert">{previewError}</span><button className="button quiet" type="button" onClick={() => { setPreviewState(undefined); retryPreview((attempt) => attempt + 1); }}>Retry preview</button></div> : <div className="workspace-binary-state"><strong>Preview unavailable</strong><p>{/\.pyc$/i.test(selected.name) ? "Compiled Python bytecode" : "This file is unavailable as UTF-8 text."}</p></div>}
+            {preview ? <WorkspacePreviewText key={previewKey} preview={preview} path={selected.path} name={selected.name} line={matchLine} /> : previewPending ? <LoadingSurface label="Loading preview" /> : previewError ? <div className="workspace-tree-status"><span role="alert">{previewError}</span><button className="button quiet" type="button" onClick={() => { setPreviewState(undefined); retryPreview((attempt) => attempt + 1); }}>Retry preview</button></div> : <div className="workspace-binary-state"><strong>Preview unavailable</strong><p>{/\.pyc$/i.test(selected.name) ? "Compiled Python bytecode" : "This file is unavailable as UTF-8 text."}</p></div>}
           </> : <div className="empty-state"><Folder size={23} /><strong>Select a workspace file</strong></div>}
         </section>
         <footer className="workspace-manager-status"><span>{total} {total === 1 ? "item" : "items"}{selected ? " · 1 selected" : ""}</span><span>{path || "Workspace"}</span></footer>

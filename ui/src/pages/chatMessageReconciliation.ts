@@ -19,6 +19,8 @@ export interface ReconciledConversationMessage extends ChatMessage {
   /** Present on history copied into a fork, including a side chat. */
   sourceMessageId?: string;
   recoveredHarnessTurn?: boolean;
+  /** Core saved this unfinished turn as interrupted, not failed; every place that names its state says so. */
+  interrupted?: boolean;
   detail?: string;
   sequence?: number;
   harnessTurnId?: string;
@@ -174,6 +176,7 @@ export async function recoverHarnessHistory(
       role: "assistant", content: "", createdAt: message.createdAt, citations: [],
       state: turn.status === "cancelled" ? "cancelled" : "error",
       durable: false, recoveredHarnessTurn: true, harnessTurnId: turnId,
+      ...(turn.status === "interrupted" ? { interrupted: true } : {}),
       detail: turn.status === "cancelled" ? undefined : turn.error ?? "The harness turn was interrupted before its outcome was known.",
     });
   }

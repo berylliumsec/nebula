@@ -19,6 +19,7 @@ import { ACCEPTED_LIBRARY_FILES, encodeLibraryFile, MAX_LIBRARY_ITEM_BYTES, star
 import { useConfirmation } from "../components/DialogSystem";
 import { PageHeader, PageHeaderAction } from "../components/PageHeader";
 import { StandardEmptyState } from "../components/SurfacePrimitives";
+import { UnreadCollection, unreadState } from "../components/UnreadCollection";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { indexedMessage, useAddedFiles, useIndexingProgress } from "../hooks/useIndexingProgress";
@@ -51,8 +52,10 @@ export function LibraryPage() {
     ingestLibraryItem,
     reindexLibraryItem,
     removeLibraryItem,
+    resourceStatus,
     retryResource,
   } = useWorkspace();
+  const unread = unreadState(resourceStatus, "library");
   const added = useAddedFiles();
   useIndexingProgress(libraryItems, coreState === "online", () => retryResource("library"), added.count);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -201,7 +204,7 @@ export function LibraryPage() {
       <section className="panel data-panel knowledge-sources">
         <header className="data-toolbar">
           <label className="search-field"><Search size={16} /><span className="sr-only">Search Library</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search the Library…" /></label>
-          <span className="toolbar-summary">{libraryItems.length} reusable item{libraryItems.length === 1 ? "" : "s"}</span>
+          <span className="toolbar-summary">{!unread && <>{libraryItems.length} reusable item{libraryItems.length === 1 ? "" : "s"}</>}</span>
         </header>
         <div className="source-list">
           {visibleItems.map((item) => {
@@ -221,10 +224,10 @@ export function LibraryPage() {
               </div>
             </article>;
           })}
-          {visibleItems.length === 0 && <StandardEmptyState icon={<BookMarked size={24} />} title={query ? "No matching Library items" : "Your Library is empty"} explanation={query ? "Try a different name or type." : "Add a document or script once, then retrieve it from any project."} />}
+          {visibleItems.length === 0 && (unread ? <UnreadCollection name="Library" state={unread} /> : <StandardEmptyState icon={<BookMarked size={24} />} title={query ? "No matching Library items" : "Your Library is empty"} explanation={query ? "Try a different name or type." : "Add a document or script once, then retrieve it from any project."} />)}
         </div>
       </section>
-      {missingResourceId && <div className="workspace-state-banner degraded" role="alert"><span><strong>Library item unavailable</strong><small>The linked item was deleted or is inaccessible.</small></span><button className="button quiet" type="button" onClick={closeResource}>Return to Library</button></div>}
+      {missingResourceId && !unread && <div className="workspace-state-banner degraded" role="alert"><span><strong>Library item unavailable</strong><small>The linked item was deleted or is inaccessible.</small></span><button className="button quiet" type="button" onClick={closeResource}>Return to Library</button></div>}
       {selected && <aside className="resource-inspector" role="complementary" aria-labelledby="library-detail-title">
         <header><div><small>{selected.sourceType}</small><h2 id="library-detail-title">{selected.name}</h2></div><button className="icon-button subtle" type="button" aria-label="Close Library details" onClick={closeResource}><X size={17} /></button></header>
         <dl className="resource-details"><div><dt>Status</dt><dd>{selected.status}</dd></div><div><dt>Chunks</dt><dd>{selected.documentCount || "Not indexed"}</dd></div><div><dt>Citation</dt><dd>{selected.citation || selected.name}</dd></div><div><dt>Updated</dt><dd>{displayTime(selected.updatedAt)}</dd></div></dl>

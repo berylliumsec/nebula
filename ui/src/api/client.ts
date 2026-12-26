@@ -2025,6 +2025,9 @@ interface WireWorkspacePreview extends JsonObject {
   bytes_returned: number;
   truncated: boolean;
   preview_sha256: string;
+  first_line?: number;
+  starts_inside_line?: boolean;
+  match_offset?: number | null;
 }
 
 interface WireRunnerProfile extends JsonObject {
@@ -3700,6 +3703,9 @@ function mapWorkspacePreview(value: WireWorkspacePreview): WorkspacePreview {
     bytesReturned: value.bytes_returned,
     truncated: value.truncated,
     previewSha256: value.preview_sha256,
+    firstLine: value.first_line ?? 1,
+    startsInsideLine: value.starts_inside_line ?? false,
+    matchOffset: value.match_offset ?? undefined,
   };
 }
 
@@ -10058,9 +10064,10 @@ export class ApiClient {
     engagementId: string,
     path: string,
     signal?: AbortSignal,
+    position?: { line: number; column: number },
   ): Promise<WorkspacePreview> {
     return this.request<WireWorkspacePreview>(
-      `engagements/${encodeURIComponent(engagementId)}/workspace/preview?path=${encodeURIComponent(path)}`,
+      `engagements/${encodeURIComponent(engagementId)}/workspace/preview?path=${encodeURIComponent(path)}${position ? `&line=${position.line}&column=${position.column}` : ""}`,
       { signal },
     ).then(mapWorkspacePreview);
   }

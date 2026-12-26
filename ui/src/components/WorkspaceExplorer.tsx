@@ -20,7 +20,11 @@ interface BrowsePreferences {
   expanded: string[];
   recent: string[];
   showGenerated: boolean;
+  /** Where in the selected file a search match is, until another entry is chosen. */
+  match?: WorkspacePosition;
 }
+
+export interface WorkspacePosition { line: number; column: number }
 
 const emptyPreferences: BrowsePreferences = { directory: "", expanded: [], recent: [], showGenerated: false };
 const preferenceCache = new Map<string, { raw: string; prefs: BrowsePreferences; memoryOnly?: boolean }>();
@@ -39,6 +43,7 @@ function browsePreferences(key: string): BrowsePreferences {
         expanded: Array.isArray(saved.expanded) ? saved.expanded.filter((v) => typeof v === "string") : [],
         recent: Array.isArray(saved.recent) ? saved.recent.filter((v) => typeof v === "string") : [],
         showGenerated: saved.showGenerated === true,
+        match: Number.isInteger(saved.match?.line) && Number.isInteger(saved.match?.column) ? saved.match : undefined,
       };
       preferenceCache.set(key, { raw, prefs: next });
       return next;
@@ -76,12 +81,12 @@ export function useWorkspaceBrowse(engagementId: string) {
     }
     window.dispatchEvent(new Event(browseEvent));
   }, [key, snapshot]);
-  const navigate = useCallback((directory: string, selected?: string, remember = false) => {
+  const navigate = useCallback((directory: string, selected?: string, remember = false, match?: WorkspacePosition) => {
     update((state) => {
       const expanded = [...new Set([...state.expanded, ...ancestors(directory)])];
-      if (state.directory === directory && state.selected === selected && expanded.length === state.expanded.length && (!remember || !selected || state.recent[0] === selected)) return state;
+      if (state.directory === directory && state.selected === selected && state.match?.line === match?.line && state.match?.column === match?.column && expanded.length === state.expanded.length && (!remember || !selected || state.recent[0] === selected)) return state;
       return {
-        ...state, directory, selected, expanded,
+        ...state, directory, selected, expanded, match,
         recent: remember && selected ? [selected, ...state.recent.filter((path) => path !== selected)].slice(0, 8) : state.recent,
       };
     });

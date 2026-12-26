@@ -34,6 +34,17 @@ it("shows an explicitly estimated token total while a goal turn streams", () => 
   expect(estimateLiveTokens("streaming response")).toBeGreaterThan(0);
 });
 
+it("names the limit a paused goal reached", () => {
+  const paused: ChatGoal = { ...draft, status: "paused", tokenBudget: 90_000, usage: { inputTokens: 89_000, outputTokens: 500, totalTokens: 89_500 }, blockedReason: "Goal token budget cannot fit the next provider request." };
+  const show = (goal: ChatGoal) => <DialogProvider><ProviderGoalPanel api={{} as ApiClient} sessionId="session" goal={goal} onChange={vi.fn()} /></DialogProvider>;
+  const view = render(show(paused));
+  expect(screen.getByText("Token limit: 90,000. Used: 89,500.")).toBeVisible();
+  view.rerender(show({ ...paused, currentStep: 4, stepBudget: 4, blockedReason: "Goal step budget is exhausted." }));
+  expect(screen.getByText("Step limit: 4. Used: 4.")).toBeVisible();
+  view.rerender(show({ ...paused, blockedReason: "Paused by the operator." }));
+  expect(screen.queryByText(/limit: /i)).toBeNull();
+});
+
 it("labels a running goal as waiting while no worker executes its project", () => {
   const waiting: ChatGoal = {
     ...draft,

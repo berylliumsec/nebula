@@ -16,10 +16,10 @@ describe("EditorPreferencesDialog", () => {
     expect(palette).toHaveFocus();
     await user.tab({ shift: true });
     expect(save).toHaveFocus();
-    expect(save).toHaveValue("Mod+S");
+    expect(save).toHaveValue("Ctrl+S");
 
     await user.keyboard("{Control>}{Tab}{/Control}");
-    expect(save).toHaveValue("Mod+Tab");
+    expect(save).toHaveValue("Ctrl+Tab");
     expect(save).toHaveFocus();
   });
 });

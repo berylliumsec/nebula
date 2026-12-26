@@ -70,7 +70,7 @@ describe("WorkspacePanel uploads", () => {
     await user.click(await within(dialog).findByRole("option", { name: /report\.txt.*src/ }));
 
     expect(await screen.findByText("Report body")).toBeVisible();
-    expect(previewWorkspaceFile).toHaveBeenCalledWith("project-1", "src/report.txt", expect.any(AbortSignal));
+    expect(previewWorkspaceFile).toHaveBeenCalledWith("project-1", "src/report.txt", expect.any(AbortSignal), undefined);
     expect(listWorkspace).toHaveBeenCalledWith("project-1", "src", 0, expect.any(AbortSignal), 1000);
 
     searchWorkspace.mockResolvedValueOnce({
@@ -82,6 +82,33 @@ describe("WorkspacePanel uploads", () => {
     await user.type(within(folderDialog).getByRole("combobox", { name: "Find a workspace file" }), "reports");
     await user.click(await within(folderDialog).findByRole("option", { name: /reports.*src/ }));
     expect(listWorkspace).toHaveBeenCalledWith("project-1", "src/reports", 0, expect.any(AbortSignal), 1000);
+  });
+
+  it("waits for a starting project before it reads whether a reset is possible", async () => {
+    const { projectRuntime, unavailable } = startingProject();
+    const workspaceResetStatus = vi.fn().mockImplementationOnce(async () => { throw unavailable("engagements/project-1/workspace/reset"); }).mockResolvedValue({ engagementId: "project-1", canReset: true, activeTerminalCount: 0, activeExecutionCount: 0, detail: "No active work." });
+    renderPanel({ projectRuntime, workspaceResetStatus, listWorkspace: vi.fn().mockResolvedValue(listing()) } as unknown as Partial<ApiClient>);
+    await waitFor(() => expect(workspaceResetStatus).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+    expect(screen.queryByText(/runtime is not ready/)).toBeNull();
+  });
+
+  it("shows the part of a large file around the searched line and says that it is a part", async () => {
+    const user = userEvent.setup();
+    const previewWorkspaceFile = vi.fn().mockResolvedValue({
+      text: "29981 a\nneedle here\n29983 b\n", truncated: true, firstLine: 29_981, startsInsideLine: false, matchOffset: 8,
+    });
+    renderPanel({
+      listWorkspace: vi.fn().mockResolvedValue(listing()), previewWorkspaceFile,
+      searchWorkspace: vi.fn().mockResolvedValue({ matches: [{ path: "logs/big.log", kind: "content", line: 29_982, column: 1, preview: "needle here" }], scannedFiles: 1, truncated: false }),
+    });
+    await user.click(screen.getByRole("button", { name: "Search files and folders" }));
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    await user.type(within(dialog).getByRole("combobox"), "needle");
+    await user.click(await within(dialog).findByRole("option", { name: /big\.log/ }));
+
+    expect(await screen.findByText("needle here", { selector: "mark" })).toBeVisible();
+    expect(screen.getByText("Part of the file: lines 29,981–29,983, around the match on line 29,982.")).toBeVisible();
+    expect(previewWorkspaceFile).toHaveBeenCalledWith("project-1", "logs/big.log", expect.any(AbortSignal), { line: 29_982, column: 1 });
   });
 
   it("opens a selected workspace file in the shared code editor", async () => {
