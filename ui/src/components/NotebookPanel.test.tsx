@@ -5,7 +5,7 @@ import type {ApiClient} from "../api/client";
 import type {NotebookFile} from "../api/types";
 import type {ReactElement} from "react";
 import {DialogProvider} from "./DialogSystem";
-import {applyOutputEvents, noOutputs} from "./notebookOutputs";
+import {applyOutputEvents, noOutputs, readableOutputs} from "./notebookOutputs";
 import {NotebookPanel} from "./NotebookPanel";
 
 const render = (panel: ReactElement) => renderPlain(panel, {wrapper: DialogProvider});
@@ -149,7 +149,7 @@ it("shows authenticated notebook events as they arrive", async () => {
 
 it("keeps live output past the first page of events and reads events the stream missed", async () => {
   const run = (id: string) => ({id, engagement_id: "p", notebook_path: "quick.ipynb", cell_id: "cell1", status: "running", detail: "", revision: 1});
-  const event = (sequence: number, label = "line") => ({sequence, event_type: "notebook.output", payload: {kind: "stream", content: {name: "stdout", text: `${label} ${sequence}`}}});
+  const event = (sequence: number, label = "line") => ({sequence, event_type: "notebook.output", payload: {kind: "stream", content: {name: "stdout", text: `${label} ${sequence}\n`}}});
   const saved: Record<string, ReturnType<typeof event>[]> = {
     run1: Array.from({length: 1100}, (_, index) => event(index + 1)),
     run2: [event(1, "second run")],
@@ -162,8 +162,8 @@ it("keeps live output past the first page of events and reads events the stream 
   api.watchNotebookRun.mockImplementation(async (_projectId: string, id: string, after: number, onEvent: (event: unknown) => void) => {
     saved[id].filter(item => item.sequence > after).forEach(onEvent);
   });
-  const lines = () => screen.queryAllByText(/^line \d+$/).map(item => item.textContent);
-  const expected = () => saved.run1.map(item => item.payload.content.text);
+  const lines = () => [...document.querySelectorAll(".notebook-outputs")].flatMap(item => item.textContent?.match(/^line \d+$/gm) ?? []);
+  const expected = () => saved.run1.map(item => item.payload.content.text.trim());
   render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
   await waitFor(() => expect(lines()).toEqual(expected()), {timeout: 4000});
 
@@ -285,4 +285,87 @@ it("keeps an unsaved cell across a switch to another notebook until it is saved"
   api.readNotebook.mockResolvedValue(initial("agent()", "hash-c"));
   view.rerender(panel("quick.ipynb"));
   await waitFor(() => expect(screen.getByRole("textbox", {name: "code cell editor"})).toHaveValue("agent()"));
+});
+
+it("shows a progress bar as one line that is redrawn, beside printed text", () => {
+  const live = (text: string, name = "stdout") => ({kind: "stream", content: {name, text}});
+  const texts = (outputs: Record<string, unknown>[]) => readableOutputs(outputs).map(output => output.text);
+  expect(texts([live("Scan started\n"), live("\rProgress 5%"), live("\rProgress 10%"), live("\nScan finished\n")])).toEqual(["Scan started\nProgress 10%\nScan finished\n"]);
+  // A shorter redraw leaves the end of the longer line, as a terminal does; saved output has a list of lines.
+  expect(texts([{output_type: "stream", name: "stdout", text: ["100%\r", "ok\r\n", "next"]}])).toEqual(["ok0%\nnext"]);
+  // Errors stay apart from printed text, and a long cell keeps its earlier blocks.
+  expect(texts([live("a"), live("b", "stderr"), live("c")])).toEqual(["a", "b", "c"]);
+  const long = `${"x".repeat(60_000)}\n`;
+  expect(texts([live(long), live("more")])).toEqual([long, "more"]);
+});
+
+it("says that an interrupt was sent while the cell keeps running", async () => {
+  const user = userEvent.setup();
+  const run = {id: "run1", engagement_id: "p", notebook_path: "quick.ipynb", cell_id: "cell1", status: "running", detail: "", revision: 1};
+  api.listNotebookRuns.mockResolvedValue([run]);
+  api.interruptNotebookRun = vi.fn(async () => run);
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  await user.click(await screen.findByRole("button", {name: "Interrupt cell"}));
+  expect(await screen.findByText(/Interrupt sent\. The cell is still running/)).toBeVisible();
+});
+
+it("keeps the newest printed line of a running cell in view until the reader scrolls up", async () => {
+  const run = {id: "run1", engagement_id: "p", notebook_path: "quick.ipynb", cell_id: "cell1", status: "running", detail: "", revision: 1};
+  api.listNotebookRuns.mockResolvedValue([run]);
+  let send: (event: unknown) => void = () => undefined;
+  api.watchNotebookRun.mockImplementation(async (_projectId: string, _id: string, _after: number, onEvent: (event: unknown) => void) => {send = onEvent;});
+  const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(900);
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  await screen.findByRole("button", {name: "Interrupt cell"});
+  await waitFor(() => expect(api.watchNotebookRun).toHaveBeenCalled());
+  const print = (sequence: number) => act(async () => send({sequence, event_type: "notebook.output", payload: {kind: "stream", content: {name: "stdout", text: `step ${sequence}\n`}}}));
+  await print(1);
+  const text = document.querySelector(".notebook-output-text") as HTMLElement;
+  expect(text.scrollTop).toBe(900);
+  text.scrollTop = 100;
+  fireEvent.scroll(text);
+  await print(2);
+  expect(text).toHaveTextContent("step 1 step 2");
+  expect(text.scrollTop).toBe(100);
+  height.mockRestore();
+});
+
+it("waits for a project that is starting and says that the chosen notebook is opening", async () => {
+  const away = Object.assign(new Error("The project runtime is not ready."), {status: 503, code: "project_runtime_unavailable"});
+  for (const read of [api.notebookStatus, api.listNotebooks, api.readNotebook, api.listNotebookRuns]) read.mockRejectedValueOnce(away);
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  expect(await screen.findByText("Opening quick.ipynb…")).toBeVisible();
+  await waitFor(() => expect(api.notebookStatus).toHaveBeenCalled());
+  await act(async () => undefined);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByText("No notebook open")).not.toBeInTheDocument();
+  expect(await screen.findByRole("textbox", {name: "code cell editor"}, {timeout: 4000})).toBeVisible();
+  expect(await screen.findByText("Host Python", {}, {timeout: 4000})).toBeVisible();
+});
+
+it("clears the error of a lost connection with the next read that works", async () => {
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  await screen.findByRole("textbox", {name: "code cell editor"});
+  api.readNotebook.mockRejectedValueOnce(new Error("Failed to fetch"));
+  expect(await screen.findByRole("alert", {}, {timeout: 4000})).toHaveTextContent("Failed to fetch");
+  await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument(), {timeout: 4000});
+});
+
+it("keeps the keyboard focus on a cell's button while unsaved text is saved and run", async () => {
+  const user = userEvent.setup();
+  let saved: (file: NotebookFile) => void = () => undefined;
+  api.saveNotebookCell.mockImplementationOnce(() => new Promise(resolve => {saved = resolve;}));
+  render(<NotebookPanel api={api as unknown as ApiClient} projectId="p" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  await user.type(await screen.findByRole("textbox", {name: "code cell editor"}), "0");
+  const button = screen.getByRole("button", {name: "Run cell"});
+  button.focus();
+  await user.keyboard("{Enter}{Enter}");
+  expect(button).toHaveAttribute("aria-disabled", "true");
+  expect(button).toHaveFocus();
+  api.readNotebook.mockResolvedValue(initial("print(1)0", "hash-b"));
+  api.listNotebookRuns.mockResolvedValue([{id: "run1", engagement_id: "p", notebook_path: "quick.ipynb", cell_id: "cell1", status: "running", detail: "", revision: 1}]);
+  await act(async () => saved(initial("print(1)0", "hash-b")));
+  expect(await screen.findByRole("button", {name: "Interrupt cell"})).toHaveFocus();
+  expect(api.saveNotebookCell).toHaveBeenCalledTimes(1);
+  expect(api.runNotebookCell).toHaveBeenCalledTimes(1);
 });

@@ -41,7 +41,7 @@ export interface ButlerBoardItem {
   /** One line from Core: what the chat is doing or waiting for. */
   now?: string;
   attention?: { kind: "approval" | "question" | "recovery" | "proposal"; actionId?: string; summary: string; requestedAt?: string };
-  goal?: { objective: string; status: string; currentStep: number; planLength: number; revision?: number; modelRefusal?: BoardModelRefusal };
+  goal?: { objective: string; status: string; currentStep: number; planLength: number; /** The plan entry being worked on; currentStep counts turns. */ activePlanIndex?: number; revision?: number; modelRefusal?: BoardModelRefusal };
   /** "butler" when Butler started this chat on its own authority. */
   startedBy?: "butler";
   /** "butler" when Butler proposed this chat; a draft until the operator starts it. */
@@ -187,7 +187,7 @@ interface WireItem {
   updated_at: string;
   now?: string | null;
   attention?: { kind: "approval" | "question" | "recovery" | "proposal"; action_id?: string | null; summary: string; requested_at?: string | null } | null;
-  goal?: { objective: string; status: string; current_step: number; plan_length: number; revision?: number | null; model_refusal?: { paused: boolean; count: number; reason?: string | null } | null } | null;
+  goal?: { objective: string; status: string; current_step: number; plan_length: number; active_plan_index?: number | null; revision?: number | null; model_refusal?: { paused: boolean; count: number; reason?: string | null } | null } | null;
   started_by?: string | null;
   proposed_by?: string | null;
   session_revision?: number | null;
@@ -325,6 +325,7 @@ function mapItem(item: WireItem): ButlerBoardItem {
       status: item.goal.status,
       currentStep: item.goal.current_step,
       planLength: item.goal.plan_length,
+      activePlanIndex: item.goal.active_plan_index ?? undefined,
       revision: item.goal.revision ?? undefined,
       modelRefusal: item.goal.model_refusal ? {
         paused: item.goal.model_refusal.paused,
@@ -611,7 +612,7 @@ async function changeSinceChosen(
   return {
     title: session.title, priority: session.priority, sessionRevision: session.revision, updatedAt: session.updatedAt,
     section: sectionOfGoalStatus(goal.status),
-    goal: { ...item.goal, objective: goal.objective, status: goal.status, currentStep: goal.currentStep, planLength: goal.plan.length, revision: goal.revision },
+    goal: { ...item.goal, objective: goal.objective, status: goal.status, currentStep: goal.currentStep, planLength: goal.plan.length, activePlanIndex: goal.activePlanIndex, revision: goal.revision },
   };
 }
 

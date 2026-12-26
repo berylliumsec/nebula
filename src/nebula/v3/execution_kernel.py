@@ -6096,6 +6096,17 @@ def create_execution_kernel(
                 request_id=request_id,
                 session_id=session_id,
             )
+            if exc.status_code != 404 and not service.has_session(session_id):
+                # The container did not start and its terminal is gone, so a
+                # retry can only find nothing. Tell the view why on an
+                # accepted socket, for the reason given above.
+                await websocket.accept(subprotocol=terminal_protocol)
+                await websocket.send_json(frame)
+                await websocket.send_json(
+                    {"type": "exit", "exit_code": None, "outcome": "failed"}
+                )
+                await websocket.close(code=4503)
+                return
             if exc.status_code == 404:
                 close_code = 4404
             elif exc.code == "terminal_attached":

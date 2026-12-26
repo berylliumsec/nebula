@@ -489,7 +489,9 @@ async def test_butler_board_lists_goal_chats_in_three_sections(project_reads):
         working,
         ChatGoalStatus.RUNNING,
         plan=["Build", "Fuzz", "Reproduce"],
-        current_step=1,
+        # Twelve turns into the plan's second entry.
+        current_step=12,
+        active_plan_index=1,
     )
     failed = await chat(bounty, "Symbol fetch")
     await turn(failed, ChatTurnStatus.FAILED, error="Download timed out")
@@ -572,8 +574,9 @@ async def test_butler_board_lists_goal_chats_in_three_sections(project_reads):
     assert items["Fuzz parser"]["goal"] == {
         "objective": "Goal of Fuzz parser",
         "status": "running",
-        "current_step": 1,
+        "current_step": 12,
         "plan_length": 3,
+        "active_plan_index": 1,
         "revision": 1,
     }
     assert items["Symbol fetch"]["now"] == "Download timed out"
@@ -1234,7 +1237,11 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     )
     resolved = await case(research, "resolved", 30, outcome="Restarted the build.")
     nebula = await case(
-        research, "resolved", 60, signal=GLOBAL_SIGNAL, check_summary="All quiet.",
+        research,
+        "resolved",
+        60,
+        signal=GLOBAL_SIGNAL,
+        check_summary="All quiet.",
         goal_checklist_started_at=now,
         held_goal_count=1,
         goal_checklist_projects=[
@@ -1243,17 +1250,30 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
         ],
         goal_checklist=[
             {
-                "goal_id": "goal-one", "project_id": research.id,
-                "project_name": "Research", "session_id": "chat-one",
-                "title": "Research one", "objective": "Research one",
-                "status": "running", "revision": 2,
-                "review": {"verdict": "no_action_needed", "evidence": "Core shows progress.", "next_step": "Continue."},
+                "goal_id": "goal-one",
+                "project_id": research.id,
+                "project_name": "Research",
+                "session_id": "chat-one",
+                "title": "Research one",
+                "objective": "Research one",
+                "status": "running",
+                "revision": 2,
+                "review": {
+                    "verdict": "no_action_needed",
+                    "evidence": "Core shows progress.",
+                    "next_step": "Continue.",
+                },
             },
             {
-                "goal_id": "goal-two", "project_id": research.id,
-                "project_name": "Research", "session_id": "chat-two",
-                "title": "Research two", "objective": "Research two",
-                "status": "paused", "revision": 3, "review": None,
+                "goal_id": "goal-two",
+                "project_id": research.id,
+                "project_name": "Research",
+                "session_id": "chat-two",
+                "title": "Research two",
+                "objective": "Research two",
+                "status": "paused",
+                "revision": 3,
+                "review": None,
             },
         ],
     )
@@ -1363,9 +1383,11 @@ async def test_butler_check_ins_list_posted_checks_across_projects(project_reads
     assert old.id not in [item["id"] for item in body["items"]]
 
     await store.update(
-        ButlerRecoveryCase, live.id,
+        ButlerRecoveryCase,
+        live.id,
         {
-            "status": "resolved", "finished_at": now,
+            "status": "resolved",
+            "finished_at": now,
             "summary_post": {"state": "queued", "reason": "summary_or_decision"},
         },
         expected_revision=live.revision,
@@ -1453,13 +1475,18 @@ async def test_butler_check_ins_refreshes_after_linked_reply_is_saved(project_re
     project = await store.create(Engagement(name="Build review"))
     chat = await store.create(
         ChatSession(
-            engagement_id=project.id, title="Build", provider_profile_id="provider", model="model"
+            engagement_id=project.id,
+            title="Build",
+            provider_profile_id="provider",
+            model="model",
         )
     )
     turn = await store.create(
         ChatTurn(
-            engagement_id=project.id, session_id=chat.id,
-            provider_profile_id="provider", model="model",
+            engagement_id=project.id,
+            session_id=chat.id,
+            provider_profile_id="provider",
+            model="model",
         )
     )
     await store.create(
@@ -1489,8 +1516,11 @@ async def test_butler_check_ins_refreshes_after_linked_reply_is_saved(project_re
 
     reply = await store.create(
         ChatMessage(
-            engagement_id=project.id, session_id=chat.id, role="assistant",
-            sequence=1, content="The build finished.",
+            engagement_id=project.id,
+            session_id=chat.id,
+            role="assistant",
+            sequence=1,
+            content="The build finished.",
         )
     )
     await store.update(
@@ -1532,7 +1562,9 @@ async def test_butler_threads_answered_only_when_butler_replied_last(project_rea
                     sequence=sequence,
                     role=role,
                     content=f"{role} {sequence}",
-                    metadata={"retracted_at": "2026-12-01T00:00:00Z"} if retracted else {},
+                    metadata={"retracted_at": "2026-12-01T00:00:00Z"}
+                    if retracted
+                    else {},
                 )
             )
         return session

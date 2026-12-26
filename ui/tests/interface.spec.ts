@@ -2256,6 +2256,15 @@ test("phone shell terminal fits on startup and resize without observer errors", 
   await page.setViewportSize({width: viewport.width + 44, height: viewport.height});
   await expect.poll(latestWidth).toBeGreaterThan(columns);
   await expect(page.locator(".xterm-rows")).toContainText("root@nebula");
+  // An open keyboard or 200% zoom leaves little height, and the details of a
+  // failed start need much of it; the controls stay above them.
+  await page.addStyleTag({content: ".terminal-live-notices { min-height: 340px; }"});
+  await page.setViewportSize({width: viewport.width, height: 450});
+  const covered = () => page.locator(".terminal-toolbar-host button:visible").evaluateAll(buttons => buttons.filter(button => {
+    const {left, top, width, height} = button.getBoundingClientRect();
+    return !button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+  }).map(button => button.getAttribute("aria-label")));
+  await expect.poll(covered).toEqual([]);
   expect(errors).toEqual([]);
 });
 

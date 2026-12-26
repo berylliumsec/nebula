@@ -174,6 +174,8 @@ class BoardGoal:
     operator_block_reason: str | None = None
     # Model refusals recorded on the goal (model_refusal).
     model_refusals: int = 0
+    # The plan entry being worked on; ``current_step`` counts turns instead.
+    active_plan_index: int | None = None
 
     @classmethod
     def of(cls, goal: ChatGoal | BoardGoal) -> BoardGoal:
@@ -188,11 +190,21 @@ class BoardGoal:
             blocked_reason=goal.blocked_reason,
             operator_block_reason=(goal.operator_block_reason or {}).get("text"),
             model_refusals=refusal_count(goal.metadata),
+            active_plan_index=goal.active_plan_index,
         )
 
 
 def _is_proposal(session: ChatSession) -> bool:
     return session.metadata.get("proposed_by") == "butler"
+
+
+# The pause reasons of ``ChatGoal.spent_limit_reason`` and of a request that no
+# longer fits. Such a goal resumes only once the operator raises its limit.
+_SPENT_LIMITS = (
+    ("Goal step budget is exhausted.", "step"),
+    ("Goal token budget ", "token"),
+    ("Goal active-time budget is exhausted.", "time"),
+)
 
 
 def _goal_status_line(goal: BoardGoal) -> str | None:
@@ -203,6 +215,9 @@ def _goal_status_line(goal: BoardGoal) -> str | None:
         # A model refusal waits for the operator's review (model_refusal).
         return f"Model refusal ({refusal['count']}): needs operator review"
     if goal.status == ChatGoalStatus.PAUSED:
+        for reason, limit in _SPENT_LIMITS:
+            if (goal.blocked_reason or "").startswith(reason):
+                return f"Paused: {limit} limit reached"
         return "Paused"
     if goal.status == ChatGoalStatus.BLOCKED:
         if goal.blocked_reason == GOAL_COMPLETION_REVIEW_REASON:
@@ -321,6 +336,7 @@ class _GoalChats:
                 goal.payload["blocked_reason"].as_string(),
                 self.project.payload["name"].as_string(),
                 goal.payload["metadata"][REFUSAL_KEY]["count"].as_integer(),
+                goal.payload["active_plan_index"].as_integer(),
                 # Text left from an earlier block with another reason is stale.
                 case(
                     (
@@ -523,6 +539,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                             blocked_reason=blocked_reason,
                             model_refusals=int(model_refusals or 0),
                             operator_block_reason=operator_block_reason,
+                            active_plan_index=active_plan_index,
                         ),
                         str(project or ""),
                     )
@@ -536,6 +553,7 @@ def butler_board_router(store: NebulaStore) -> APIRouter:
                         blocked_reason,
                         project,
                         model_refusals,
+                        active_plan_index,
                         operator_block_reason,
                     ) in await database.execute(statement)
                 ]
@@ -1074,6 +1092,7 @@ async def _item(
                 "status": goal.status.value,
                 "current_step": goal.current_step,
                 "plan_length": goal.plan_length,
+                "active_plan_index": goal.active_plan_index,
                 "revision": goal.revision,
                 # Only once the goal recorded a model refusal; ``paused``
                 # while a refusal holds it for the operator's review.

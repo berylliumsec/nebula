@@ -13,6 +13,9 @@ from jupyter_client import AsyncKernelManager
 
 # How often a silent cell's kernel is checked for having died.
 KERNEL_CHECK_SECONDS = 5
+# The kernel joins what a cell prints within moments into one message. Sent in
+# pieces this long, printed text always fits a frame, however it is encoded.
+STREAM_PIECE_CHARACTERS = 300_000
 
 
 class Worker:
@@ -74,10 +77,25 @@ class Worker:
                     "error",
                     "clear_output",
                 }:
+                    text = content.get("text") if kind == "stream" else None
+                    if isinstance(text, str) and len(text) > STREAM_PIECE_CHARACTERS:
+                        for start in range(0, len(text), STREAM_PIECE_CHARACTERS):
+                            piece = text[start : start + STREAM_PIECE_CHARACTERS]
+                            await self.send(
+                                {
+                                    "type": "event",
+                                    "run_id": run_id,
+                                    "event": {
+                                        "kind": kind,
+                                        "content": {**content, "text": piece},
+                                    },
+                                }
+                            )
+                        continue
                     event = {"kind": kind, "content": content}
                     encoded = json.dumps(event, ensure_ascii=False).encode("utf-8")
                     if len(encoded) > 2_000_000:
-                        note = "[Notebook output exceeded 2 MB and was truncated]"
+                        note = "[Notebook output exceeded 2 MB and is not shown]"
                         transient = content.get("transient") or {}
                         if transient.get("display_id"):
                             # Keep the ID, so a later update still finds it.

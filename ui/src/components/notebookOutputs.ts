@@ -51,3 +51,44 @@ export function applyOutputEvents(current: LiveOutputs, events: NotebookRunEvent
   }
   return {started: true, outputs, omitted, size, clearNext};
 }
+
+const cellText = (value: unknown) => Array.isArray(value) ? value.join("") : String(value ?? "");
+
+/** A line as a terminal shows it: text after a carriage return overwrites the line's start. */
+function overwrittenLine(line: string): string {
+  if (!line.includes("\r")) return line;
+  return line.split("\r").reduce((shown, next) => next + shown.slice(next.length));
+}
+
+// A block this long ends at its next line break, so more output of a long cell
+// adds a block instead of laying out all earlier text again.
+const BLOCK_CHARACTERS = 50_000;
+
+/**
+ * The outputs as a reader sees them. Printed text arrives in many pieces, and a
+ * progress bar redraws one line; neither is a new line of its own.
+ */
+export function readableOutputs(outputs: Record<string, unknown>[]): Record<string, unknown>[] {
+  const shown: Record<string, unknown>[] = [];
+  let pieces: string[] = [];
+  let length = 0;
+  let name: unknown;
+  const finish = () => {
+    const text = pieces.join("");
+    if (pieces.length) shown.push({output_type: "stream", name, text: text.includes("\r") ? text.split("\n").map(overwrittenLine).join("\n") : text});
+    pieces = [];
+    length = 0;
+  };
+  for (const output of outputs) {
+    if ((output.output_type ?? output.kind) !== "stream") { finish(); shown.push(output); continue; }
+    const content = output.content && typeof output.content === "object" ? record(output.content) : output;
+    if (pieces.length && content.name !== name) finish();
+    name = content.name;
+    const text = cellText(content.text);
+    pieces.push(text);
+    length += text.length;
+    if (length >= BLOCK_CHARACTERS && text.endsWith("\n")) finish();
+  }
+  finish();
+  return shown;
+}
