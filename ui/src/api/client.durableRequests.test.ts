@@ -323,8 +323,17 @@ describe("durable client transport", () => {
     expect(headers.has("Idempotency-Key")).toBe(true);
   });
 
-  it.each(["work", "notebook"])("bounds incomplete %s event frames", async kind => {
-    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response("x".repeat(1024 * 1024 + 1)));
+  it("delivers a notebook event as large as the worker allows", async () => {
+    const image = "A".repeat(1_900_000);
+    const event = {sequence: 1, event_type: "notebook.output", payload: {kind: "display_data", content: {data: {"image/png": image}}}};
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(`id: 1\nevent: notebook\ndata: ${JSON.stringify(event)}\n\n`));
+    const received = vi.fn();
+    await new ApiClient({fetch}).watchNotebookRun("project", "run", 0, received, new AbortController().signal);
+    expect(received).toHaveBeenCalledExactlyOnceWith(event);
+  });
+
+  it.each([["work", 1], ["notebook", 4]] as const)("bounds incomplete %s event frames", async (kind, mebibytes) => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response("x".repeat(mebibytes * 1024 * 1024 + 1)));
     const client = new ApiClient({fetch});
     const signal = new AbortController().signal;
     const pending = kind === "work" ? client.watchWorkChanges(() => {}, () => {}, signal)

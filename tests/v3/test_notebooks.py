@@ -522,6 +522,64 @@ async def test_notebook_event_stream_authenticates_and_replays_in_order(tmp_path
     assert '"text": "first"' in frames
 
 
+async def test_notebook_event_stream_sends_every_page_of_a_finished_run(tmp_path):
+    store, project, notebooks = await _project(tmp_path)
+    run = await store.create(
+        NotebookRun(
+            engagement_id=project.id,
+            notebook_path="stream.ipynb",
+            cell_id="cell",
+            source_hash="a" * 64,
+            execution_mode="host",
+            status="succeeded",
+        )
+    )
+    for number in range(1100):
+        await store.append_event(run.id, "notebook.output", {"text": str(number)})
+    await store.append_event(run.id, "notebook.completed", {"status": "succeeded"})
+
+    async with TestClient(create_app(store, auth_token="test-token")) as client:
+        response = await client.get(
+            f"/api/v1/engagements/{project.id}/notebooks/runs/{run.id}/events",
+            headers={"Authorization": "Bearer test-token"},
+        )
+    sequences = [
+        int(line.removeprefix("id: "))
+        for line in response.text.splitlines()
+        if line.startswith("id: ")
+    ]
+    assert sequences == list(range(1, 1102))
+    assert "notebook.completed" in response.text
+
+    first = await notebooks.wait_run(run.id, engagement_id=project.id)
+    assert (first["next_sequence"], first["has_more"]) == (1000, True)
+    rest = await notebooks.run(run.id, engagement_id=project.id, after_sequence=1000)
+    assert (rest["next_sequence"], rest["has_more"]) == (1101, False)
+
+
+async def test_recent_runs_are_not_hidden_by_another_notebooks_runs(tmp_path):
+    store, project, notebooks = await _project(tmp_path)
+    await notebooks.create(project.id, "quiet.ipynb")
+
+    async def record(path: str) -> NotebookRun:
+        return await store.create(
+            NotebookRun(
+                engagement_id=project.id,
+                notebook_path=path,
+                cell_id="cell",
+                source_hash="a" * 64,
+                execution_mode="host",
+                status="succeeded",
+            )
+        )
+
+    quiet = await record("quiet.ipynb")
+    for _ in range(200):
+        await record("busy.ipynb")
+    runs = await notebooks.recent_runs(project.id, "quiet.ipynb")
+    assert [run["id"] for run in runs] == [quiet.id]
+
+
 async def test_mode_change_exposes_active_runs_and_waits_for_an_explicit_interrupt(
     tmp_path,
 ):

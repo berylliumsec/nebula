@@ -106,7 +106,7 @@ TOOLS = (
     ),
     (
         "wait",
-        "Wait briefly for a run and return ordered results; call again after a timeout.",
+        "Wait briefly for a run and return ordered results; call again after a timeout. When has_more is true, read the rest with run after next_sequence.",
         _schema(
             {
                 "run_id": TEXT,

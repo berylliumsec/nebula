@@ -2253,6 +2253,8 @@ function page<T>(items: T[]): Page<T> {
 }
 
 const MAX_LIST_LIMIT = 1_000;
+// The notebook worker sends events of up to 2 MB, plus Core's event envelope.
+const NOTEBOOK_EVENT_FRAME_LIMIT = 4 * 1024 * 1024;
 /** Evidence records read per page; Evidence lists load further pages on request. */
 export const EVIDENCE_PAGE_SIZE = 200;
 /** Longest provider call Core may make while preparing a turn before it answers. */
@@ -7447,7 +7449,7 @@ export class ApiClient {
         let end = pending.indexOf("\n\n");
         while (end >= 0) {
           const frame = pending.slice(0, end);
-          if (encodedBytes(frame) > 1024 * 1024) throw new Error("The notebook event stream exceeded its safe frame size. Reconnect to read saved work.");
+          if (encodedBytes(frame) > NOTEBOOK_EVENT_FRAME_LIMIT) throw new Error("The notebook event stream exceeded its safe frame size. Reconnect to read saved work.");
           pending = pending.slice(end + 2);
           if (frame.split("\n").some(line => line === "event: notebook")) {
             const data = frame.split("\n").find(line => line.startsWith("data: "))?.slice(6);
@@ -7455,7 +7457,7 @@ export class ApiClient {
           }
           end = pending.indexOf("\n\n");
         }
-        if (encodedBytes(pending) > 1024 * 1024) throw new Error("The notebook event stream exceeded its safe frame size. Reconnect to read saved work.");
+        if (encodedBytes(pending) > NOTEBOOK_EVENT_FRAME_LIMIT) throw new Error("The notebook event stream exceeded its safe frame size. Reconnect to read saved work.");
       }
     } finally {
       await reader.cancel().catch(() => { /* diagnostic-expected: an already closed stream needs no further cancellation. */ });

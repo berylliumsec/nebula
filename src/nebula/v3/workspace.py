@@ -27,6 +27,7 @@ import shutil
 import stat
 import subprocess
 from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -66,6 +67,50 @@ _BUSY_STATUSES = {
     OperatorExecutionStatus.RUNNING,
     OperatorExecutionStatus.CANCELLING,
 }
+
+
+def _write_refusal(exc: OSError) -> ExecutionServiceError | None:
+    """Explain a host filesystem refusal the operator can act on, if it is one."""
+
+    if exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+        return ExecutionServiceError(
+            "workspace_permission_denied",
+            "The host does not allow this change. Check the permissions of the "
+            "file and its folder, then try again.",
+            status_code=403,
+        )
+    if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+        return ExecutionServiceError(
+            "workspace_storage_full",
+            "The host has no space left for this change. Free some space, then "
+            "try again.",
+            status_code=507,
+        )
+    if exc.errno == errno.ENAMETOOLONG:
+        return ExecutionServiceError(
+            "workspace_name_too_long",
+            "That name is too long for the host. Use a shorter name.",
+            status_code=422,
+        )
+    return None
+
+
+@contextmanager
+def _explain_write_refusals() -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        refusal = _write_refusal(exc)
+        if refusal is None:
+            raise
+        record_caught_exception(
+            "workspace",
+            "workspace.workspace.write_refused",
+            "The host refused a workspace change.",
+            exc,
+            stage="workspace",
+        )
+        raise refusal from exc
 
 
 class WorkspaceEntry(NebulaModel):
@@ -1651,15 +1696,16 @@ class WorkspaceService:
 
         lock = self._upload_locks.setdefault(engagement_id, asyncio.Lock())
         async with lock:
-            return await self._upload_locked(
-                engagement_id,
-                path,
-                chunks,
-                overwrite=overwrite,
-                expected_sha256=expected_sha256,
-                expected_content_sha256=expected_content_sha256,
-                expected_parent_identity=expected_parent_identity,
-            )
+            with _explain_write_refusals():
+                return await self._upload_locked(
+                    engagement_id,
+                    path,
+                    chunks,
+                    overwrite=overwrite,
+                    expected_sha256=expected_sha256,
+                    expected_content_sha256=expected_content_sha256,
+                    expected_parent_identity=expected_parent_identity,
+                )
 
     async def _upload_locked(
         self,
@@ -1811,15 +1857,16 @@ class WorkspaceService:
             sha256=actual_sha256,
             overwritten=replaced,
         )
+        operation_id = str(uuid4())
         (
             await self.store.append_operation_event(
-                str(uuid4()),
+                operation_id,
                 "workspace_upload",
                 engagement_id,
                 "workspace.uploaded",
                 result.model_dump(mode="json"),
                 actor_id=(await call_async(self.operator_id)),
-                idempotency_key=f"workspace-upload:{engagement_id}:{normalized}:{result.sha256}",
+                idempotency_key=f"workspace-upload:{operation_id}",
             )
         )
         return result
@@ -1966,7 +2013,8 @@ class WorkspaceService:
             finally:
                 os.close(parent)
 
-        await finish_cleanup(asyncio.to_thread(create_entry))
+        with _explain_write_refusals():
+            await finish_cleanup(asyncio.to_thread(create_entry))
         result = WorkspaceMutationResult(
             engagement_id=engagement_id, path=PurePosixPath(*relative).as_posix()
         )
@@ -2030,7 +2078,8 @@ class WorkspaceService:
             finally:
                 os.close(parent)
 
-        await finish_cleanup(asyncio.to_thread(rename_entry))
+        with _explain_write_refusals():
+            await finish_cleanup(asyncio.to_thread(rename_entry))
         path = PurePosixPath(*relative[:-1], request.new_name).as_posix()
         result = WorkspaceMutationResult(
             engagement_id=engagement_id, path=path, previous_path=request.path
@@ -2082,7 +2131,8 @@ class WorkspaceService:
             finally:
                 os.close(parent)
 
-        await finish_cleanup(asyncio.to_thread(delete_entry))
+        with _explain_write_refusals():
+            await finish_cleanup(asyncio.to_thread(delete_entry))
         result = WorkspaceMutationResult(engagement_id=engagement_id, path=path)
         (await self._record_mutation(engagement_id, "deleted", result))
         return result

@@ -4,7 +4,7 @@ import { NotebookFileIndexSettings } from "./NotebookFileIndexSettings";
 import ReactMarkdown from "react-markdown";
 import { ChevronDown, CircleStop, NotebookPen, PackageCheck, Bookmark, Play, Plus, RefreshCw, RotateCcw, Save, Plug, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
-import type { NotebookCell, NotebookFile, NotebookListing, NotebookRun, NotebookRunState, NotebookStatus } from "../api/types";
+import type { NotebookCell, NotebookFile, NotebookListing, NotebookRun, NotebookRunEvent, NotebookRunState, NotebookStatus } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
 import { CodeMirrorSurface } from "./CodeMirrorSurface";
 import "./notebook.css";
@@ -112,6 +112,17 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
   </section>;
 }
 
+// `after` is the sequence these events directly follow. Events that would leave
+// a gap (a read that began before this state was reset) are dropped; the next
+// refresh reads them again from the current cursor.
+function withRunEvents(live: Record<string, NotebookRunState>, run: NotebookRun, after: number, events: NotebookRunEvent[]): Record<string, NotebookRunState> {
+  const current = live[run.id] ?? {run, events: [], next_sequence: 0};
+  const cursor = current.next_sequence ?? 0;
+  const fresh = events.filter(event => event.sequence > cursor);
+  if (after > cursor || !fresh.length) return live;
+  return {...live, [run.id]: {run, events: [...current.events, ...fresh], next_sequence: fresh[fresh.length - 1].sequence}};
+}
+
 export function NotebookPanel({api, projectId, active, path, onPathChange, pinnedPath, onPin, onProjectSettings}: {
   api: ApiClient; projectId: string; active: boolean; path?: string;
   onPathChange: (path: string) => void; pinnedPath?: string; onPin?: (path: string | null) => Promise<void>;
@@ -136,6 +147,8 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
   const detailsInFlight = useRef<{key: string; promise: Promise<void>} | null>(null);
   currentProject.current = projectId;
   currentPath.current = path;
+  const currentLive = useRef(live);
+  currentLive.current = live;
 
   const refreshInventory = useCallback((force = false): Promise<void> => {
     if (inventoryInFlight.current?.projectId === projectId) return inventoryInFlight.current.promise;
@@ -162,8 +175,11 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
       setFile(nextFile); setRuns(nextRuns);
       const active = nextRuns.filter(activeRun);
       if (active.length) {
-        const states = await Promise.all(active.map(run => api.readNotebookRun(projectId, run.id)));
-        if (currentProject.current === projectId && currentPath.current === path) setLive(previous => ({...previous, ...Object.fromEntries(states.map((state, index) => [active[index].id, state]))}));
+        const reads = await Promise.all(active.map(async run => {
+          const after = currentLive.current[run.id]?.next_sequence ?? 0;
+          return {run, after, events: (await api.readNotebookRun(projectId, run.id, after)).events};
+        }));
+        if (currentProject.current === projectId && currentPath.current === path) setLive(previous => reads.reduce((next, read) => withRunEvents(next, read.run, read.after, read.events), previous));
       }
     })().finally(() => {
       if (detailsInFlight.current?.promise === promise) detailsInFlight.current = null;
@@ -203,13 +219,12 @@ export function NotebookPanel({api, projectId, active, path, onPathChange, pinne
     if (!active || !path || !activeRunIds) return;
     const controllers = runs.filter(activeRun).map(run => {
       const controller = new AbortController();
-      void api.watchNotebookRun(projectId, run.id, live[run.id]?.next_sequence ?? 0, event => {
-        setLive(previous => {
-          const current = previous[run.id] ?? {run, events: [], next_sequence: 0};
-          const cursor = current.next_sequence ?? current.events[current.events.length - 1]?.sequence ?? 0;
-          if (event.sequence <= cursor) return previous;
-          return {...previous, [run.id]: {...current, events: [...current.events, event], next_sequence: event.sequence}};
-        });
+      const start = live[run.id]?.next_sequence ?? 0;
+      let received = start;
+      void api.watchNotebookRun(projectId, run.id, start, event => {
+        const after = received;
+        received = event.sequence;
+        setLive(previous => withRunEvents(previous, run, after, [event]));
         if (event.event_type === "notebook.completed") {
           const result = String(event.payload.status);
           const status: NotebookRun["status"] = result === "succeeded" || result === "interrupted" ? result : "failed";

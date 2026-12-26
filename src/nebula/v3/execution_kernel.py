@@ -9521,9 +9521,10 @@ def create_execution_kernel(
                         f"id: {cursor}\nevent: notebook\ndata: "
                         f"{json.dumps(event, ensure_ascii=False)}\n\n"
                     ).encode("utf-8")
-                if current["run"]["status"] not in {"queued", "running"}:
-                    break
-                await asyncio.sleep(0.08)
+                if not current["has_more"]:
+                    if current["run"]["status"] not in {"queued", "running"}:
+                        break
+                    await asyncio.sleep(0.08)
                 current = await notebook_service.run(
                     run_id, engagement_id=engagement_id, after_sequence=cursor
                 )
