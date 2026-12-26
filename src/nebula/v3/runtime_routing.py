@@ -26,6 +26,7 @@ from .deployment_protocol import GLOBAL_EXECUTION_PROJECT, ReleaseManifest
 from .runtime_coordination import (
     CoordinationConflict,
     RuntimeCoordination,
+    project_own_work,
     project_worker_commands,
 )
 from .runtime_delivery import HttpIntent
@@ -341,8 +342,8 @@ class RuntimeRouting:
         """ "starting" when Core admits a worker by itself, otherwise "idle".
 
         Mirrors the admission demand: queued project commands, pending chat
-        starts and, for an active project, an unarchived chat or an open
-        project view (a live view lease). Reads never admit a worker, so an
+        starts, the project's own unfinished work and, for an active project,
+        an unarchived chat or an open project view (a live view lease). Reads never admit a worker, so an
         idle project waits for the operator to resume work in it. Wanted work
         whose start a host gate refuses is "held", with the gate's reason.
         """
@@ -364,7 +365,13 @@ class RuntimeRouting:
             .exists()
         )
         if await session.scalar(
-            select(or_(project_worker_commands(project_id), pending_chat_start))
+            select(
+                or_(
+                    project_worker_commands(project_id),
+                    pending_chat_start,
+                    project_own_work(project_id, session.bind.dialect.name),
+                )
+            )
         ):
             return "starting"
         status = await session.scalar(

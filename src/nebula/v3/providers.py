@@ -129,6 +129,14 @@ class ProviderStreamInterruptedError(ProviderError):
     """
 
 
+class ProviderUnreachableError(ProviderError):
+    """The connection to the provider was refused, timed out or torn.
+
+    The request-level retries are spent, so nothing sends the same request
+    again. Like a cut reply it says nothing against a fresh turn later.
+    """
+
+
 class ProviderResponseError(ProviderError):
     """The provider completed a request without the required response shape."""
 
@@ -186,6 +194,7 @@ StreamErrorKind = Literal[
     "malformed_tool_call",
     "response",
     "interrupted",
+    "unreachable",
 ]
 """Which typed provider failure ended a stream."""
 
@@ -199,6 +208,7 @@ _STREAM_ERROR_TYPES: dict[StreamErrorKind, type[ProviderError]] = {
     "malformed_tool_call": ProviderMalformedToolCallError,
     "response": ProviderResponseError,
     "interrupted": ProviderStreamInterruptedError,
+    "unreachable": ProviderUnreachableError,
 }
 
 
@@ -1603,7 +1613,14 @@ def _transport_failure(exc: httpx.HTTPError) -> ProviderError:
     reason = redact_text_strict(" ".join(str(exc).split()))[:300]
     kind = type(exc).__name__
     verb = "timed out" if isinstance(exc, httpx.TimeoutException) else "failed"
-    return ProviderError(
+    # A URL httpx cannot use is a setting to correct, not an outage.
+    error_type = (
+        ProviderUnreachableError
+        if isinstance(exc, httpx.TransportError)
+        and not isinstance(exc, httpx.UnsupportedProtocol)
+        else ProviderError
+    )
+    return error_type(
         f"provider request {verb} ({kind})" + (f": {reason}" if reason else "")
     )
 

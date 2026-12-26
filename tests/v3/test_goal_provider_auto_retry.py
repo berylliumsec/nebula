@@ -12,6 +12,7 @@ from tests.v3.async_test_support import (
 )
 import asyncio
 
+import httpx
 import pytest
 
 from nebula.v3.chat import ChatService
@@ -34,6 +35,7 @@ from nebula.v3.providers import (
     ProviderOverloadedError,
     ProviderQuotaError,
     ProviderStreamInterruptedError,
+    _transport_failure,
 )
 from nebula.v3.recovery_markers import GOAL_PROVIDER_RETRY
 from nebula.v3.storage import NebulaStore
@@ -144,8 +146,9 @@ async def _notes(chat) -> list[str]:
             "provider stream ended before the reply completed: no finish reason "
             "or [DONE] frame arrived"
         ),
+        _transport_failure(httpx.ConnectError("synthetic refused connection")),
     ],
-    ids=["overloaded", "stream-cut"],
+    ids=["overloaded", "stream-cut", "refused-connection"],
 )
 async def test_transient_failure_continues_once_and_success_rearms(tmp_path, failure):
     provider = ScriptedProvider([failure, None, failure])

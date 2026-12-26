@@ -17,7 +17,16 @@ from nebula.v3.database import (
     RuntimeProcessRow,
 )
 from nebula.v3.deployment_recovery import checkpoint as operation_checkpoint
-from nebula.v3.domain import ChatSession, Engagement
+from nebula.v3.domain import (
+    AgentRun,
+    ChatGoal,
+    ChatQueue,
+    ChatSession,
+    ChatTurn,
+    Engagement,
+    EngagementExport,
+    KnowledgeSource,
+)
 from nebula.v3.runtime_auto_admission import RuntimeAutoAdmission
 from nebula.v3.runtime_coordination import (
     CoordinationConflict,
@@ -573,3 +582,146 @@ async def test_archived_projects_do_not_fill_the_admission_batch(admission):
         await value.automatic.reconcile()
     assert await _owner(value, "one") == ("retry-worker-0", 1)
     assert value.prepared == ["retry-worker-0"]
+
+
+async def _own_work(value, kind, *, chat_archived=False):
+    """Unfinished work of project ``one`` that only its worker can finish."""
+    chat = await _chat(value, "one")
+    if kind == "goal":
+        record = ChatGoal(
+            engagement_id="one",
+            session_id=chat.id,
+            objective="Synthetic objective",
+            completion_criteria=["Synthetic criterion"],
+            status="running",
+        )
+    elif kind == "stopped_turn":
+        record = ChatTurn(
+            engagement_id="one",
+            session_id=chat.id,
+            provider_profile_id="synthetic-provider",
+            model="synthetic-model",
+            status="interrupted",
+            error="Core stopped before this response completed",
+            request_snapshot={"recovery": {"required": True, "cause": "core_restart"}},
+        )
+    elif kind == "document":
+        record = KnowledgeSource(
+            engagement_id="one",
+            name="synthetic.txt",
+            source_type="document",
+            status="indexing",
+        )
+    elif kind == "export":
+        record = EngagementExport(engagement_id="one", status="exporting")
+    elif kind == "mission":
+        record = AgentRun(engagement_id="one", objective="Synthetic", status="queued")
+    else:
+        items = {
+            "follow_up": [
+                {"id": "a", "status": "sent", "text": "\U0001f600 \\u0000 \x00"},
+                {"id": "b", "status": "queued"},
+            ],
+            "sending_follow_up": [{"id": "a", "status": "sending"}],
+            "paused_follow_up": [{"id": "a", "status": "queued"}],
+            "reviewed_follow_up": [
+                {"id": "a", "status": "needs_review", "turn_id": "turn"},
+                {"id": "b", "status": "queued"},
+            ],
+            "sent_follow_up": [
+                {"id": "a", "status": "sent", "text": "\U0001f600 \\u0000 \x00"}
+            ],
+        }[kind]
+        record = ChatQueue(
+            engagement_id="one",
+            session_id=chat.id,
+            paused=kind == "paused_follow_up",
+            items=items,
+        )
+    await value.store.create(record)
+    if chat_archived:
+        await value.store.update(
+            ChatSession,
+            chat.id,
+            {"metadata": {"archived_at": "2026-11-14T00:00:00+00:00"}},
+            expected_revision=chat.revision,
+        )
+    async with value.coordinator.database.session() as session:
+        await value.coordinator.coordination._ensure_project(session, "one")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "goal",
+        "stopped_turn",
+        "document",
+        "export",
+        "mission",
+        "follow_up",
+        "sending_follow_up",
+    ],
+)
+async def test_an_archived_project_with_unfinished_work_gets_its_worker(
+    admission, kind
+):
+    # "Running work continues" when a project is archived, also after a restart.
+    value = admission
+    await _own_work(value, kind)
+    await value.store.update(Engagement, "one", {"status": "archived"})
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+
+
+@pytest.mark.parametrize("kind", ["document", "export", "mission"])
+async def test_project_work_needs_no_open_chat_for_its_worker(admission, kind):
+    value = admission
+    await _own_work(value, kind, chat_archived=True)
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert await _owner(value, "one") == ("retry-worker-0", 1)
+
+
+@pytest.mark.parametrize(
+    "kind", ["paused_follow_up", "reviewed_follow_up", "sent_follow_up"]
+)
+async def test_work_waiting_for_the_operator_keeps_an_archived_project_idle(
+    admission, kind
+):
+    value = admission
+    await _own_work(value, kind)
+    await value.store.update(Engagement, "one", {"status": "archived"})
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert value.prepared == []
+
+
+@pytest.mark.parametrize("kind", ["goal", "follow_up"])
+async def test_work_of_an_archived_chat_wakes_no_project(admission, kind):
+    # Core moves neither on while their chat is archived.
+    value = admission
+    await _own_work(value, kind, chat_archived=True)
+    for _pass in range(2):
+        await value.automatic.reconcile()
+    assert value.prepared == []
+
+
+async def test_a_worker_with_unfinished_project_work_is_not_retired(admission):
+    value = admission
+    asked = []
+
+    async def retire_idle(project_id):
+        asked.append(project_id)
+
+    value.automatic.supervisor.host.retire_idle_project = retire_idle
+    value.automatic._idle_retirement["retry"] = True
+    await _own_work(value, "document", chat_archived=True)
+    for _pass in range(3):
+        await value.automatic.reconcile()
+    assert (await _owner(value, "one"))[0] == "retry-worker-0"
+    assert asked == []
+    (source,) = await value.store.find_entities(KnowledgeSource, {}, limit=1)
+    await value.store.update(KnowledgeSource, source.id, {"status": "ready"})
+    await value.automatic.reconcile()
+    assert asked == ["one"]
