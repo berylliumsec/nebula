@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 import sys
 from types import SimpleNamespace
 
@@ -381,18 +382,57 @@ async def test_redrawn_frames_are_not_all_stored(notebook, monkeypatch):
         assert len(stored) < 40
 
 
-async def test_a_held_frame_is_stored_before_later_output(notebook):
-    run = await notebook.start(
-        [
-            display("0", "a"),
-            display("0", "b"),
-            *[display(str(n), "a", "update_display_data") for n in range(1, 9)],
-            display("1", "b", "update_display_data"),
-            text("after"),
-        ]
-    )
-    await notebook.finish(run)
+async def test_printing_between_redraws_does_not_store_every_frame(notebook):
+    updates = [
+        event
+        for n in range(1, 101)
+        for event in (display(str(n), "a", "update_display_data"), text(f"{n};"))
+    ]
+    run = await notebook.start([display("0", "a"), *updates])
+    _run, outputs = await notebook.finish(run)
     stored = await notebook.ledger(run)
-    assert stored[-1] == text("after")
-    assert shown(["8", "1"], stored[:-1])
-    assert len(stored) < 8
+    assert [event for event in stored if event["kind"] == "stream"] == updates[1::2]
+    assert len(stored) - 100 < 20
+    assert shown(["100", *[f"{n};" for n in range(1, 101)]], stored)
+    assert len(outputs) == 101
+
+
+@pytest.mark.parametrize("seed", range(40))
+async def test_replaying_stored_events_gives_the_live_output(monkeypatch, seed):
+    choose = random.Random(seed)
+    monkeypatch.setattr(
+        notebooks_module, "FRAME_STORE_SECONDS", choose.choice([0, 0.002, 60])
+    )
+    stored = []
+
+    async def append_event(_run_id, _kind, payload):
+        await asyncio.sleep(0)
+        stored.append(payload)
+
+    def fold(events):
+        folded = notebooks_module.CellOutputs()
+        for event in events:
+            folded.apply(event)
+        return folded.outputs
+
+    ledger = notebooks_module.RunOutputLedger(
+        SimpleNamespace(append_event=append_event), "run"
+    )
+    events = []
+    for n in range(300):
+        name = choose.choice(["a", "b", None])
+        event = choose.choices(
+            [
+                text(str(n)),
+                display(str(n), name),
+                display(str(n), name or "c", "update_display_data"),
+                clear(choose.random() < 0.5),
+            ],
+            [4, 2, 6, 1],
+        )[0]
+        events.append(event)
+        await ledger.add(event)
+        if choose.random() < 0.05:
+            await asyncio.sleep(0.003)
+    await ledger.close()
+    assert fold(stored) == fold(events)

@@ -242,7 +242,7 @@ class RunOutputLedger:
 
     Display updates and what follows a clear replace each other within moments.
     Only the newest such frame is held and stored; everything else is stored at
-    once and in order. Replaying the stored events gives the same output.
+    once. Replaying the stored events gives the same output.
     """
 
     def __init__(self, store: NebulaStore, run_id: str) -> None:
@@ -259,7 +259,11 @@ class RunOutputLedger:
     async def add(self, event: dict[str, Any]) -> None:
         async with self._lock:
             if not self._hold(event):
-                await self._flush()
+                # A held update changes only displays of its own ID, so other
+                # output, such as printed text, may be stored before it.
+                display_id = _display_id(event)
+                if any(_display_id(held) == display_id for held, _ in self._held):
+                    await self._flush()
                 await self._append(event)
                 return
             if (
