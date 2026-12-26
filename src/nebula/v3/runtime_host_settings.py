@@ -27,11 +27,13 @@ from .credentials import (
 )
 from .domain import (
     HarnessProfile,
+    LibraryItem,
     PairedDeviceSession,
     ProviderProfile,
     RunnerProfile,
     utc_now,
 )
+from .interrupted_indexes import InterruptedIndexes
 from .model_catalog import (
     OPENROUTER_PROVIDER_DIRECTORY_URL,
     openrouter_upstream_providers,
@@ -185,6 +187,7 @@ class HostSettings:
         self.actor = ContextVar("host_settings_actor", default="")
         self.delegated_authority = ContextVar("host_settings_authority", default=None)
         self.effect = None
+        self.interrupted_indexes: InterruptedIndexes | None = None
         self.read_slots = asyncio.Semaphore(8)
         self.library_ingest_slots = asyncio.Semaphore(1)
         self.observations = HostObservations(self)
@@ -215,10 +218,16 @@ class HostSettings:
             )
             self.effect = HostEffectDelivery(delivery, self)
             await self.effect.start()
+            self.interrupted_indexes = InterruptedIndexes(
+                self.store, self.library.artifacts, self.library._index(), LibraryItem
+            )
+            await self.interrupted_indexes.start()
 
     async def close(self):
         if self.effect is not None:
             await self.effect.close()
+        if self.interrupted_indexes is not None:
+            await self.interrupted_indexes.close()
         await self.library.close()
         await self.operator.close()
         await self.observations.close()

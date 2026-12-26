@@ -22,6 +22,7 @@ import shutil
 import socket
 import time
 import zipfile
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ from .database import RuntimeIndexStateRow
 from .knowledge_index import (
     KnowledgeIndex,
     KnowledgeIndexError,
+    KnowledgeIndexInterrupted,
     KnowledgeIndexUnconfirmed,
 )
 from .index_calls import index_call, index_digest
@@ -121,16 +123,71 @@ _Saved = Callable[[], Awaitable[None]]
 MAX_WAITING_INDEX_CHARACTERS = 32 * 1024 * 1024
 
 
+# How often Core starts one saved source's index again by itself. A document that
+# takes Core down each time then ends as ``error`` instead of doing so for ever.
+MAX_INDEX_RESUMES = 3
+INDEX_RESUMES = "runtime_index_resumes"
+
+
+class IndexTurnEnded(Exception):
+    """The project moves to another worker, which indexes this source instead."""
+
+
 class _IndexTurns:
-    """One index write at a time in this process.
+    """One index write at a time in this process, in the order they came.
 
     The host writes one source at a time anyway. Each further write sent to it
     would only occupy a worker thread and one of the host's few call slots.
     """
 
     def __init__(self) -> None:
-        self.lock = asyncio.Lock()
+        self.busy = False
+        self.waiting: deque[asyncio.Future[None]] = deque()
         self.characters = 0
+        # Set while this worker's project is being handed over.
+        self.leaving = False
+        # Indexes a saved source later; None where nothing does.
+        self.resume: Callable[[KnowledgeSource | LibraryItem], None] | None = None
+
+    def hand_over(self) -> None:
+        """End every waiting index: its source is saved for the next owner."""
+
+        self.leaving = True
+        for turn in self.waiting:
+            if not turn.done():
+                turn.set_exception(IndexTurnEnded())
+        self.waiting.clear()
+
+    def _next(self) -> None:
+        while self.waiting:
+            turn = self.waiting.popleft()
+            if not turn.done():
+                turn.set_result(None)
+                return
+        self.busy = False
+
+    @asynccontextmanager
+    async def turn(self, *, resumable: bool = True):
+        if resumable and self.leaving:
+            raise IndexTurnEnded
+        if self.busy:
+            turn = asyncio.get_running_loop().create_future()
+            if resumable:
+                self.waiting.append(turn)
+            else:
+                # Nothing repeats a removal, so it follows the running write.
+                self.waiting.appendleft(turn)
+            try:
+                await turn
+            except asyncio.CancelledError:
+                if turn.done() and not turn.cancelled() and turn.exception() is None:
+                    self._next()
+                raise
+        self.busy = True
+        try:
+            yield
+        finally:
+            self._next()
 
 
 _index_turns: WeakKeyDictionary[asyncio.AbstractEventLoop, _IndexTurns] = (
@@ -157,7 +214,9 @@ async def _release_lane(on_saved: _Saved) -> None:
 
 
 @asynccontextmanager
-async def _index_turn(chunks: list[dict[str, Any]], on_saved: _Saved):
+async def _index_turn(
+    chunks: list[dict[str, Any]], on_saved: _Saved, *, resumable: bool = True
+):
     """Let the project's other work run, then wait for this source's turn."""
 
     turns = _turns()
@@ -166,15 +225,27 @@ async def _index_turn(chunks: list[dict[str, Any]], on_saved: _Saved):
         await _release_lane(on_saved)
     turns.characters += size
     try:
-        async with turns.lock:
+        async with turns.turn(resumable=resumable):
             yield
     finally:
         turns.characters -= size
 
 
+def _with_resumes(metadata: dict[str, Any], resumes: int | None) -> dict[str, Any]:
+    kept = {key: value for key, value in metadata.items() if key != INDEX_RESUMES}
+    return {**kept, INDEX_RESUMES: resumes} if resumes else kept
+
+
 async def _finish_index(
-    store: NebulaStore, model: type[_IndexSource], submitted: _IndexSource, status: str
+    store: NebulaStore,
+    model: type[_IndexSource],
+    submitted: _IndexSource,
+    status: str,
+    *,
+    resumes: int | None = None,
 ) -> _IndexSource:
+    """Save the outcome, and how often Core has resumed it (none by default)."""
+
     attempts = 5
     while True:
         current = await store.get(model, submitted.id)
@@ -184,11 +255,14 @@ async def _finish_index(
             raise ConflictError(
                 "A newer indexing request changed this source; refresh its current state"
             )
+        changes: dict[str, Any] = {"status": status}
+        if resumes or INDEX_RESUMES in current.metadata:
+            changes["metadata"] = _with_resumes(current.metadata, resumes)
         try:
             return await store.update(
                 model,
                 current.id,
-                {"status": status},
+                changes,
                 expected_revision=current.revision,
             )
         except ConflictError:
@@ -215,7 +289,7 @@ async def remove_from_index(
         if on_saved is None:
             await index_call(delete, source_id)
         else:
-            async with _index_turn([], on_saved):
+            async with _index_turn([], on_saved, resumable=False):
                 await index_call(delete, source_id)
     except KnowledgeIndexUnconfirmed:
         async with store.database.session() as session:
@@ -239,10 +313,15 @@ async def _published(store: NebulaStore, submitted: _IndexSource) -> bool:
 
 async def _write_index(
     store: NebulaStore,
-    upsert: Callable[..., None],
+    index: KnowledgeIndex,
     submitted: _IndexSource,
     chunks: list[dict[str, Any]],
 ) -> None:
+    upsert: Callable[..., None] = (
+        index.upsert_library_item
+        if isinstance(submitted, LibraryItem)
+        else index.upsert_source
+    )
     try:
         await index_call(upsert, submitted, chunks)
     except KnowledgeIndexUnconfirmed:
@@ -251,10 +330,62 @@ async def _write_index(
             raise
 
 
+async def _write_and_finish(
+    store: NebulaStore,
+    model: type[_IndexSource],
+    index: KnowledgeIndex,
+    submitted: _IndexSource,
+    chunks: list[dict[str, Any]],
+) -> _IndexSource:
+    """Index a source and save the outcome.
+
+    A write that ended because its host did is no outcome: it raises
+    ``KnowledgeIndexInterrupted`` or ``KnowledgeIndexUnconfirmed`` and leaves
+    the source ``indexing``, for whoever resumes it.
+    """
+
+    try:
+        await _write_index(store, index, submitted, chunks)
+    except KnowledgeIndexError as exc:
+        if isinstance(exc, KnowledgeIndexInterrupted) or (
+            isinstance(exc, KnowledgeIndexUnconfirmed) and _turns().resume is not None
+        ):
+            raise
+        errored = await _finish_index(store, model, submitted, "error")
+        if isinstance(errored, KnowledgeSource):
+            raise KnowledgeSourceIndexError(errored, exc) from exc
+        raise LibraryItemIndexError(errored, exc) from exc
+    return await _finish_index(store, model, submitted, "ready")
+
+
+async def _finish_write(index: KnowledgeIndex, work) -> _IndexSource:
+    """Finish an accepted write although its caller is cancelled.
+
+    A write still waiting for a host has not started, so it ends instead.
+    """
+
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        stop_waiting = getattr(index, "stop_waiting", None)
+        if stop_waiting is not None:
+            stop_waiting()
+
+        async def settled() -> None:
+            await asyncio.wait({task})
+
+        await finish_cleanup(settled())
+        if not task.cancelled():
+            # diagnostic-expected: the caller is gone; the source holds the outcome.
+            task.exception()
+        raise
+
+
 async def _publish_index(
     store: NebulaStore,
     model: type[_IndexSource],
-    upsert: Callable[..., None],
+    index: KnowledgeIndex,
     submitted: _IndexSource,
     chunks: list[dict[str, Any]],
     on_saved: _Saved | None = None,
@@ -263,56 +394,66 @@ async def _publish_index(
 
     ``on_saved`` is called before the write, which can take minutes: the
     source is saved as ``indexing`` and nothing else in its project depends on
-    the result.
+    the result. A source whose write did not run to its end stays ``indexing``
+    and is indexed later, by this process or the project's next owner.
     """
 
-    async def publish() -> _IndexSource:
-        try:
-            await _write_index(store, upsert, submitted, chunks)
-        except KnowledgeIndexError as exc:
-            errored = await _finish_index(store, model, submitted, "error")
-            if isinstance(errored, KnowledgeSource):
-                raise KnowledgeSourceIndexError(errored, exc) from exc
-            raise LibraryItemIndexError(errored, exc) from exc
-        return await _finish_index(store, model, submitted, "ready")
+    def leave() -> _IndexSource:
+        resume = _turns().resume
+        if resume is not None:
+            resume(submitted)
+        return submitted
 
-    if on_saved is None:
-        return await finish_cleanup(publish())
-    writing = False
+    def write():
+        return _finish_write(
+            index, _write_and_finish(store, model, index, submitted, chunks)
+        )
+
     try:
+        if on_saved is None:
+            return await write()
         async with _index_turn(chunks, on_saved):
-            writing = True
-            return await finish_cleanup(publish())
+            return await write()
+    except (IndexTurnEnded, KnowledgeIndexInterrupted):
+        # diagnostic-expected: the saved source is indexed later.
+        return leave()
+    except KnowledgeIndexUnconfirmed as exc:
+        record_caught_exception(
+            "knowledge",
+            "knowledge.index.host_ended",
+            "The index host ended while it indexed a document; it is indexed again.",
+            exc,
+            stage="knowledge",
+        )
+        return leave()
     except asyncio.CancelledError:
-        # Its worker is stopping and this write never started: nothing
-        # indexes the source any more, so it must not stay ``indexing``.
-        if not writing:
-            await finish_cleanup(_finish_index(store, model, submitted, "error"))
+        leave()
         raise
 
 
-async def settle_interrupted_indexes(store: NebulaStore) -> int:
-    """Give project sources an earlier Core left mid-index their real status.
+async def settle_interrupted_indexes(
+    store: NebulaStore, model: type[_IndexSource]
+) -> list[_IndexSource]:
+    """Return the sources an earlier Core left mid-index, to be indexed again.
 
     Runs as Core starts, before it accepts index work. An earlier owner's
-    write can no longer publish, so a source is ready if the host saved its
-    request as ready, and otherwise needs a reindex.
+    write can no longer publish, so a source the host saved as ready is ready.
     """
 
-    settled = 0
-    async for source in store.iter_readable_entities(KnowledgeSource):
+    interrupted = []
+    async for source in store.iter_readable_entities(model):
         if source.status not in {"indexing", "error"}:
             continue
-        status = "ready" if await _published(store, source) else "error"
-        if status == source.status:
+        if not await _published(store, source):
+            if source.status == "indexing":
+                interrupted.append(source)
             continue
         try:
-            await _finish_index(store, KnowledgeSource, source, status)
+            await _finish_index(store, model, source, "ready")
         except (ConflictError, NotFoundError):
             # diagnostic-expected: a newer change to this source wins.
             continue
-        settled += 1
-    return settled
+    return interrupted
 
 
 class BrowserRuntimeUnavailableError(SourceFetchError):
@@ -648,7 +789,7 @@ async def ingest_document(
     if knowledge_index is None:
         return source
     return await _publish_index(
-        store, KnowledgeSource, knowledge_index.upsert_source, source, chunks, on_saved
+        store, KnowledgeSource, knowledge_index, source, chunks, on_saved
     )
 
 
@@ -1050,6 +1191,23 @@ def _launch_chromium(
         ) from default_error
 
 
+def _saved_document(
+    artifact_store: ArtifactStore,
+    artifact: Artifact,
+    record: KnowledgeSource | LibraryItem,
+) -> tuple[ExtractedDocument, list[dict[str, Any]]]:
+    if not artifact_store.verify(artifact):
+        raise ArtifactIntegrityError("knowledge artifact failed integrity verification")
+    extracted = extract_document(
+        artifact_store.read(artifact),
+        filename=artifact.filename or record.name,
+        media_type=artifact.media_type,
+    )
+    return extracted, build_chunks(
+        extracted, source_id=record.id, artifact_id=artifact.id
+    )
+
+
 async def reindex_document(
     *,
     store: NebulaStore,
@@ -1076,20 +1234,8 @@ async def reindex_document(
         raise ArtifactIntegrityError(
             "knowledge artifact ownership does not match source"
         )
-    if not artifact_store.verify(artifact):
-        raise ArtifactIntegrityError("knowledge artifact failed integrity verification")
-    data = artifact_store.read(artifact)
-    extracted = extract_document(
-        data,
-        filename=artifact.filename or source.name,
-        media_type=artifact.media_type,
-    )
-    chunks = build_chunks(
-        extracted,
-        source_id=source.id,
-        artifact_id=artifact.id,
-    )
-    metadata = dict(source.metadata)
+    extracted, chunks = _saved_document(artifact_store, artifact, source)
+    metadata = _with_resumes(source.metadata, None)
     metadata.update(
         _index_metadata(
             artifact,
@@ -1121,7 +1267,7 @@ async def reindex_document(
     return await _publish_index(
         store,
         KnowledgeSource,
-        knowledge_index.upsert_source,
+        knowledge_index,
         indexing,
         chunks,
         on_saved,
@@ -1196,9 +1342,7 @@ async def ingest_library_item(
         raise
     if knowledge_index is None:
         return item
-    return await _publish_index(
-        store, LibraryItem, knowledge_index.upsert_library_item, item, chunks
-    )
+    return await _publish_index(store, LibraryItem, knowledge_index, item, chunks)
 
 
 async def reindex_library_item(
@@ -1221,20 +1365,8 @@ async def reindex_library_item(
     artifact = await store.get(Artifact, item.artifact_id)
     if artifact.engagement_id != GLOBAL_LIBRARY_ARTIFACT_OWNER:
         raise ArtifactIntegrityError("Library artifact ownership does not match item")
-    if not artifact_store.verify(artifact):
-        raise ArtifactIntegrityError("Library artifact failed integrity verification")
-    data = artifact_store.read(artifact)
-    extracted = extract_document(
-        data,
-        filename=artifact.filename or item.name,
-        media_type=artifact.media_type,
-    )
-    chunks = build_chunks(
-        extracted,
-        source_id=item.id,
-        artifact_id=artifact.id,
-    )
-    metadata = dict(item.metadata)
+    extracted, chunks = _saved_document(artifact_store, artifact, item)
+    metadata = _with_resumes(item.metadata, None)
     metadata.update(
         _index_metadata(
             artifact,
@@ -1266,9 +1398,7 @@ async def reindex_library_item(
     )
     if knowledge_index is None:
         return indexing
-    return await _publish_index(
-        store, LibraryItem, knowledge_index.upsert_library_item, indexing, chunks
-    )
+    return await _publish_index(store, LibraryItem, knowledge_index, indexing, chunks)
 
 
 def library_item_summary(item: LibraryItem) -> LibraryItem:
@@ -1307,7 +1437,7 @@ async def migrate_inline_knowledge_indexes(
             },
             expected_revision=source.revision,
         )
-        await _write_index(store, knowledge_index.upsert_source, source, chunks)
+        await _write_index(store, knowledge_index, source, chunks)
         metadata = dict(source.metadata)
         metadata.pop("chunks", None)
         metadata.update(knowledge_index.descriptor)
@@ -1336,7 +1466,7 @@ async def migrate_inline_knowledge_indexes(
             },
             expected_revision=item.revision,
         )
-        await _write_index(store, knowledge_index.upsert_library_item, item, chunks)
+        await _write_index(store, knowledge_index, item, chunks)
         metadata = dict(item.metadata)
         metadata.pop("chunks", None)
         metadata.update(knowledge_index.library_descriptor)

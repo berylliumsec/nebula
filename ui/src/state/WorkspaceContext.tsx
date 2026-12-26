@@ -162,10 +162,10 @@ interface WorkspaceContextValue {
   signOffReport: (id: string, expectedRevision: number, operatorId: string, attestation?: string) => Promise<ReportSummary>;
   ingestKnowledgeSource: (request: KnowledgeIngestRequest) => Promise<KnowledgeSource>;
   ingestKnowledgeUrlSource: (request: KnowledgeUrlIngestRequest) => Promise<KnowledgeSource>;
-  reindexKnowledgeSource: (id: string) => Promise<void>;
+  reindexKnowledgeSource: (id: string) => Promise<KnowledgeSource>;
   removeKnowledgeSource: (id: string) => Promise<void>;
   ingestLibraryItem: (request: LibraryIngestRequest) => Promise<LibraryItem>;
-  reindexLibraryItem: (id: string) => Promise<void>;
+  reindexLibraryItem: (id: string) => Promise<LibraryItem>;
   removeLibraryItem: (id: string) => Promise<void>;
   refreshSetupRuntime: () => Promise<void>;
   reconnect: () => void;
@@ -1320,6 +1320,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       }
       const updated = await api.reindexKnowledgeSource(id);
       setKnowledgeSources((current) => current.map((item) => item.id === id ? updated : item));
+      return updated;
     },
     [api, coreState],
   );
@@ -1354,6 +1355,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       }
       const updated = await api.reindexLibraryItem(id);
       setLibraryItems((current) => current.map((item) => item.id === id ? updated : item));
+      return updated;
     },
     [api, coreState],
   );

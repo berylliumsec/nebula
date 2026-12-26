@@ -344,6 +344,7 @@ from .credentials import (
     VaultState,
 )
 from .runtime_usage import HarnessQuotaRead, RuntimeUsageResponse, RuntimeUsageService
+from .interrupted_indexes import InterruptedIndexes
 from .integration_settings import (
     SearchRuntimeObservation,
     TypeSafeKeyRequest,
@@ -510,7 +511,6 @@ from .knowledge import (
     reindex_document,
     reindex_library_item,
     remove_from_index,
-    settle_interrupted_indexes,
 )
 from .knowledge_index import (
     ChromaKnowledgeIndex,
@@ -2527,6 +2527,15 @@ def create_execution_kernel(
     application_model = ApplicationModelService(store, artifact_store)
     store.application_model_service = application_model
 
+    # The host indexes Library items; a project worker only its own sources.
+    interrupted_indexes = InterruptedIndexes(
+        store,
+        artifact_store,
+        knowledge_index,
+        KnowledgeSource,
+        *((LibraryItem,) if store.database.execution_runtime_id is None else ()),
+    )
+
     @asynccontextmanager
     async def runtime_lifespan(_: FastAPI):
         if bootstrap_workspace:
@@ -2663,8 +2672,12 @@ def create_execution_kernel(
                         retryable=True,
                         exception=exc,
                     )
-            if knowledge_index is not None:
-                await settle_interrupted_indexes(store)
+            await start_component(
+                "knowledge",
+                "interrupted-indexes",
+                interrupted_indexes.start,
+                interrupted_indexes.close,
+            )
             if knowledge_index is not None and knowledge_index.status.state == "ready":
                 try:
                     await migrate_inline_knowledge_indexes(
@@ -3151,6 +3164,7 @@ def create_execution_kernel(
     app.state.workspace_service = workspaces
     app.state.debug_service = debugger
     app.state.report_render_service = report_renders
+    app.state.interrupted_indexes = interrupted_indexes
     app.state.engagement_export_service = engagement_exports
     app.state.execution_ai_service = execution_ai
     app.state.writing_ai_service = writing_ai

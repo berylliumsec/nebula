@@ -54,13 +54,16 @@ class KnowledgeIndexError(RuntimeError):
 class KnowledgeIndexUnconfirmed(KnowledgeIndexError):
     """The index owner ended a write without saying whether it was published.
 
-    The write may have completed, so it is never sent again; its saved index
-    state says what happened.
+    The write may have completed; its saved index state says what happened.
     """
 
 
 class KnowledgeIndexInterrupted(KnowledgeIndexError):
     """Core is stopping, so an index write ended before its last batch."""
+
+
+class KnowledgeIndexHostAway(KnowledgeIndexInterrupted):
+    """No host took an index write on within the reconnect window."""
 
 
 class KnowledgeIndexStatus(NebulaModel):

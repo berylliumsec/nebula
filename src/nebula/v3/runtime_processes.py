@@ -300,7 +300,7 @@ async def _finish_starting(client, lease, *, timeout=STARTING_PROJECT_WAIT_SECON
         return
 
 
-class CoreAlreadyRunning(RuntimeError):
+class CoreAlreadyRunning(BlockingIOError):
     """Another supervisor holds this data directory's lock."""
 
 
@@ -341,7 +341,7 @@ class HostRuntimeLock:
                 raise CoreAlreadyRunning(
                     f"Another Core is running, or still stopping, with the data in "
                     f"{self.root.parent}. Wait until it has exited, then start Core "
-                    "again. Nothing was changed."
+                    "again."
                 ) from error
         except BaseException:
             os.close(descriptor)

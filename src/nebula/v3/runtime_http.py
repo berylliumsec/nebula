@@ -131,18 +131,18 @@ def _sequence(nonce: str) -> tuple[str, int] | None:
 def mount_read_outage(app) -> None:
     """Answer a read that lost its SQL connection as retryable, not as a 500.
 
-    A database restart leaves closed connections in every pool; the first read
-    on each finds out. Only reads: a change may have been committed before its
-    connection was lost.
+    A pool replaces a dead idle connection before it is used, so a read fails
+    only while SQL is down or when the connection drops during its query. Only
+    reads: a change may have been committed before its connection was lost.
     """
 
     @app.exception_handler(DBAPIError)
     async def read_lost_database(request, error):
-        if request.method not in {
-            "GET",
-            "HEAD",
-            "OPTIONS",
-        } or not transient_database_error(error):
+        if (
+            request.scope["type"] != "http"
+            or request.method not in {"GET", "HEAD", "OPTIONS"}
+            or not transient_database_error(error)
+        ):
             raise error
         record_caught_exception(
             "api",

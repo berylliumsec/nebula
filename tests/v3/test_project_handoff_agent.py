@@ -122,6 +122,28 @@ async def test_resident_handle_pins_and_releases_only_after_it_closes(project, a
     agent.chat.restore_locally_parked_turns.assert_awaited_once()
 
 
+async def test_documents_waiting_to_be_indexed_do_not_hold_a_handoff(project, agent):
+    calls = []
+    indexes = agent.app.state.interrupted_indexes = SimpleNamespace(
+        pending={"waiting": object()},
+        writing=True,
+        hand_over=lambda: calls.append("hand over"),
+        keep=lambda: calls.append("keep"),
+    )
+    # The one being written finishes first, with new work held meanwhile.
+    assert await agent.tick() == "finishing"
+    handoff = await row(project)
+    assert handoff.admission_held and "A document is being indexed" in handoff.blockers
+    indexes.writing = False
+    assert await agent.tick() == "transferable"
+    assert calls == ["hand over"] * 2
+    # A resident terminal keeps the project here, so its documents go on.
+    agent.app.state.container_terminal_service._sessions["inert-terminal"] = object()
+    await agent.tick()
+    await agent.tick()
+    assert calls[-1] == "keep"
+
+
 async def test_follow_up_dispatch_in_flight_keeps_the_project_finishing(project, agent):
     # The dispatcher has claimed a queued follow-up in memory; SQL shows no
     # turn yet. Transferring now would leave the target a claim it can only

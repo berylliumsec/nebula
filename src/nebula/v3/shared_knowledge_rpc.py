@@ -16,7 +16,7 @@ from .async_utils import finish_cleanup
 from .database import EntityRow, RuntimeIndexStateRow
 from .domain import KnowledgeSource, LibraryItem, NebulaModel
 from .index_calls import index_digest
-from .knowledge_index import KnowledgeIndexError
+from .knowledge_index import KnowledgeIndexError, KnowledgeIndexInterrupted
 from .runtime_coordination import CoordinationConflict, LeaseLost, ProjectLease
 from .runtime_ipc import RuntimeIpcError
 from .runtime_vault import RuntimeVault
@@ -83,8 +83,8 @@ class SharedKnowledge:
     def interrupt(self):
         """Core is stopping: end index writes at their next batch.
 
-        Each interrupted write is settled as failed like any other, so its
-        source is saved as needing a reindex, never as ready.
+        Each interrupted write is settled as failed, never as ready, and its
+        worker is told so that it sends the write to the next host.
         """
         interrupt = getattr(self.index, "interrupt", None)
         if interrupt is not None:
@@ -423,6 +423,13 @@ class SharedKnowledge:
                     "ok": False,
                     "error": "invalid",
                     "detail": "Shared index arguments or encrypted input exceed the supported bounds",
+                }
+            except KnowledgeIndexInterrupted:
+                # diagnostic-expected: this host is stopping; the worker sends the write to the next one.
+                return {
+                    "ok": False,
+                    "error": "interrupted",
+                    "detail": "Core is stopping; send this index write to the next host",
                 }
             except (KnowledgeIndexError, RuntimeIpcError):
                 # diagnostic-expected: domain index failures cross the private protocol as safe errors raised by the worker adapter.

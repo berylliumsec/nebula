@@ -1,6 +1,7 @@
 """Shared-index ownership and provenance with local deterministic Chroma only."""
 
 import asyncio
+import contextlib
 from dataclasses import asdict
 import functools
 import hashlib
@@ -14,6 +15,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from sqlalchemy import select
 import uvicorn
 
 from nebula.v3 import knowledge as knowledge_module
@@ -21,11 +23,16 @@ from nebula.v3 import remote_knowledge as remote_module
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.chat import ChatService
 from nebula.v3.database import Database, RuntimeIndexStateRow
-from nebula.v3.domain import KnowledgeSource
+from nebula.v3.domain import Artifact, KnowledgeSource
 from nebula.v3.execution_scope import execution_context
+from nebula.v3.interrupted_indexes import InterruptedIndexes
 from nebula.v3.index_calls import index_call, index_digest
 from nebula.v3.knowledge import ingest_document, ingest_library_item, reindex_document
-from nebula.v3.knowledge_index import ChromaKnowledgeIndex, KnowledgeIndexError
+from nebula.v3.knowledge_index import (
+    ChromaKnowledgeIndex,
+    KnowledgeIndexError,
+    KnowledgeIndexUnconfirmed,
+)
 from nebula.v3.knowledge_rerank import RerankerStatus
 from nebula.v3.remote_knowledge import RemoteKnowledgeIndex
 from nebula.v3.runtime_coordination import LEASE_MS, LeaseLost
@@ -593,8 +600,9 @@ async def test_a_long_index_write_that_failed_is_not_reported_ready(
 
 
 async def test_a_missing_index_host_never_stops_a_turn_or_strands_a_source(
-    boundary, socket_host
+    boundary, socket_host, monkeypatch
 ):
+    monkeypatch.setattr(HostServiceClient, "reconnect_seconds", 0.3)
     source = await ingest(boundary)
     await socket_host.stop()
     chat = ChatService(boundary.stores[0], knowledge_index=socket_host.remote)
@@ -613,11 +621,9 @@ async def test_a_missing_index_host_never_stops_a_turn_or_strands_a_source(
         await asyncio.to_thread(socket_host.remote._reranker.ensure_started)
         with pytest.raises(KnowledgeIndexError):
             await index_call(socket_host.remote.delete_source, source.id)
-    with pytest.raises(KnowledgeIndexError):
-        await ingest(boundary, data=b"A second document.")
-    assert sorted(
-        item.status for item in await boundary.stores[0].list_entities(KnowledgeSource)
-    ) == ["error", "ready"]
+    # The document is saved and is indexed once a host answers again.
+    waiting = await ingest(boundary, data=b"A second document.")
+    assert waiting.status == "indexing"
 
 
 @pytest.mark.parametrize("position", ["start", "end"])
@@ -653,10 +659,11 @@ async def test_startup_gives_sources_left_mid_index_their_saved_result(
     cases = {
         "finished": ("indexing", "ready", True, "ready"),
         "misreported": ("error", "ready", True, "ready"),
-        "interrupted": ("indexing", "indexing", True, "error"),
-        "failed": ("indexing", "failed", True, "error"),
-        "superseded": ("indexing", "ready", False, "error"),
-        "never-sent": ("indexing", None, True, "error"),
+        "interrupted": ("indexing", "indexing", True, "indexing"),
+        "failed": ("indexing", "failed", True, "indexing"),
+        "superseded": ("indexing", "ready", False, "indexing"),
+        "never-sent": ("indexing", None, True, "indexing"),
+        "rejected": ("error", "failed", True, "error"),
         "settled": ("ready", "ready", True, "ready"),
     }
     for name, (status, state, same, _) in cases.items():
@@ -696,7 +703,13 @@ async def test_startup_gives_sources_left_mid_index_their_saved_result(
     fenced = NebulaStore(database)
     try:
         with execution_context(lease):
-            await knowledge_module.settle_interrupted_indexes(fenced)
+            left = await knowledge_module.settle_interrupted_indexes(
+                fenced, KnowledgeSource
+            )
+            # Exactly those without a saved result are indexed again.
+            assert {item.id for item in left} == {
+                name for name, case in cases.items() if case[-1] == "indexing"
+            }
             assert {
                 item.id: item.status
                 for item in await fenced.list_entities(KnowledgeSource)
@@ -751,7 +764,7 @@ async def test_a_long_index_write_leaves_the_project_lane_to_later_work(
         await asyncio.sleep(0.2)
         # Waiting documents take no further host call.
         assert writes == ["first.txt"]
-        # A worker that stops leaves none of them "indexing" for ever.
+        # A worker that stops leaves a waiting document to the next one.
         third.cancel()
         await asyncio.gather(third, return_exceptions=True)
     finally:
@@ -759,31 +772,231 @@ async def test_a_long_index_write_leaves_the_project_lane_to_later_work(
     assert (await first).status == (await second).status == "ready"
     assert {
         item.name: item.status for item in await store.list_entities(KnowledgeSource)
-    } == {"first.txt": "ready", "second.txt": "ready", "third.txt": "error"}
+    } == {"first.txt": "ready", "second.txt": "ready", "third.txt": "indexing"}
 
 
-async def test_a_stopping_host_ends_a_long_index_write_between_batches(
-    boundary, monkeypatch
-):
+async def test_a_write_its_host_ended_is_sent_to_the_next_host(boundary, monkeypatch):
     index = boundary.index
     upsert, batches = index._collection.upsert, []
 
     def embed(**batch):
         batches.append(len(batch["ids"]))
-        boundary.service.interrupt()
+        if len(batches) == 1:
+            boundary.service.interrupt()
         upsert(**batch)
 
     monkeypatch.setattr(index._collection, "upsert", embed)
-    with pytest.raises(KnowledgeIndexError):
-        await ingest(boundary, data=b"Authentication login requires care. " * 20_000)
-    # One small batch ran; the source is not reported as indexed.
-    assert len(batches) == 1 and batches[0] <= 32
-    (source,) = await boundary.stores[0].list_entities(KnowledgeSource)
-    assert source.status == "error" and source.document_count > 100
+    adding = asyncio.create_task(
+        ingest(boundary, data=b"Authentication login requires care. " * 5_000)
+    )
+    async with asyncio.timeout(10):
+        while await _index_state(boundary) != "failed":
+            await asyncio.sleep(0.02)
+    # One small batch ran on the stopping host, which still answers calls.
+    assert len(batches) == 1 and batches[0] <= 32 and not adding.done()
+    others = [asyncio.create_task(ingest(boundary)) for _ in range(3)]
+    await asyncio.sleep(0.3)
+    assert not any(other.done() for other in others)
+    # The next host has the same index and has not been told to stop.
+    index._stopping.clear()
+    source = await asyncio.wait_for(adding, 20)
+    assert [(await other).status for other in others] == ["ready"] * 3
+    assert source.status == "ready"
+    assert sum(batches[1:]) == source.document_count + 3
+    assert source.id in await _found(boundary, "authentication")
+
+
+async def _index_state(boundary):
+    async with boundary.stores[0].database.session() as session:
+        return await session.scalar(select(RuntimeIndexStateRow.state))
+
+
+async def _found(boundary, question):
     with execution_context(boundary.leases[0]):
-        assert (
-            await index_call(
-                boundary.remotes[0].query, "project", ["authentication"], limit=8
-            )
-            == []
+        matches = await index_call(
+            boundary.remotes[0].query, "project", [question], limit=8
         )
+    return {item.source_id for item in matches}
+
+
+async def _statuses(boundary):
+    return {
+        item.name: item.status
+        for item in await boundary.stores[0].list_entities(KnowledgeSource)
+    }
+
+
+async def _until(boundary, status, count):
+    async with asyncio.timeout(20):
+        while list((await _statuses(boundary)).values()).count(status) < count:
+            await asyncio.sleep(0.02)
+
+
+@contextlib.asynccontextmanager
+async def _resuming(boundary):
+    """The background work of a project worker that has just started."""
+    with execution_context(boundary.leases[0]):
+        indexes = InterruptedIndexes(
+            boundary.stores[0], boundary.artifacts, boundary.remotes[0], KnowledgeSource
+        )
+        await indexes.start()
+    try:
+        yield indexes
+    finally:
+        await indexes.close()
+
+
+@contextlib.asynccontextmanager
+async def _uploading(boundary, monkeypatch, count=4):
+    """``count`` uploads at once: one is being written, the others wait for it."""
+    index, finish, writes = boundary.index, threading.Event(), []
+    upsert = index.upsert_source
+
+    def slowly(source, chunks):
+        writes.append(source.name)
+        assert finish.wait(20)
+        upsert(source, chunks)
+
+    monkeypatch.setattr(index, "upsert_source", slowly)
+
+    async def saved():
+        pass
+
+    async def add(number):
+        with execution_context(boundary.leases[0]):
+            return await ingest_document(
+                store=boundary.stores[0],
+                artifact_store=boundary.artifacts,
+                engagement_id="project",
+                filename=f"{number}.txt",
+                data=b"Authentication login requires a valid credential.",
+                knowledge_index=boundary.remotes[0],
+                on_saved=saved,
+            )
+
+    tasks = [asyncio.create_task(add(number)) for number in range(count)]
+    try:
+        await _until(boundary, "indexing", count)
+        async with asyncio.timeout(5):
+            while not writes:
+                await asyncio.sleep(0.01)
+        yield SimpleNamespace(tasks=tasks, finish=finish, writes=writes)
+    finally:
+        finish.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_waiting_documents_are_indexed_after_a_crash_and_after_a_stop(
+    boundary, monkeypatch
+):
+    # A stop: the running write finishes, the three waiting ones never start.
+    async with _uploading(boundary, monkeypatch) as uploads:
+        for task in uploads.tasks:
+            task.cancel()
+    assert sorted((await _statuses(boundary)).values()) == ["indexing"] * 3 + ["ready"]
+    # A crash leaves the document being written "indexing" as well.
+    store = boundary.stores[0]
+    (written,) = [
+        item
+        for item in await store.list_entities(KnowledgeSource)
+        if item.status == "ready"
+    ]
+    await store.update(KnowledgeSource, written.id, {"status": "indexing"})
+    async with store.database.session() as session:
+        (await session.get(RuntimeIndexStateRow, written.id)).state = "indexing"
+        await session.commit()
+    async with _resuming(boundary):
+        await _until(boundary, "ready", 4)
+    assert len(await _found(boundary, "authentication")) == 4
+
+
+async def test_a_handoff_ends_waiting_uploads_and_an_aborted_one_goes_on(
+    boundary, monkeypatch
+):
+    async with _resuming(boundary) as indexes:
+        async with _uploading(boundary, monkeypatch) as uploads:
+            running = uploads.tasks.pop(int(uploads.writes[0].removesuffix(".txt")))
+            indexes.hand_over()
+            async with asyncio.timeout(5):
+                answers = await asyncio.gather(*uploads.tasks)
+            # Their requests answer honestly and hold the handoff no longer.
+            assert [item.status for item in answers] == ["indexing"] * 3
+            assert len(uploads.writes) == 1 and not running.done()
+            assert len(indexes.pending) == 3 and not indexes.writing
+            uploads.finish.set()
+            assert (await running).status == "ready"
+            await asyncio.sleep(0.1)
+            assert len(uploads.writes) == 1
+            # The project stays here after all.
+            indexes.keep()
+            await _until(boundary, "ready", 4)
+
+
+async def test_a_document_that_ends_core_each_time_is_given_up(boundary, monkeypatch):
+    writes = []
+
+    def crash(source, chunks):
+        writes.append(source.metadata["runtime_index_resumes"])
+        raise KnowledgeIndexUnconfirmed("The host ended")
+
+    async with _uploading(boundary, monkeypatch, 2) as uploads:
+        for task in uploads.tasks:
+            task.cancel()
+    monkeypatch.setattr(boundary.remotes[0], "upsert_source", crash)
+    async with _resuming(boundary):
+        await _until(boundary, "error", 1)
+    assert writes == [1, 2, 3]
+    monkeypatch.undo()
+    # An operator's reindex starts afresh.
+    (source,) = [
+        item
+        for item in await boundary.stores[0].list_entities(KnowledgeSource)
+        if item.status == "error"
+    ]
+    with execution_context(boundary.leases[0]):
+        again = await reindex_document(
+            store=boundary.stores[0],
+            artifact_store=boundary.artifacts,
+            source_id=source.id,
+            knowledge_index=boundary.remotes[0],
+        )
+    assert again.status == "ready" and "runtime_index_resumes" not in again.metadata
+
+
+async def test_resuming_leaves_changed_sources_alone_and_ends_lost_ones(
+    boundary, monkeypatch
+):
+    store = boundary.stores[0]
+    async with _uploading(boundary, monkeypatch) as uploads:
+        for task in uploads.tasks:
+            task.cancel()
+    lost, removed, reindexed = [
+        item
+        for item in await store.list_entities(KnowledgeSource)
+        if item.status == "indexing"
+    ]
+    # Another write holds the turn while the operator changes two of them.
+    with execution_context(boundary.leases[0]):
+        async with knowledge_module._turns().turn():
+            async with _resuming(boundary) as indexes:
+                await store.delete(KnowledgeSource, removed.id)
+                await store.update(
+                    KnowledgeSource,
+                    reindexed.id,
+                    {"metadata": {**reindexed.metadata, "runtime_index_request": "x"}},
+                )
+                artifact = await store.get(Artifact, lost.artifact_id)
+                # The four uploads share one file; only this one points nowhere.
+                await store.update(
+                    KnowledgeSource, lost.id, {"artifact_id": str(uuid4())}
+                )
+                assert artifact is not None
+                knowledge_module._turns()._next()
+                async with asyncio.timeout(10):
+                    while indexes.pending or indexes.writing:
+                        await asyncio.sleep(0.02)
+    assert (await _statuses(boundary))[lost.name] == "error"
+    kept = await store.get(KnowledgeSource, reindexed.id)
+    assert kept.status == "indexing" and kept.revision == reindexed.revision + 1

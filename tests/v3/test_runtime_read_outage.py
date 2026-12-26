@@ -1,6 +1,6 @@
 """A read that finds its SQL connection closed is retryable, a change is not."""
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 import httpx
 import pytest
 from sqlalchemy.exc import OperationalError, ProgrammingError
@@ -31,6 +31,20 @@ async def test_first_read_after_an_outage_is_retryable(method, error, status):
     assert answer.status_code == status
     if status == 503:
         assert answer.json()["retryable"] and answer.headers["Retry-After"]
+
+
+@pytest.mark.anyio
+async def test_a_websocket_that_lost_its_database_reports_that_error():
+    app = FastAPI()
+    mount_read_outage(app)
+
+    @app.websocket("/")
+    async def route(websocket: WebSocket):
+        raise OperationalError("SELECT 1", {}, Exception("connection closed"))
+
+    scope = {"type": "websocket", "path": "/", "headers": [], "query_string": b""}
+    with pytest.raises(OperationalError):
+        await app(scope, None, None)
 
 
 @pytest.fixture

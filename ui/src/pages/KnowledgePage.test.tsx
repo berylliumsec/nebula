@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ const workspace = vi.hoisted(() => ({
   knowledgeSources: [] as KnowledgeSource[],
   reindexKnowledgeSource: vi.fn(),
   removeKnowledgeSource: vi.fn(),
+  retryResource: vi.fn(),
 }));
 
 vi.mock("../state/WorkspaceContext", () => ({
@@ -125,6 +126,7 @@ describe("KnowledgePage inspector", () => {
     const user = userEvent.setup();
     workspace.reindexKnowledgeSource.mockImplementation(async () => {
       workspace.knowledgeSources = [{ ...handbook, documentCount: 9, updatedAt: "2026-09-20T11:00:00Z" }];
+      return workspace.knowledgeSources[0];
     });
     workspace.removeKnowledgeSource.mockImplementation(async () => {
       workspace.knowledgeSources = [];
@@ -207,5 +209,25 @@ describe("KnowledgePage model banner", () => {
     renderPage();
     await waitFor(() => expect(workspace.api.getKnowledgeIndexStatus).toHaveBeenCalled());
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+});
+
+describe("KnowledgePage background indexing", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("follows a saved source until Core has indexed it", async () => {
+    vi.useFakeTimers();
+    workspace.api.getKnowledgeIndexStatus.mockResolvedValue({ state: "ready", downloadedBytes: 0, totalBytes: 0 });
+    workspace.knowledgeSources = [{ ...handbook, status: "indexing" }];
+    workspace.retryResource.mockReset().mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      workspace.knowledgeSources = [{ ...handbook, status: "ready" }];
+    });
+    renderPage();
+    expect(screen.getByText("indexing")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(screen.getByText("ready")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(workspace.retryResource.mock.calls).toEqual([["sources"], ["sources"]]);
   });
 });
