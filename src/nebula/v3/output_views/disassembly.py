@@ -259,6 +259,10 @@ class _Builder:
                 raw_bytes = parts.pop(0)
             elif len(parts) == 1:
                 tokens = parts[0].split()
+                if all(re.fullmatch(r"[0-9A-Fa-f]{2}", token) for token in tokens):
+                    # GNU objdump wraps a long instruction's bytes onto a line
+                    # of their own.
+                    return
                 byte_tokens = []
                 while (
                     tokens

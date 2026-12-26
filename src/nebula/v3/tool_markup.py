@@ -208,18 +208,30 @@ class MarkupRecovery:
         return bool(self.calls)
 
 
+def _unfenced_start(pattern: re.Pattern[str], text: str) -> int | None:
+    """Where ``pattern`` first matches outside a fenced code block."""
+
+    if _GLM_OPEN not in text:
+        return None
+    for match in pattern.finditer(text):
+        if not _in_code_fence(text, match.start()):
+            return match.start()
+    return None
+
+
 def _glm_start(text: str) -> int | None:
     if _GLM_OPEN not in text:
         return None
-    match = _GLM_START.search(text)
-    first = match.start() if match is not None else None
+    first = _unfenced_start(_GLM_START, text)
     # A tag whose arguments follow before it closes is a frame too, even
     # when what sits between them is not a name Core could read.
     start = text.find(_GLM_OPEN)
     while start >= 0 and (first is None or start < first):
         close = text.find(_GLM_CLOSE, start)
         frame = text[start : close if close >= 0 else len(text)]
-        if any(tag in frame for tag in _GLM_ARGUMENT_TAGS):
+        if any(tag in frame for tag in _GLM_ARGUMENT_TAGS) and not _in_code_fence(
+            text, start
+        ):
             return start
         start = text.find(_GLM_OPEN, start + 1)
     return first
@@ -234,10 +246,7 @@ def _line_start(text: str, index: int) -> bool:
 
 
 def _named_start(text: str) -> int | None:
-    if _GLM_OPEN not in text:
-        return None
-    match = _NAMED_START.search(text)
-    return match.start() if match is not None else None
+    return _unfenced_start(_NAMED_START, text)
 
 
 def _parameter_start(text: str) -> int | None:
@@ -255,10 +264,7 @@ def _parameter_start(text: str) -> int | None:
 
 
 def _hermes_start(text: str) -> int | None:
-    if _GLM_OPEN not in text:
-        return None
-    match = _HERMES_START.search(text)
-    return match.start() if match is not None else None
+    return _unfenced_start(_HERMES_START, text)
 
 
 def _deepseek_start(text: str) -> int | None:
@@ -582,14 +588,27 @@ def _parse_named(body: str, tools: ToolSchemas) -> list[MarkupCall] | None:
     return [_schema_call(name, pairs, tools[name], "named")]
 
 
-def _parse_tool_call(body: str, tools: ToolSchemas | None) -> list[MarkupCall] | None:
-    """GLM names the tool first; Qwen and Hermes write one JSON object."""
+def _parse_tool_call(
+    frame: re.Match[str], tools: ToolSchemas | None
+) -> list[MarkupCall] | None:
+    """GLM names the tool first; Qwen and Hermes write one JSON object.
 
+    In a fenced code block only a call to an offered tool is read. Any other
+    is an example in an answer about tool calling: ``[]``.
+    """
+
+    body = frame.group("body")
     if body.lstrip().startswith("{"):
-        return _parse_hermes(body)
-    if tools and body.lstrip().startswith("<tool_name>"):
-        return _parse_named(body, tools)
-    return _parse_glm(body)
+        calls = _parse_hermes(body)
+    elif tools and body.lstrip().startswith("<tool_name>"):
+        calls = _parse_named(body, tools)
+    else:
+        calls = _parse_glm(body)
+    if _in_code_fence(frame.string, frame.start()) and not (
+        calls and all(call.name in (tools or {}) for call in calls)
+    ):
+        return []
+    return calls
 
 
 def _parse_parameters(frame: re.Match[str], tools: ToolSchemas) -> list[MarkupCall]:
@@ -740,7 +759,7 @@ def _recover(
             (
                 _GLM_OPEN,
                 _GLM_FRAME,
-                lambda frame: _parse_tool_call(frame.group("body"), tools),
+                lambda frame: _parse_tool_call(frame, tools),
             ),
         )
         if tools:

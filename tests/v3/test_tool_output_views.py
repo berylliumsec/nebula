@@ -14,13 +14,17 @@ from tests.v3.async_test_support import (
 )
 
 import base64
+import io
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from nebula.v3.artifacts import ArtifactStore
 from nebula.v3.domain import Engagement, RiskClass, ToolCall
+from nebula.v3.output_views import json_view
+from nebula.v3.output_views.disassembly import DisassemblyView
 from nebula.v3.storage import NebulaStore
 from nebula.v3.tool_results import (
     MAX_EXCERPT_BYTES,
@@ -398,3 +402,35 @@ def test_harness_agents_get_the_same_retrieval_descriptions():
         "tool_output.read": tool_output_read_description(),
     }
     assert "view" in _GATEWAY_RETRIEVAL_DESCRIPTIONS["tool_output.search"]
+
+
+async def test_json_view_reads_text_cut_through_an_emoji():
+    # JavaScript leaves half a surrogate pair when it cuts a string there.
+    data = b'{"title": "ok \\ud83d", "whole": "\\ud83d\\ude00"}'
+
+    document = json_view.load_document(io.BytesIO(data), len(data))
+
+    assert document == {"title": "ok \ufffd", "whole": "\U0001f600"}
+    assert json_view.pretty_bytes(document)
+    database = sqlite3.connect(":memory:")
+    json_view.JSON_VIEW.build(io.BytesIO(data), database, deadline=float("inf"))
+    assert database.execute("SELECT value FROM nodes ORDER BY path").fetchall() == [
+        ("ok \ufffd",),
+        ("\U0001f600",),
+    ]
+
+
+async def test_disassembly_view_skips_wrapped_instruction_bytes():
+    listing = (
+        b"\n0000000000401000 <main>:\n"
+        b"  401000:\t48 b8 ff ff ff ff ff \tmovabs $0xffffffffffffffff,%rax\n"
+        b"  401007:\tff ff ff \n"
+        b"  40100a:\tc3                   \tret\n"
+    )
+    database = sqlite3.connect(":memory:")
+    database.row_factory = sqlite3.Row
+
+    DisassemblyView().build(io.BytesIO(listing), database, deadline=float("inf"))
+
+    rows = database.execute("SELECT mnemonic FROM instructions ORDER BY id").fetchall()
+    assert [row["mnemonic"] for row in rows] == ["movabs", "ret"]
