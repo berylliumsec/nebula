@@ -16,11 +16,13 @@ starting new turns. A hold is enforced by Core itself:
   project's command lane for as long as every stop took. The periodic pass
   stops turns concurrently, outside the project's lock.
 * Release resumes exactly the goals carrying its mark, then wakes the
-  subagent deliveries and queued follow-ups it deferred. Each resumed goal's
-  next turn starts in the background, all at once, after the project's lock
-  is free: preparing a turn can take a minute in a busy project, and a
-  request that waited for every one held the project's command lane for the
-  sum of them (releasing 30 chats once took 17 minutes).
+  subagent deliveries and queued follow-ups it deferred. A response the hold
+  stopped does not send the follow-ups behind it to review; a queue the
+  operator paused, or whose response the operator stopped, still waits for
+  them. Each resumed goal's next turn starts in the background, all at once,
+  after the project's lock is free: preparing a turn can take a minute in a
+  busy project, and a request that waited for every one held the project's
+  command lane for the sum of them (releasing 30 chats once took 17 minutes).
 
 The record keeps what the hold paused, stopped and restored, so a deployment
 record reads it from Core instead of from an agent's summary.
@@ -50,6 +52,7 @@ from .domain import (
     ChatBackend,
     ChatGoal,
     ChatGoalStatus,
+    ChatQueue,
     ChatSession,
     ChatSubagent,
     ChatSubagentStatus,
@@ -235,7 +238,7 @@ class ProjectHoldService:
                 for item in await active_holds(self.store, project_id)
                 if item.session_id
             }
-            for session_id in targets[:MAX_CHAT_HOLDS]:
+            for session_id in targets:
                 hold = existing.get(session_id)
                 if hold is None:
                     hold = await self.store.create(
@@ -556,10 +559,14 @@ class ProjectHoldService:
         """
 
         limit = asyncio.Semaphore(STOP_CONCURRENCY)
+        sessions = {turn.session_id for turn in turns}
 
         async def stop_one(turn: ChatTurn) -> tuple[str, str]:
             async with limit:
+                marked = False
                 try:
+                    if await self._hold_interrupts(turn, sessions):
+                        marked = await self._resume_queue_after(turn, True)
                     if turn.backend == ChatBackend.HARNESS and turn.harness_turn_id:
                         await self.stop_harness_turn(turn.harness_turn_id, STOP_REASON)
                     else:
@@ -573,9 +580,70 @@ class ProjectHoldService:
                         exc,
                         stage="project-hold",
                     )
+                    if marked:
+                        await self._resume_queue_after(turn, False)
                     return turn.id, f"stop failed: {type(exc).__name__}"
 
         return dict(await asyncio.gather(*(stop_one(turn) for turn in turns)))
+
+    async def _hold_interrupts(self, turn: ChatTurn, stopping: set[str]) -> bool:
+        """Whether this pass, not the operator, is what ends ``turn``.
+
+        A turn that ended while it waited its place in the pass was stopped by
+        the operator, unless the pass is stopping a chat above it: that stop
+        ends its subagents' turns too.
+        """
+
+        try:
+            latest = await self.store.get(ChatTurn, turn.id)
+        except NotFoundError:  # diagnostic-expected: the chat was removed; it has no follow-ups to send
+            return False
+        if latest.status.value in ACTIVE_TURN_STATUSES:
+            return True
+        parents = (await hold_chain(self.store, turn.session_id))[1:]
+        return not stopping.isdisjoint(parents)
+
+    async def _resume_queue_after(self, turn: ChatTurn, stopping: bool) -> bool:
+        """Let the chat's follow-ups go on from a response this hold stops.
+
+        The queue otherwise reads the stop as the operator's and waits for
+        review. Its own pause is left as it is. Saved before the stop, so a
+        release or a restart while the turn unwinds finds it; taken back when
+        the stop failed and the turn still runs, because the operator may be
+        the one who stops it then. Returns whether the queue was changed.
+        """
+
+        changed = False
+
+        def plan(latest: ChatQueue) -> dict[str, Any] | None:
+            nonlocal changed
+            changed = (latest.resume_after_turn_id == turn.id) != stopping
+            if not changed:
+                return None
+            return {"resume_after_turn_id": turn.id if stopping else None}
+
+        try:
+            if not stopping:
+                latest_turn = await self.store.get(ChatTurn, turn.id)
+                if latest_turn.status.value not in ACTIVE_TURN_STATUSES:
+                    return False
+            await revise_latest(
+                self.store, ChatQueue, f"chat-queue-{turn.session_id}", plan
+            )
+        except NotFoundError:  # diagnostic-expected: the chat has no follow-up queue
+            return False
+        except Exception as exc:
+            # The hold still stops the turn; its follow-ups wait for review.
+            record_caught_exception(
+                "chat",
+                "chat.project_hold.follow_ups_failed",
+                "A project hold could not mark the follow-ups behind a response it stops.",
+                exc,
+                stage="project-hold",
+                metadata={"session_id": turn.session_id},
+            )
+            return False
+        return changed
 
     async def _record_stops(
         self,

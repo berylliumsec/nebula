@@ -44,8 +44,9 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from .chat_goals import OPEN_GOAL_STATUSES
 from .database import EntityRow
 from .deployment_protocol import BUTLER_HOME_PROJECT
 from .diagnostics import record_caught_exception
@@ -315,8 +316,10 @@ def _new_goal_mark(new: dict[str, Any]) -> dict[str, Any]:
         "status": ChatGoalStatus.RUNNING.value,
         "blocked": "",
         "completion": [False, new["completion"][1]],
+        "awaiting_review": False,
         "evidence": 0,
         "subgoals": 0,
+        "subgoals_ended": 0,
         "stalled": False,
         "needs_you": False,
         "waiting_on": None,
@@ -337,6 +340,33 @@ def _another_wait(old: dict[str, Any], new: dict[str, Any]) -> bool:
         and old.get("waiting_on")
         and old["waiting_on"] != new.get("waiting_on")
     )
+
+
+def _event_changed(event: str, old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Whether one event's fields moved since the mark ``old``.
+
+    ``awaiting_review`` and ``subgoals_ended`` are missing from marks saved
+    before they existed; what such a mark cannot tell apart is no event.
+    """
+
+    if event == "completion":
+        # Only an agent's held completion is awaited, and it blocks the goal.
+        awaited = old.get("awaiting_review", old.get("status") == "blocked")
+        claimed = old.get("completion") or [False]
+        return claimed[0] != new["completion"][0] or bool(
+            new.get("awaiting_review") and not awaited
+        )
+    if event == "subgoals":
+        ended = new.get("subgoals_ended", 0)
+        return (
+            old.get("subgoals") != new.get("subgoals")
+            or old.get("subgoals_ended", ended) < ended
+        )
+    if event == "quiet_subagent":
+        return old.get(event, new.get(event)) != new.get(event)
+    if event == "needs_you" and _another_wait(old, new):
+        return True
+    return old.get(event) != new.get(event)
 
 
 def goal_events(
@@ -363,11 +393,7 @@ def goal_events(
         for event in MONITOR_EVENTS
         if event != "replies"
         and event in watched
-        and (
-            old.get(event, new.get(event) if event == "quiet_subagent" else None)
-            != new.get(event)
-            or (event == "needs_you" and _another_wait(old, new))
-        )
+        and _event_changed(event, old, new)
         and not (event in ENTRY_EVENTS and not new.get(event))
     ]
     if new.get("status") in ENDED_GOAL_STATUSES and old.get("status") != new.get("status"):
@@ -411,9 +437,18 @@ class ButlerMonitorService:
         self, session_id: str, *, include_ended: bool = False
     ) -> list[ButlerMonitor]:
         rows = await self.store.list_session_entities(
-            ButlerMonitor, session_id, newest_first=True, limit=100
+            ButlerMonitor, session_id, statuses=["active"], newest_first=True, limit=100
         )
-        return [row for row in rows if include_ended or row.status == "active"]
+        if include_ended:
+            rows += await self.store.list_session_entities(
+                ButlerMonitor,
+                session_id,
+                statuses=["done", "target_ended", "cancelled"],
+                newest_first=True,
+                limit=100,
+            )
+            rows.sort(key=lambda row: (row.created_at, row.id), reverse=True)
+        return rows
 
     async def goal_watchers(self, goal_session_id: str) -> list[dict[str, Any]]:
         """Active monitors watching a goal chat's goal, with the thread that holds each.
@@ -512,12 +547,14 @@ class ButlerMonitorService:
         with _reads(session):
             for project in projects.values():
                 goals = await self.store.find_entities(
-                    ChatGoal, {}, engagement_id=project.id, limit=200
+                    ChatGoal,
+                    {"status": OPEN_GOAL_STATUSES},
+                    engagement_id=project.id,
+                    limit=200,
+                    newest_first=True,
                 )
                 rows = []
                 for goal in goals:
-                    if goal.status.value in ENDED_GOAL_STATUSES:
-                        continue
                     rows.append(
                         {
                             "goal_id": goal.id,
@@ -1214,15 +1251,35 @@ class ButlerMonitorService:
             "status": goal.status.value,
             "step": goal.active_plan_index,
             "blocked": goal.described_block_reason or "",
+            # The setting is no event; an older Core in a rolling update compares it.
             "completion": [bool(goal.completion_summary), goal.completion_requires_review],
+            "awaiting_review": goal.awaiting_completion_review,
             "evidence": len(goal.completion_evidence),
             "subgoals": len(goal.child_session_ids),
+            "subgoals_ended": await self._ended_subgoals(goal),
             "stalled": goal.consecutive_stalls >= STALL_TURNS,
             "needs_you": waiting_on is not None,
             "waiting_on": waiting_on,
             "quiet_subagent": await self._bulk_check_ins(goal),
             "replies": reply.id if reply is not None else None,
         }
+
+    async def _ended_subgoals(
+        self, goal: ChatGoal, *, after: datetime | None = None
+    ) -> int:
+        """How many of the goal's sub-goals ended, or were last saved ``after``."""
+
+        if not goal.child_session_ids:
+            return 0
+        statement = select(func.count()).where(
+            EntityRow.kind == ChatGoal.entity_kind,
+            EntityRow.chat_session_id.in_(goal.child_session_ids),
+            EntityRow.payload["status"].as_string().in_(sorted(ENDED_GOAL_STATUSES)),
+        )
+        if after is not None:
+            statement = statement.where(EntityRow.updated_at > after)
+        async with self.store.database.session() as database:
+            return int(await database.scalar(statement) or 0)
 
     async def _waiting_on(self, session_id: str) -> str | None:
         """What the goal chat's latest turn waits on the operator for, if it does.
@@ -1336,12 +1393,17 @@ class ButlerMonitorService:
                 return {goal.id: await self._mark(goal)}
             marks: dict[str, dict[str, Any]] = {}
             for project_id in await self._scope(session, monitor):
+                if len(marks) >= MARKS_LIMIT:
+                    break
                 goals = await self.store.find_entities(
-                    ChatGoal, {}, engagement_id=project_id, limit=200
+                    ChatGoal,
+                    {"status": OPEN_GOAL_STATUSES},
+                    engagement_id=project_id,
+                    limit=MARKS_LIMIT - len(marks),
+                    newest_first=True,
                 )
                 for goal in goals:
-                    if goal.status.value not in ENDED_GOAL_STATUSES and len(marks) < MARKS_LIMIT:
-                        marks[goal.id] = await self._mark(goal)
+                    marks[goal.id] = await self._mark(goal)
             return marks
 
     async def _scope(self, session: ChatSession, monitor: ButlerMonitor) -> list[str]:
@@ -1382,9 +1444,17 @@ class ButlerMonitorService:
                     }
                 if not (monitor.seen_through < goal.updated_at <= through):
                     # A reply held back by the interval is due without a new update.
-                    # So is a wait for the operator, which may write no goal.
-                    if not self._reply_held(monitor) and not await self._wait_changes(
-                        monitor, [goal.engagement_id]
+                    # So is a wait for the operator, which may write no goal,
+                    # and a sub-goal's end, which writes only the sub-goal.
+                    if (
+                        not self._reply_held(monitor)
+                        and not await self._wait_changes(monitor, [goal.engagement_id])
+                        and not (
+                            "subgoals" in monitor.wake_on
+                            and await self._ended_subgoals(
+                                goal, after=monitor.seen_through
+                            )
+                        )
                     ):
                         return None
                 changed = [goal]
@@ -1422,6 +1492,8 @@ class ButlerMonitorService:
                         changed.append(await self.store.get(ChatGoal, goal_id))
                     except NotFoundError:  # diagnostic-expected: removed after the read
                         removed.add(goal_id)
+                if "subgoals" in monitor.wake_on:
+                    changed += await self._parents_of_ended(changed)
             now = utc_now()
             marks = {
                 goal_id: mark
@@ -1477,6 +1549,26 @@ class ButlerMonitorService:
                 "goals": goals[:CHANGED_GOALS_SHOWN],
                 "more": len(goals) > CHANGED_GOALS_SHOWN,
             }
+
+    async def _parents_of_ended(self, changed: list[ChatGoal]) -> list[ChatGoal]:
+        """Parents of the ended goals in ``changed`` that are not in it.
+
+        A sub-goal's end writes the sub-goal and not its parent.
+        """
+
+        present = {goal.id for goal in changed}
+        parents = {
+            goal.parent_goal_id
+            for goal in changed
+            if goal.parent_goal_id and goal.status.value in ENDED_GOAL_STATUSES
+        }
+        found: list[ChatGoal] = []
+        for goal_id in sorted(parents - present):
+            try:
+                found.append(await self.store.get(ChatGoal, goal_id))
+            except NotFoundError:  # diagnostic-expected: the parent goal was removed
+                continue
+        return found
 
     async def _claimed_elsewhere(
         self, monitor: ButlerMonitor, goals: list[ChatGoal]

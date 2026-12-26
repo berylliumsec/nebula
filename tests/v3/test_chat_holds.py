@@ -19,6 +19,7 @@ from nebula.v3.chat import ChatService, ProjectHeld
 from nebula.v3.domain import (
     ChatGoal,
     ChatGoalStatus,
+    ChatQueue,
     ChatSession,
     ChatTurn,
     ChatTurnStatus,
@@ -736,3 +737,85 @@ async def test_a_pass_stops_turns_together_and_reads_do_not_wait(tmp_path):
         [item["outcome"] for item in hold["interrupted_turns"]] == ["stopped"]
         for hold in view["chat_holds"]
     )
+
+
+async def test_holding_all_active_chats_holds_more_than_two_hundred(tmp_path):
+    store, _goals, service, _recorder = await _setup(tmp_path)
+    chats = [f"chat-{index:03}" for index in range(201)]
+    async with store.transaction() as transaction:
+        await transaction.add_all(
+            [
+                record
+                for chat in chats
+                for record in (
+                    ChatSession(
+                        id=chat,
+                        engagement_id="project",
+                        title=chat,
+                        provider_profile_id="provider",
+                        model="model",
+                    ),
+                    ChatTurn(
+                        engagement_id="project",
+                        session_id=chat,
+                        model="model",
+                        provider_profile_id="provider",
+                        status=ChatTurnStatus.ROUTING,
+                    ),
+                )
+            ]
+        )
+
+    _batch, holds = await service.place_chats(
+        "project", ChatHoldPlace(all_active=True)
+    )
+
+    assert sorted(hold.session_id for hold in holds) == chats
+
+
+async def test_a_subagent_stopped_with_its_held_parent_keeps_its_follow_ups_moving(
+    tmp_path, monkeypatch
+):
+    store, _goals, service, _recorder = await _setup(tmp_path)
+    monkeypatch.setattr("nebula.v3.project_holds.STOP_CONCURRENCY", 1)
+    await _chat(store, "subagent", parent="session", subagent_id="sub-1")
+    await _chat(store, "other")
+    for chat in ("session", "subagent", "other"):
+        await store.create(
+            ChatTurn(
+                id=f"turn-{chat}",
+                engagement_id="project",
+                session_id=chat,
+                model="model",
+                provider_profile_id="provider",
+                status=ChatTurnStatus.ROUTING,
+            )
+        )
+        await store.create(
+            ChatQueue(
+                id=f"chat-queue-{chat}", engagement_id="project", session_id=chat
+            )
+        )
+
+    async def stop(turn_id: str) -> None:
+        # The parent's stop ends its subagent's turn; meanwhile the operator
+        # stops the other chat, before the hold reaches it.
+        if turn_id == "turn-session":
+            for stopped in ("turn-session", "turn-subagent", "turn-other"):
+                await store.update(
+                    ChatTurn, stopped, {"status": ChatTurnStatus.CANCELLED}
+                )
+
+    service.stop_provider_turn = stop
+    await service.place("project", HoldPlace(reason="Deployment", grace_seconds=0))
+    await service.tick("project")
+
+    marks = {
+        chat: (await store.get(ChatQueue, f"chat-queue-{chat}")).resume_after_turn_id
+        for chat in ("session", "subagent", "other")
+    }
+    assert marks == {
+        "session": "turn-session",
+        "subagent": "turn-subagent",
+        "other": None,
+    }

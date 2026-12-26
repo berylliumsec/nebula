@@ -14,8 +14,10 @@ from nebula.v3.butler_monitors import (
     MonitorError,
 )
 from nebula.v3.chat import ChatService
+from nebula.v3.chat_goals import ChatGoalService, GoalCreate
 from nebula.v3.chat_queue import ChatQueueService
 from nebula.v3.domain import (
+    GOAL_COMPLETION_PROPOSAL_KEY,
     utc_now,
     ButlerMonitor,
     ChatGoal,
@@ -1326,3 +1328,163 @@ async def test_a_new_goal_wakes_only_a_project_monitor_watching_status(tmp_path)
         )
         assert await monitors.tick() == int(name == "stuck")
     assert await _events(queue) == [["blocked or block reason changed"]]
+
+
+async def test_project_monitor_marks_open_goals_behind_many_ended_ones(tmp_path):
+    store, monitors, _queue, goal = await setup_monitors(tmp_path)
+    provider = (await store.get(ChatSession, "goal-chat")).provider_profile_id
+    records = []
+    for index in range(206):
+        # The one still running is the newest.
+        running = index == 205
+        records += [
+            ChatSession(
+                id=f"chat-{index}",
+                engagement_id="p",
+                title=f"Goal {index}",
+                provider_profile_id=provider,
+                model="model-a",
+            ),
+            ChatGoal(
+                id="newest" if running else f"ended-{index}",
+                engagement_id="p",
+                session_id=f"chat-{index}",
+                objective="Work",
+                completion_criteria=["Done"],
+                status=ChatGoalStatus.RUNNING if running else ChatGoalStatus.CANCELLED,
+            ),
+        ]
+    async with store.transaction() as transaction:
+        await transaction.add_all(records)
+
+    listed = (await monitors.targets("butler"))["projects"][0]["goals"]
+    assert {row["goal_id"] for row in listed} == {goal.id, "newest"}
+    monitor = await monitors.create(
+        "butler", instruction="Tell me when one ends.", project="p", request_key="all"
+    )
+    assert set(monitor.goal_marks) == {goal.id, "newest"}
+    await bump(store, "newest", status=ChatGoalStatus.CANCELLED)
+    assert await monitors.tick() == 1
+
+
+@pytest.mark.parametrize("target", [{"goal": "goal"}, {"project": "p"}])
+async def test_sub_goal_end_wakes_a_monitor_on_its_parent(tmp_path, target):
+    store, monitors, queue, goal = await setup_monitors(tmp_path)
+    await bump(store, goal.id, child_budget=1)
+    child = await ChatGoalService(store).start_child(
+        "goal-chat", GoalCreate(objective="Part", completion_criteria=["Done"])
+    )
+    await monitors.create(
+        "butler",
+        instruction="Tell me when a sub-goal ends.",
+        wake_on=["subgoals"],
+        request_key="sub-goal-end",
+        **target,
+    )
+    await bump(store, child.id, status=ChatGoalStatus.RUNNING)
+    assert await monitors.tick() == 0
+    # Only the child is written; its parent is not.
+    await bump(store, child.id, status=ChatGoalStatus.CANCELLED)
+    assert await monitors.tick() == 1
+    assert "started or ended a sub-goal" in json.dumps(
+        (await queue.get("butler")).items[-1]["request"]
+    )
+
+
+@pytest.mark.parametrize("saved_before_upgrade", [False, True])
+async def test_completion_held_for_review_wakes_a_monitor(
+    tmp_path, saved_before_upgrade
+):
+    store, monitors, _queue, goal = await setup_monitors(tmp_path)
+    monitor = await monitors.create(
+        "butler",
+        instruction="Tell me when it claims to be done.",
+        goal=goal.id,
+        wake_on=["completion"],
+        request_key="completion",
+    )
+    await bump(store, goal.id, completion_requires_review=False)
+    assert await monitors.tick() == 0  # the setting is no event
+    if saved_before_upgrade:
+        monitor = await store.get(ButlerMonitor, monitor.id)
+        mark = dict(monitor.goal_marks[goal.id])
+        mark.pop("awaiting_review", None)
+        await store.update(ButlerMonitor, monitor.id, {"goal_marks": {goal.id: mark}})
+    await bump(store, goal.id, **_awaiting_review(goal))
+    assert await monitors.tick() == 1
+
+
+def _awaiting_review(goal):
+    return {
+        "status": ChatGoalStatus.BLOCKED,
+        "blocked_reason": "Completion awaits review",
+        "metadata": {
+            **goal.metadata,
+            GOAL_COMPLETION_PROPOSAL_KEY: {"completion_summary": "Done"},
+        },
+    }
+
+
+@pytest.mark.parametrize("target", [{"goal": "goal"}, {"project": "p"}])
+async def test_marks_saved_before_the_new_fields_do_not_wake_after_an_upgrade(
+    tmp_path, target
+):
+    store, monitors, _queue, goal = await setup_monitors(tmp_path)
+    await bump(store, goal.id, child_budget=1)
+    child = await ChatGoalService(store).start_child(
+        "goal-chat", GoalCreate(objective="Part", completion_criteria=["Done"])
+    )
+    await bump(store, child.id, status=ChatGoalStatus.CANCELLED)
+    await bump(store, goal.id, **_awaiting_review(goal))
+    monitor = await monitors.create(
+        "butler", instruction="Watch it.", request_key="upgrade", **target
+    )
+    # What the release before this one saved for the same goal.
+    marks = {
+        goal_id: {
+            key: value
+            for key, value in mark.items()
+            if key not in {"awaiting_review", "subgoals_ended"}
+        }
+        for goal_id, mark in monitor.goal_marks.items()
+    }
+    assert marks[goal.id]["completion"] == [False, goal.completion_requires_review]
+    assert marks[goal.id]["subgoals"] == 1
+    monitor = await store.update(
+        ButlerMonitor,
+        monitor.id,
+        {"goal_marks": marks},
+        expected_revision=monitor.revision,
+    )
+    await bump(store, goal.id)
+    assert await monitors.tick() == 0
+    # The pass brought the mark up to date, so the next change counts.
+    saved = (await store.get(ButlerMonitor, monitor.id)).goal_marks[goal.id]
+    assert (saved["awaiting_review"], saved["subgoals_ended"]) == (True, 1)
+
+
+async def test_active_monitor_stays_listed_behind_many_ended_ones(tmp_path):
+    store, monitors, _queue, goal = await setup_monitors(tmp_path)
+    active = await monitors.create(
+        "butler", instruction="Long watch.", goal=goal.id, request_key="long-watch"
+    )
+    async with store.transaction() as transaction:
+        await transaction.add_all(
+            [
+                ButlerMonitor(
+                    engagement_id="p",
+                    session_id="butler",
+                    target_kind="goal",
+                    target_project_id="p",
+                    target_goal_id=goal.id,
+                    target_label="Goal",
+                    instruction="Short watch.",
+                    status="done",
+                    seen_through=utc_now(),
+                )
+                for _ in range(100)
+            ]
+        )
+    assert [row.id for row in await monitors.thread_monitors("butler")] == [active.id]
+    every = await monitors.thread_monitors("butler", include_ended=True)
+    assert len(every) == 101 and every[-1].id == active.id

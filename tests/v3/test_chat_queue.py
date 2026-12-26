@@ -1435,3 +1435,184 @@ async def test_queued_harness_message_keeps_its_own_tool_choices(tmp_path, carri
     assert passed["hook_ids"] == ([] if carried else None)
     assert passed["skill_selections"] is None
     await runtime.shutdown()
+
+
+async def _hold_running_response(tmp_path, *, own):
+    """A follow-up behind a running response, in a project just put on hold."""
+    from nebula.v3.project_holds import HoldPlace, ProjectHoldService
+
+    store, service, request = await setup_queue(tmp_path)
+    await store.create(
+        ChatTurn(
+            id="running",
+            engagement_id="p",
+            session_id="s",
+            model="model-a",
+            provider_profile_id=request.provider_id,
+            status="routing",
+        )
+    )
+    queue = await enqueue(service, request)
+    if own:  # the running response was itself a follow-up
+        sent = {**queue.items[0], "id": "sent", "key": "sent"}
+        sent.update(status="sending", turn_id="running")
+        await store.update(
+            ChatQueue,
+            queue.id,
+            {"items": [sent, *queue.items]},
+            expected_revision=queue.revision,
+        )
+    holds = ProjectHoldService(
+        store,
+        stop_provider_turn=service.chat.stop_provider_turn,
+        stop_harness_turn=None,
+        wake_queues=service.wake_after_hold,
+    )
+    hold = await holds.place("p", HoldPlace(reason="Core deployment", grace_seconds=0))
+    return store, service, holds, hold
+
+
+async def _release_and_drain(service, holds, hold):
+    from nebula.v3.project_holds import HoldRelease
+
+    await holds.release("p", hold.id, HoldRelease(reason="deployed"))
+    for _ in range(100):
+        await service.reconcile()
+        queue = await service.get("s")
+        if queue.paused or queue.items[-1]["status"] == "complete":
+            break
+        await asyncio.sleep(0.02)
+    return queue
+
+
+@pytest.mark.parametrize("own", [False, True])
+async def test_hold_release_sends_follow_ups_behind_a_response_it_stopped(
+    tmp_path, own
+):
+    store, service, holds, hold = await _hold_running_response(tmp_path, own=own)
+    await holds.tick("p")
+    assert (await store.get(ChatTurn, "running")).status == "cancelled"
+    queue = await _release_and_drain(service, holds, hold)
+    assert not queue.paused
+    assert queue.items[-1]["status"] == "complete", queue.items
+
+
+@pytest.mark.parametrize("operator", ["paused", "stopped", "stopped after a failure"])
+async def test_hold_release_keeps_the_operators_own_pause_or_stop(tmp_path, operator):
+    store, service, holds, hold = await _hold_running_response(tmp_path, own=False)
+    if operator == "paused":
+        await service.write(
+            "s",
+            QueueWrite(
+                action="pause", expected_revision=(await service.get("s")).revision
+            ),
+        )
+    elif operator == "stopped after a failure":
+
+        async def failed_stop(turn_id):
+            raise RuntimeError("stop did not reach the turn")
+
+        holds.stop_provider_turn = failed_stop
+        await holds.tick("p")
+    if operator != "paused":
+        await service.chat.stop_provider_turn("running")
+    await holds.tick("p")
+    queue = await _release_and_drain(service, holds, hold)
+    assert queue.paused
+    assert queue.items[-1]["status"] in {"queued", "needs_review"}
+    turns = await store.list_session_entities(ChatTurn, "s")
+    assert [turn.id for turn in turns] == ["running"]
+
+
+async def test_hold_release_sends_a_harness_follow_up(tmp_path):
+    from nebula.v3.project_holds import HoldPlace, HoldRelease, ProjectHoldService
+    from tests.v3.test_harnesses import _runtime
+
+    store, project, profile, _, _, runtime = await _runtime(tmp_path)
+    chat, _, first = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=profile.id,
+        model=None,
+        prompt="Hello",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=[],
+    )
+    service = ChatQueueService(store, None, runtime)
+    await service.write(
+        chat.id,
+        QueueWrite(
+            action="enqueue",
+            expected_revision=0,
+            idempotency_key="harness",
+            request=ChatCompletionRequest(
+                backend="harness",
+                harness_profile_id=profile.id,
+                engagement_id=project.id,
+                session_id=chat.id,
+                model=chat.model,
+                messages=[{"role": "user", "content": "Next"}],
+                include_knowledge=False,
+            ),
+        ),
+    )
+
+    async def stop_harness_turn(harness_turn_id, reason):
+        await runtime.cancel_turn(harness_turn_id, reason=reason)
+
+    holds = ProjectHoldService(
+        store,
+        stop_provider_turn=None,
+        stop_harness_turn=stop_harness_turn,
+        wake_queues=service.wake_after_hold,
+    )
+    hold = await holds.place(
+        project.id, HoldPlace(reason="Core deployment", grace_seconds=0)
+    )
+    await holds.tick(project.id)
+    assert (await store.get(ChatTurn, first.chat_turn_id)).status == "cancelled"
+    await holds.release(project.id, hold.id, HoldRelease(reason="deployed"))
+    for _ in range(100):
+        await service.reconcile()
+        queue = await service.get(chat.id)
+        if queue.paused or queue.items[0]["status"] == "complete":
+            break
+        await asyncio.sleep(0.02)
+    assert not queue.paused
+    assert queue.items[0]["status"] == "complete", queue.items
+    await runtime.shutdown()
+
+
+async def test_failed_monitor_check_does_not_hold_the_operators_next_message(tmp_path):
+    from nebula.v3.chat_queue import MONITOR_WAKE_KEY_PREFIX
+
+    store, service, request = await setup_queue(tmp_path)
+    queue = await enqueue(service, request)
+    await store.create(
+        ChatTurn(
+            id="check",
+            engagement_id="p",
+            session_id="s",
+            model="model-a",
+            provider_profile_id=request.provider_id,
+            status="failed",
+            error="503",
+        )
+    )
+    check = {**queue.items[0], "id": "check", "key": MONITOR_WAKE_KEY_PREFIX + "x"}
+    check.update(status="sending", turn_id="check")
+    await store.update(
+        ChatQueue,
+        queue.id,
+        {"items": [check, *queue.items]},
+        expected_revision=queue.revision,
+    )
+    for _ in range(100):
+        await service.reconcile()
+        queue = await service.get("s")
+        if queue.paused or queue.items[-1]["status"] == "complete":
+            break
+        await asyncio.sleep(0.02)
+    assert not queue.paused
+    assert queue.items[0]["dispatch_failed"]
+    assert queue.items[-1]["status"] == "complete", queue.items
