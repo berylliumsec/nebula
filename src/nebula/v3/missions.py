@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .runtime_holds import routable
 from .project_hold_gate import ProjectHoldConflict, active_hold, held_detail
-from .async_utils import finish_cleanup, MaybeAsync, call_async
+from .async_utils import finish_cleanup, MaybeAsync, call_async, sleep_until
 
 from typing import AsyncIterator
 
@@ -788,11 +788,10 @@ class MissionService:
         self, run_id: str, provider: ModelProvider, scheduled_for: datetime
     ) -> None:
         try:
-            delay = max(0.0, (scheduled_for - utc_now()).total_seconds())
-            if delay:
+            if scheduled_for > utc_now():
                 self._sleeping_schedules.add(run_id)
                 try:
-                    await asyncio.sleep(delay)
+                    await sleep_until(scheduled_for, utc_now)
                 finally:
                     # Cleared before the first read after waking: from here
                     # the timer may start the run and pins its project again.

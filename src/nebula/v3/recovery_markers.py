@@ -112,10 +112,38 @@ HARNESS_QUEUED_DEPLOYMENT_STOP_PAUSE_PREFIX = (
     "turn started;"
 )
 
+# HarnessTurn.metadata["interrupted_reason"] of a turn Core's own stop ended.
+CORE_SHUTDOWN_CAUSE = "core_shutdown"
+CORE_RESTART_CAUSE = "core_restart"
+_CORE_STOP_CAUSES = frozenset(
+    {CORE_SHUTDOWN_CAUSE, CORE_RESTART_CAUSE, PROJECT_RUNTIME_STOP_CAUSE}
+)
+HARNESS_SHUTDOWN_ERROR = "Nebula Core shut down during the turn"
+HARNESS_UNCERTAIN_ERROR = "while the harness outcome was uncertain"
+
 
 class _MarkedTurn(Protocol):
     @property
     def metadata(self) -> Mapping[str, Any]: ...
+
+
+class _EndedTurn(_MarkedTurn, Protocol):
+    @property
+    def error(self) -> str | None: ...
+
+
+def ended_by_core_stop(turn: _EndedTurn) -> bool:
+    """Whether an interrupted harness turn was cut off by Core or its worker.
+
+    Earlier versions saved no reason for a turn that had started, only the
+    error text.
+    """
+
+    reason = turn.metadata.get("interrupted_reason")
+    if reason is not None:
+        return reason in _CORE_STOP_CAUSES
+    error = turn.error or ""
+    return error == HARNESS_SHUTDOWN_ERROR or error.endswith(HARNESS_UNCERTAIN_ERROR)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +169,7 @@ def harness_stop_cause(turn: _MarkedTurn) -> HarnessStopCause:
     if not isinstance(mark, Mapping):
         return HarnessStopCause(
             subject="Nebula Core restarted",
-            reason="core_restart",
+            reason=CORE_RESTART_CAUSE,
             goal_pause=HARNESS_CORE_RESTART_PAUSE,
             queued_goal_pause=HARNESS_QUEUED_CORE_RESTART_PAUSE,
         )

@@ -13,7 +13,7 @@ from .async_utils import MaybeAsync
 
 from .async_utils import async_done_callback, call_async, finish_cleanup
 
-from .async_utils import resolve_workspace, settle_tasks
+from .async_utils import resolve_workspace, settle_tasks, sleep_until
 
 from .host_load import HostLoadGate
 from .host_admission import save_host_wait
@@ -134,6 +134,10 @@ from .project_instructions import (
 )
 from .context import estimate_tokens
 from .recovery_markers import (
+    CORE_SHUTDOWN_CAUSE,
+    HARNESS_SHUTDOWN_ERROR,
+    HARNESS_UNCERTAIN_ERROR,
+    ended_by_core_stop,
     GOAL_PROVIDER_RETRY,
     GOAL_RUNTIME_STOP_CONTINUES,
     GOAL_PAUSED_BY_TURN,
@@ -181,6 +185,11 @@ from .chat_subagents import (
 )
 from .chat_agent_messages import READ_WAIT_DEFAULT_SECONDS, AgentMessageService
 from .goal_coordination import coordination_enabled
+from .harness_ended_calls import (
+    calls_left_open,
+    close_calls_after_startup,
+    settle_calls_of_stopped_turn,
+)
 from .harness_idle_connections import idle_child_releasable
 from .harness_idle_goals import GOAL_IDLE_READ_TOOLS, status_read_events_only
 from .harness_tool_deferral import (
@@ -505,6 +514,7 @@ GATEWAY_DEADLINE_MARGIN_SECONDS = 30.0
 # How long stopped gateway work may take to record its cancellation (and a
 # command to terminate) before its call is answered anyway.
 GATEWAY_CANCEL_GRACE_SECONDS = 10.0
+GATEWAY_SHUTDOWN_GRACE_SECONDS = 2.0
 # How often a superseded session's closer rechecks a turn still running on it.
 SUPERSEDED_SESSION_RECHECK_SECONDS = 1.0
 # Owners a late tool or approval write must leave as they are.
@@ -10790,6 +10800,8 @@ class HarnessRuntimeService:
         # reply for promised steps (butler_monitors.follow_through).
         self.butler_turn_listener: Callable[[str, str], Awaitable[Any]] | None = None
         self._butler_turn_tasks: set[asyncio.Task[Any]] = set()
+        # Closes the tool calls earlier processes left open, after startup.
+        self._open_calls_task: asyncio.Task[None] | None = None
         self._closed = False
         self._quota_snapshot_observer: (
             MaybeAsync[[str, HarnessQuotaSnapshot], None] | None
@@ -11109,6 +11121,25 @@ class HarnessRuntimeService:
                     exc,
                     stage="startup-recovery",
                 )
+        try:
+            left_open = await calls_left_open(self)
+        except Exception as exc:
+            left_open = []
+            record_caught_exception(
+                "harnesses",
+                "harnesses.restart_recovery.open_calls_unread",
+                "The tool calls earlier turns left open could not be read at startup; the next startup closes them.",
+                exc,
+                stage="startup-recovery",
+            )
+        if left_open:
+            self._open_calls_task = create_diagnostic_task(
+                close_calls_after_startup(self, left_open),
+                feature="harnesses",
+                event_code="harnesses.restart_recovery.open_calls_not_closed",
+                failure_message="Tool calls earlier turns left open could not be closed; the next startup closes them.",
+                name="harness-open-calls",
+            )
         async for run in self.store.iter_readable_entities(
             AgentRun,
             {"backend": RunBackend.HARNESS.value, "status": RunStatus.QUEUED.value},
@@ -11398,6 +11429,8 @@ class HarnessRuntimeService:
                     )
                 )
             return
+        if await self._finish_answered_turn(turn):
+            return
         streamed_usage = await self._streamed_turn_usage(turn)
         interrupted_turn = await self.store.update(
             HarnessTurn,
@@ -11406,13 +11439,16 @@ class HarnessRuntimeService:
                 **streamed_usage,
                 "status": HarnessTurnStatus.INTERRUPTED,
                 "completed_at": utc_now(),
-                "error": f"{stop.subject} while the harness outcome was uncertain",
+                "error": f"{stop.subject} {HARNESS_UNCERTAIN_ERROR}",
                 # The stop is now recorded in the error; a stale mark must not
                 # describe a later Core restart.
                 "metadata": {
-                    key: value
-                    for key, value in turn.metadata.items()
-                    if key != HARNESS_RUNTIME_STOP
+                    **{
+                        key: value
+                        for key, value in turn.metadata.items()
+                        if key != HARNESS_RUNTIME_STOP
+                    },
+                    "interrupted_reason": stop.reason,
                 },
             },
             expected_revision=turn.revision,
@@ -11465,6 +11501,76 @@ class HarnessRuntimeService:
                 ),
             )
         )
+
+    async def _answered_owner(self, turn: HarnessTurn) -> ChatTurn | None:
+        """The chat turn that already holds this turn's saved answer, if any.
+
+        The answer and its chat turn commit first and the harness turn after
+        them, so a stop between the two leaves only the harness turn open.
+        """
+
+        if turn.origin != HarnessTurnOrigin.CHAT or not turn.chat_turn_id:
+            return None
+        try:
+            owner = await self.store.get(ChatTurn, turn.chat_turn_id)
+        except NotFoundError:  # diagnostic-expected: deleted with its conversation
+            return None
+        if (
+            owner.status != ChatTurnStatus.COMPLETE
+            or owner.harness_turn_id != turn.id
+            or not owner.final_message_id
+        ):
+            return None
+        return owner
+
+    async def _finish_answered_turn(self, turn: HarnessTurn) -> bool:
+        """Complete an open turn whose answer Core saved before it stopped."""
+
+        owner = await self._answered_owner(turn)
+        if owner is None:
+            return False
+        try:
+            message = await self.store.get(ChatMessage, owner.final_message_id or "")
+            response = _bounded(message.content, limit=MAX_NORMALIZED_TEXT)
+        except (
+            NotFoundError
+        ):  # diagnostic-expected: the message was removed; the turn still completed
+            response = ""
+        turn = await revise_latest(
+            self.store,
+            HarnessTurn,
+            turn.id,
+            lambda latest: (
+                None
+                if latest.status in _ENDED_HARNESS_TURN_STATUSES
+                else {
+                    "status": HarnessTurnStatus.COMPLETE,
+                    "response": response,
+                    "usage": owner.usage,
+                    "completed_at": utc_now(),
+                    "metadata": {
+                        key: value
+                        for key, value in latest.metadata.items()
+                        if key != HARNESS_RUNTIME_STOP
+                    },
+                }
+            ),
+        )
+        await self._expire_ended_turn_approvals(
+            turn, "The response finished; this request no longer waits."
+        )
+        await revise_latest(
+            self.store,
+            HarnessSession,
+            turn.harness_session_id,
+            lambda latest: (
+                {"status": HarnessSessionStatus.IDLE, "last_activity_at": utc_now()}
+                if latest.status
+                in {HarnessSessionStatus.RUNNING, HarnessSessionStatus.WAITING_APPROVAL}
+                else None
+            ),
+        )
+        return True
 
     async def _settle_orphaned_queued_turn(
         self,
@@ -11625,6 +11731,18 @@ class HarnessRuntimeService:
         turn = await self.store.get(HarnessTurn, chat_turn.harness_turn_id)
         return turn.started_at is None and "interrupted_reason" in turn.metadata
 
+    async def stopped_by_core(self, chat_turn: ChatTurn) -> bool:
+        """Whether Core's own stop, not the vendor or a person, cut this turn off."""
+
+        if (
+            chat_turn.status != ChatTurnStatus.INTERRUPTED
+            or not chat_turn.harness_turn_id
+        ):
+            return False
+        return ended_by_core_stop(
+            await self.store.get(HarnessTurn, chat_turn.harness_turn_id)
+        )
+
     async def _interrupt_owner_for_missing_schedule(self, run: AgentRun) -> None:
         (
             await self.store.update(
@@ -11657,6 +11775,8 @@ class HarnessRuntimeService:
             turn = await self.store.get(HarnessTurn, turn_id)
             if turn.status not in open_statuses:
                 return None
+            if await self._finish_answered_turn(turn):
+                return None
             # The turn's task may not save its usage before the process exits.
             streamed_usage = await self._streamed_turn_usage(turn)
             try:
@@ -11667,7 +11787,11 @@ class HarnessRuntimeService:
                         **streamed_usage,
                         "status": HarnessTurnStatus.INTERRUPTED,
                         "completed_at": utc_now(),
-                        "error": "Nebula Core shut down during the turn",
+                        "error": HARNESS_SHUTDOWN_ERROR,
+                        "metadata": {
+                            **turn.metadata,
+                            "interrupted_reason": CORE_SHUTDOWN_CAUSE,
+                        },
                     },
                     expected_revision=turn.revision,
                 )
@@ -11686,6 +11810,11 @@ class HarnessRuntimeService:
 
     async def shutdown(self) -> None:
         self._closed = True
+        if self._open_calls_task is not None:
+            # What it has not closed yet, the next startup finds again.
+            self._open_calls_task.cancel()
+            await asyncio.gather(self._open_calls_task, return_exceptions=True)
+            self._open_calls_task = None
         active = list(self._active.items())
         for session_id, item in active:
             try:
@@ -11793,7 +11922,7 @@ class HarnessRuntimeService:
                     await self._settle_orphaned_queued_turn(
                         (await self.store.get(HarnessTurn, turn_id)),
                         "Nebula Core shut down before the harness turn started.",
-                        reason="core_shutdown",
+                        reason=CORE_SHUTDOWN_CAUSE,
                     )
                 )
             except Exception as caught_error:
@@ -11822,7 +11951,31 @@ class HarnessRuntimeService:
             failure_message="A Nebula MCP gateway did not stop cleanly.",
             stage="shutdown",
         )
+        answering = {
+            gateway.serving
+            for gateway in self._gateways.values()
+            if gateway.serving is not None and not gateway.serving.done()
+        }.union(*self._gateway_work.values())
+        if answering:
+            # Short: the desktop app kills Core 5 seconds after it asks it to stop.
+            await asyncio.wait(answering, timeout=GATEWAY_SHUTDOWN_GRACE_SECONDS)
         self._gateways.clear()
+        # After the gateways: a call that still finished has its own outcome.
+        for turn_id in {
+            *(item.turn_id for _, item in active),
+            *unstarted_chat_turn_ids,
+        }:
+            try:
+                await settle_calls_of_stopped_turn(self, turn_id)
+            except Exception as caught_error:
+                record_caught_exception(
+                    "harnesses",
+                    "harnesses.shutdown.calls_not_settled",
+                    "A stopped turn's open tool calls could not be closed at shutdown; startup closes them.",
+                    caught_error,
+                    stage="shutdown",
+                    metadata={"entity_type": "harness_turn", "entity_id": turn_id},
+                )
         self._gateway_tool_maps.clear()
         self._gateway_core_components.clear()
         self._connection_core_bindings.clear()
@@ -15223,6 +15376,9 @@ class HarnessRuntimeService:
             return existing
         if turn.status != HarnessTurnStatus.QUEUED:
             raise HarnessStateError(f"harness turn is not queued ({turn.status.value})")
+        if self._closed:
+            await self._start_failed(turn.id)
+            raise HarnessUnavailableError("harness runtime is shut down")
         # Bind from Core at every entry point, including linked retries. A prior
         # turn's attachment may have been removed or replaced since it ran.
         from .browser_companion_tools import attached_session
@@ -15909,6 +16065,10 @@ class HarnessRuntimeService:
         failover_of: str | None = None,
     ) -> str | None:
         """Start one harness turn for an idle Core-owned goal."""
+        if self._closed:
+            # Nothing starts while Core stops. What was to be said is saved,
+            # and the next startup continues from it.
+            return None
         if session_id in self._dispatching_goal_sessions:
             return None
         self._dispatching_goal_sessions.add(session_id)
@@ -16062,6 +16222,8 @@ class HarnessRuntimeService:
         except DatabaseBusyError:  # diagnostic-expected: bounded acquisition is retried without pausing a healthy goal.
             return None
         except Exception as exc:
+            if self._closed:  # diagnostic-expected: Core began to stop meanwhile
+                return None
             record_caught_exception(
                 "harnesses",
                 "harnesses.goal.dispatch_failed",
@@ -17854,11 +18016,10 @@ class HarnessRuntimeService:
         self, run_id: str, turn_ids: list[str], scheduled_for: datetime
     ) -> None:
         try:
-            delay = max(0.0, (scheduled_for - utc_now()).total_seconds())
-            if delay:
+            if scheduled_for > utc_now():
                 self._sleeping_mission_schedules.add(run_id)
                 try:
-                    await asyncio.sleep(delay)
+                    await sleep_until(scheduled_for, utc_now)
                 finally:
                     # Cleared before the first read after waking: from here
                     # the timer may start the run and pins its project again.
@@ -18508,6 +18669,11 @@ class HarnessRuntimeService:
                 raise HarnessStateError(
                     "Butler's own checks run again by themselves; this turn "
                     "cannot be retried"
+                )
+            if await self._answered_owner(original) is not None:
+                raise HarnessStateError(
+                    "this response finished and its answer is saved; send a new "
+                    "message instead of retrying it"
                 )
             original_request = original_chat_turn.request_snapshot
             ssh_selection = original_request.get(

@@ -1665,6 +1665,9 @@ class McpGatewaySession:
         self.token = secrets.token_urlsafe(32)
         self.server: asyncio.AbstractServer | None = None
         self._authenticated_writer: asyncio.StreamWriter | None = None
+        # The task that answers the connected harness. ``close`` does not wait
+        # for the call it may still be running.
+        self.serving: asyncio.Task[Any] | None = None
         self._token_consumed = False
         self._nonce = secrets.token_hex(16)
 
@@ -1754,6 +1757,7 @@ class McpGatewaySession:
                 return
             self._token_consumed = True
             self._authenticated_writer = writer
+            self.serving = asyncio.current_task()
             writer.write(b'{"id":0,"result":{"authenticated":true}}\n')
             await writer.drain()
             while True:
@@ -1811,6 +1815,9 @@ class McpGatewaySession:
                         "id": request_id,
                         "error": {"message": _safe(exc), "type": type(exc).__name__},
                     }
+                if writer.is_closing():
+                    # The gateway closed while this call was finishing.
+                    break
                 if name in {"work.agents", "agent.list"}:
                     # These lists can contain hundreds of entries. Encode their
                     # responses outside Core's event loop under concurrent reads.
