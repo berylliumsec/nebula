@@ -49,9 +49,13 @@ CELL_NOT_STARTED = "The kernel was restarted before this cell ran."
 CELL_END_UNCONFIRMED = (
     "The kernel was restarted while this cell ran, but it did not confirm that "
     "the cell ended, so Nebula stopped its worker. The cell may already have had "
-    "effects or, in Docker, may still be running."
+    "effects and may still be running."
 )
 WORKER_REPLY_SECONDS = 30
+# A worker stops its kernel between acknowledging a shutdown and exiting.
+WORKER_EXIT_SECONDS = 10
+# How often the newest frame of output that redraws itself is stored.
+FRAME_STORE_SECONDS = 1.0
 NOTEBOOK_LIST_CACHE_SECONDS = 10
 PACKAGE_NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 PACKAGE_REQUIREMENT_PATTERN = (
@@ -156,7 +160,7 @@ class CellOutputs:
             else:
                 self._clear()
             return
-        display_id = (content.get("transient") or {}).get("display_id")
+        display_id = _display_id(event)
         if kind == "update_display_data":
             # A display of another cell is not in this cell's output.
             for index, known in enumerate(self._display_ids):
@@ -231,6 +235,108 @@ class CellOutputs:
                 budget -= size
         omitted = len(self.outputs) - len(kept) + self.omitted
         return [*kept, _omitted_note(omitted)] if omitted else kept
+
+
+class RunOutputLedger:
+    """Stores a run's output events, without every frame a cell redraws.
+
+    Display updates and what follows a clear replace each other within moments.
+    Only the newest such frame is held and stored; everything else is stored at
+    once and in order. Replaying the stored events gives the same output.
+    """
+
+    def __init__(self, store: NebulaStore, run_id: str) -> None:
+        self._store = store
+        self._run_id = run_id
+        self._lock = asyncio.Lock()
+        self._held: list[tuple[dict[str, Any], int]] = []
+        self._cleared = False
+        # A held clear that acts only when the next output arrives.
+        self._waiting: tuple[dict[str, Any], int] | None = None
+        self._stored_at = float("-inf")
+        self._timer: asyncio.Task[None] | None = None
+
+    async def add(self, event: dict[str, Any]) -> None:
+        async with self._lock:
+            if not self._hold(event):
+                await self._flush()
+                await self._append(event)
+                return
+            if (
+                self._remaining() <= 0
+                or sum(size for _, size in self._held) > MAX_NOTEBOOK_BYTES
+            ):
+                await self._flush()
+            elif self._timer is None or self._timer.done():
+                self._timer = create_diagnostic_task(
+                    self._flush_later(),
+                    feature="runtime",
+                    event_code="runtime.notebook.frame_unsaved",
+                    failure_message="A notebook output frame could not be stored yet.",
+                    name="nebula-notebook-frame",
+                )
+
+    async def close(self) -> None:
+        """Store the last frame."""
+
+        async with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+            await self._flush()
+
+    def _hold(self, event: dict[str, Any]) -> bool:
+        kind = event.get("kind")
+        content = event.get("content", {})
+        entry = (event, len(json.dumps(event, ensure_ascii=False)))
+        if kind == "update_display_data":
+            display_id = _display_id(event)
+            self._held = [
+                held
+                for held in self._held
+                if held[0].get("kind") != kind or _display_id(held[0]) != display_id
+            ]
+        elif kind == "clear_output" and content.get("wait"):
+            if self._waiting is not None:
+                return True
+            self._waiting = entry
+            self._cleared = True
+        elif kind == "clear_output":
+            self._held = []
+            self._waiting = None
+            self._cleared = True
+        elif self._waiting is not None:
+            self._held = [self._waiting]
+            self._waiting = None
+        elif not self._cleared:
+            return False
+        self._held.append(entry)
+        return True
+
+    def _remaining(self) -> float:
+        elapsed = asyncio.get_running_loop().time() - self._stored_at
+        return FRAME_STORE_SECONDS - elapsed
+
+    async def _flush_later(self) -> None:
+        await asyncio.sleep(self._remaining())
+        async with self._lock:
+            await self._flush()
+
+    async def _flush(self) -> None:
+        if not self._held:
+            return
+        self._cleared = False
+        self._waiting = None
+        while self._held:
+            await self._append(self._held[0][0])
+            self._held.pop(0)
+        self._stored_at = asyncio.get_running_loop().time()
+
+    async def _append(self, event: dict[str, Any]) -> None:
+        await self._store.append_event(self._run_id, "notebook.output", event)
+
+
+def _display_id(event: dict[str, Any]) -> str | None:
+    return (event.get("content", {}).get("transient") or {}).get("display_id")
 
 
 def _output_size(output: dict[str, Any]) -> int:
@@ -647,19 +753,27 @@ class NotebookWorkerConnection:
         finally:
             self.requests.pop(request_id, None)
 
-    async def close(self, *, unresponsive: bool = False) -> None:
+    async def close(self, *, unresponsive: bool = False) -> bool:
+        """Stop the worker; whether it confirmed that its kernel is gone.
+
+        A worker exits by itself only after it stopped its kernel. A signal
+        ends the worker alone and can leave the kernel running.
+        """
+
         if self.process.returncode is None:
             try:
                 if unresponsive:
-                    # It has just not answered, so do not wait for it again.
+                    # It has just not answered; it may still see this.
                     if self.process.stdin is not None:
                         self.process.stdin.close()
+                    await asyncio.wait_for(self.process.wait(), WORKER_EXIT_SECONDS)
                 elif self.reader.done():
                     # Nobody hears an acknowledgement. The worker stops its
                     # kernel and exits when its input closes.
                     await asyncio.wait_for(self.process.communicate(), timeout=10)
                 else:
                     await self.command("shutdown")
+                    await asyncio.wait_for(self.process.wait(), WORKER_EXIT_SECONDS)
             except (NotebookRuntimeUnavailable, asyncio.TimeoutError, BrokenPipeError):
                 # diagnostic-expected: force-stop an unresponsive worker during cleanup.
                 pass
@@ -678,6 +792,7 @@ class NotebookWorkerConnection:
         for run_future in list(self.runs.values()):
             if not run_future.done():
                 run_future.set_exception(NotebookOutcomeUnknown(CELL_OUTCOME_UNKNOWN))
+        return self.process.returncode == 0
 
 
 class NotebookService:
@@ -699,8 +814,10 @@ class NotebookService:
         self._drains: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._output_events: dict[str, CellOutputs] = {}
         self._interrupted_runs: set[str] = set()
-        # Cells a confirmed restart ends, with what is known about that end.
-        self._restart_ended: dict[str, str] = {}
+        self._ledgers: dict[str, RunOutputLedger] = {}
+        # Cells a confirmed restart ends. The result says what is known about
+        # that end, once the kernel is gone or did not confirm it.
+        self._restart_ended: dict[str, asyncio.Future[str]] = {}
         self._run_done: dict[str, asyncio.Event] = {}
         self._sessions: dict[str, tuple[str, int]] = {}
         self._mode_changes: set[str] = set()
@@ -1145,6 +1262,7 @@ class NotebookService:
                     )
                 )
                 self._output_events[run_id] = CellOutputs()
+                self._ledgers[run_id] = RunOutputLedger(self.store, run_id)
                 if run_id in self._restart_ended:
                     # The restart came first; the new kernel must not get it.
                     status, detail = "interrupted", CELL_NOT_STARTED
@@ -1166,6 +1284,7 @@ class NotebookService:
                     # run in it.
                     await self._discard_dead_worker(key)
             finally:
+                await self._close_ledger(run_id)
                 self._output_events.pop(run_id, None)
                 self._interrupted_runs.discard(run_id)
                 self._restart_ended.pop(run_id, None)
@@ -1185,12 +1304,29 @@ class NotebookService:
                 raise
             # diagnostic-expected: the operator's restart stopped this worker.
             status = "interrupted"
+        ended = self._restart_ended.get(run_id)
+        if ended is not None and status == "interrupted":
+            return status, await ended
+        # Otherwise the cell reached its own result before the restart.
         if run_id in self._interrupted_runs:
             status = "interrupted"
-        ended = self._restart_ended.get(run_id)
-        if ended is not None and status != "succeeded":
-            return "interrupted", ended
         return status, ""
+
+    async def _close_ledger(self, run_id: str) -> None:
+        ledger = self._ledgers.pop(run_id, None)
+        if ledger is None:
+            return
+        try:
+            await ledger.close()
+        except Exception as exc:
+            # The notebook file has this output; only the replay lacks it.
+            record_caught_exception(
+                "runtime",
+                "runtime.notebook.last_frame_unsaved",
+                "A notebook cell's last output frame could not be stored.",
+                exc,
+                stage="notebook-run",
+            )
 
     async def _keep_outputs(self, run: NotebookRun, detail: str) -> str:
         """Save a cell's output. Failing to does not change how the cell ended."""
@@ -1274,7 +1410,8 @@ class NotebookService:
         if run_id not in self._output_events:
             return
         self._output_events[run_id].apply(event)
-        (await self.store.append_event(run_id, "notebook.output", event))
+        if (ledger := self._ledgers.get(run_id)) is not None:
+            await ledger.add(event)
 
     async def wait_run(
         self, run_id: str, *, engagement_id: str, timeout: float = 30
@@ -1383,14 +1520,19 @@ class NotebookService:
         """
 
         (await self.read(engagement_id, path))
-        ended: builtins.list[str] = []
-        result = await self._restart(
-            (engagement_id, path),
-            expected_instance_id,
-            expected_generation,
-            end_running_cells,
-            ended,
-        )
+        ended: dict[str, asyncio.Future[str]] = {}
+        try:
+            result = await self._restart(
+                (engagement_id, path),
+                expected_instance_id,
+                expected_generation,
+                end_running_cells,
+                ended,
+            )
+        finally:
+            for outcome in ended.values():
+                if not outcome.done():
+                    outcome.set_result(CELL_END_UNCONFIRMED)
         if not ended:
             return result
         for run_id in ended:
@@ -1399,7 +1541,9 @@ class NotebookService:
                 self._restart_ended.pop(run_id, None)
         return {**result, **(await self.kernel_status(engagement_id, path))}
 
-    async def _end_cells(self, engagement_id: str, path: str) -> builtins.list[str]:
+    async def _end_cells(
+        self, engagement_id: str, path: str, ended: dict[str, asyncio.Future[str]]
+    ) -> None:
         """Stop queued cells and mark the running one, under the worker lock."""
 
         runs = [
@@ -1409,13 +1553,14 @@ class NotebookService:
         ]
         # Marked before anything is awaited, so none of them can start now.
         for run in runs:
-            self._restart_ended[run.id] = CELL_ENDED_BY_RESTART
+            ended[run.id] = asyncio.get_running_loop().create_future()
+            self._restart_ended[run.id] = ended[run.id]
         for run in runs:
             if run.status == "queued" and (
                 await self._interrupt_queued(run.id, CELL_NOT_STARTED)
             ):
                 self._restart_ended.pop(run.id, None)
-        return [run.id for run in runs if run.id in self._restart_ended]
+                del ended[run.id]
 
     async def _restart(
         self,
@@ -1423,7 +1568,7 @@ class NotebookService:
         expected_instance_id: str | None,
         expected_generation: int | None,
         end_running_cells: bool,
-        ended: builtins.list[str],
+        ended: dict[str, asyncio.Future[str]],
     ) -> dict[str, Any]:
         engagement_id, path = key
         async with self._worker_lock:
@@ -1463,7 +1608,7 @@ class NotebookService:
                     "project execution policy changed; read its current status"
                 )
             if end_running_cells:
-                ended.extend(await self._end_cells(engagement_id, path))
+                await self._end_cells(engagement_id, path, ended)
             elif worker.active_run or any(
                 run.notebook_path == path
                 for run in (await self.active_runs(engagement_id))
@@ -1472,11 +1617,12 @@ class NotebookService:
                     "cell is running or queued; interrupt it before restarting"
                 )
             previous_generation = worker.generation
+            kernel_gone = True
             self._restarting.add(key)
             try:
                 if policy_changed:
                     # The next cell starts a kernel under the current policy.
-                    await worker.close()
+                    kernel_gone = await worker.close()
                     self.workers.pop(key, None)
                 elif end_running_cells:
                     await worker.command("restart", end_running=True)
@@ -1493,16 +1639,20 @@ class NotebookService:
                     exc,
                     stage="notebook-worker",
                 )
-                for run_id in ended:
-                    if run_id in self._restart_ended:
-                        self._restart_ended[run_id] = CELL_END_UNCONFIRMED
-                await worker.close(unresponsive=True)
+                kernel_gone = await worker.close(
+                    unresponsive=isinstance(exc, asyncio.TimeoutError)
+                )
                 self.workers.pop(key, None)
             except BaseException:
                 worker.restart_uncertain = True
                 raise
             finally:
                 self._restarting.discard(key)
+            for outcome in ended.values():
+                if not outcome.done():
+                    outcome.set_result(
+                        CELL_ENDED_BY_RESTART if kernel_gone else CELL_END_UNCONFIRMED
+                    )
             worker.generation += 1
             return {
                 **(await self.kernel_status(engagement_id, path)),

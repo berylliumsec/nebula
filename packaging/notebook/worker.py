@@ -21,6 +21,7 @@ class Worker:
         self.client: Any = None
         self.active: asyncio.Task[None] | None = None
         self.output_lock = asyncio.Lock()
+        self.restarting = False
 
     async def send(self, frame: dict[str, Any]) -> None:
         async with self.output_lock:
@@ -39,12 +40,12 @@ class Worker:
     async def run(self, run_id: str, code: str) -> None:
         assert self.client is not None
         status = "succeeded"
+        idle = False
         try:
             message_id = self.client.execute(
                 code, allow_stdin=False, store_history=True
             )
             await self.send({"type": "ack", "run_id": run_id})
-            idle = False
             while not idle:
                 try:
                     message = await self.client.get_iopub_msg(
@@ -98,24 +99,31 @@ class Worker:
                 if reply.get("content", {}).get("status") != "ok":
                     status = "failed"
         except asyncio.CancelledError:
-            status = "interrupted"
+            # A cell that had already finished or failed keeps that result.
+            if not idle and status != "failed":
+                status = "interrupted"
             raise
         except Exception as exc:
-            status = "failed"
-            await self.send(
-                {
-                    "type": "event",
-                    "run_id": run_id,
-                    "event": {
-                        "kind": "error",
-                        "content": {
-                            "ename": type(exc).__name__,
-                            "evalue": str(exc),
-                            "traceback": traceback.format_exception(exc),
+            if self.restarting:
+                # The restart killed the kernel, not the cell.
+                if not idle and status != "failed":
+                    status = "interrupted"
+            else:
+                status = "failed"
+                await self.send(
+                    {
+                        "type": "event",
+                        "run_id": run_id,
+                        "event": {
+                            "kind": "error",
+                            "content": {
+                                "ename": type(exc).__name__,
+                                "evalue": str(exc),
+                                "traceback": traceback.format_exception(exc),
+                            },
                         },
-                    },
-                }
-            )
+                    }
+                )
         finally:
             await self.send({"type": "result", "run_id": run_id, "status": status})
             self.active = None
@@ -140,6 +148,7 @@ class Worker:
                     {"type": "error", "id": request_id, "detail": "kernel is busy"}
                 )
                 return
+            self.restarting = True
             try:
                 # Kills the kernel, so a cell that ignores interrupts ends too.
                 await self.kernel.restart_kernel(now=True)
@@ -147,6 +156,7 @@ class Worker:
                 if (active := self.active) is not None:
                     active.cancel()
                     await asyncio.gather(active, return_exceptions=True)
+                self.restarting = False
             self.client.stop_channels()
             self.client = self.kernel.client()
             self.client.start_channels()

@@ -53,6 +53,8 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
   // The text on screen now, for a save that started before it was typed.
   const latest = useRef(draft);
   latest.current = draft;
+  // Set as text is typed; `dirty` follows only with the next render.
+  const typed = useRef(dirty);
   const [saving, setSaving] = useState(false);
   const [preview, setPreview] = useState(cell.cell_type === "markdown");
   const [baseline, setBaseline] = useState(kept ? kept.baseline : file.cell_revisions[cell.id]);
@@ -63,8 +65,10 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
       if (latest.current !== source) return;
       // Core already holds this text, such as a save that finished after the notebook closed.
       cellDrafts.delete(draftKey);
+      typed.current = false;
       setDirty(false);
     }
+    if (!dirty && typed.current) return;
     // Without a change in Core there is nothing to show, and text typed since the last paint must stay.
     const revision = file.cell_revisions[cell.id];
     if (!dirty && shown.current.source === source && shown.current.revision === revision) return;
@@ -73,6 +77,8 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
   }, [source, file.cell_revisions, cell.id, dirty, draftKey]);
 
   const edit = (value: string) => {
+    latest.current = value;
+    typed.current = value !== source;
     setDraft(value); setDirty(value !== source);
     if (value !== source) cellDrafts.set(draftKey, { text: value, baseline }); else cellDrafts.delete(draftKey);
   };
@@ -88,6 +94,7 @@ function Cell({ api, projectId, path, cell, file, run, live, active, onChanged, 
       const typedSince = latest.current !== draft;
       if (typedSince) cellDrafts.set(draftKey, { text: latest.current, baseline: revision });
       else if (cellDrafts.get(draftKey)?.text === draft) cellDrafts.delete(draftKey);
+      typed.current = typedSince;
       setDirty(typedSince);
       setBaseline(revision);
       onChanged(next);

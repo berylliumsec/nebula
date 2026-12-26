@@ -55,3 +55,14 @@ it("requests observed terminal capacity for the exact Project", async () => {
   expect(String(fetch.mock.calls[0][0])).toBe("https://core.test/api/v1/container-terminal/capacity?engagement_id=project%2Fa%2Bb");
   expect(fetch.mock.calls[0][1]?.signal).toBe(controller.signal);
 });
+
+it("asks to end notebook cells only when confirmed, so an older Core accepts a plain restart", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => json({restarted: true}));
+  const api = new ApiClient({baseUrl: "https://core.test", fetch});
+  await api.restartNotebookKernel("p", "a.ipynb");
+  await api.restartNotebookKernel("p", "a.ipynb", false);
+  await api.restartNotebookKernel("p", "a.ipynb", true);
+  expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+    {path: "a.ipynb"}, {path: "a.ipynb"}, {path: "a.ipynb", end_running_cells: true},
+  ]);
+});

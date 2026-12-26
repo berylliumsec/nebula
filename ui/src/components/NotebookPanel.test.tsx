@@ -241,6 +241,30 @@ it("keeps text typed while a cell save is in flight and saves it next at the new
   expect(api.saveNotebookCell).toHaveBeenLastCalledWith("p-inflight", expect.objectContaining({source: "print(2)\nmore()", expectedSourceHash: "hash-b"}));
 });
 
+it("keeps text typed between a painted save and its effect", async () => {
+  let finish: (file: NotebookFile) => void = () => undefined;
+  api.saveNotebookCell.mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}));
+  const view = render(<NotebookPanel api={api as unknown as ApiClient} projectId="p-painted" active path="quick.ipynb" onPathChange={vi.fn()} onProjectSettings={vi.fn()} />);
+  const editor = await screen.findByRole("textbox", {name: "code cell editor"});
+  fireEvent.change(editor, {target: {value: "print(2)"}});
+  fireEvent.click(screen.getByRole("button", {name: "Save cell"}));
+  await waitFor(() => expect(api.saveNotebookCell).toHaveBeenCalled());
+  api.readNotebook.mockResolvedValue(initial("print(2)", "hash-b"));
+  let typed = false;
+  // Runs right after the commit that removes the save button, before its effects.
+  const painted = new MutationObserver(() => {
+    if (typed || screen.queryByRole("button", {name: "Save cell"})) return;
+    typed = true;
+    fireEvent.change(editor, {target: {value: "print(2)\nmore()"}});
+  });
+  painted.observe(view.container, {childList: true, subtree: true});
+  finish(initial("print(2)", "hash-b"));
+  await waitFor(() => expect(typed).toBe(true));
+  painted.disconnect();
+  await waitFor(() => expect(screen.getByRole("button", {name: "Save cell"})).toBeEnabled());
+  expect(editor).toHaveValue("print(2)\nmore()");
+});
+
 it("keeps an unsaved cell across a switch to another notebook until it is saved", async () => {
   const user = userEvent.setup();
   api.readNotebook.mockImplementation(async (_projectId: string, path: string) => ({...initial(), path}));

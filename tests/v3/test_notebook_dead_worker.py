@@ -224,3 +224,66 @@ async def test_worker_restart_ends_a_busy_kernel_only_when_asked(monkeypatch):
     assert calls[0] == "restart now=True"
     assert calls[-1] == "ready"
     assert worker.active is None
+
+
+@pytest.mark.parametrize("own_failure", [True, False])
+async def test_worker_keeps_a_cells_own_failure_when_restarted(
+    monkeypatch, own_failure
+):
+    module = _worker_module(monkeypatch)
+    messages: asyncio.Queue = asyncio.Queue()
+    if own_failure:
+        messages.put_nowait(
+            {
+                "parent_header": {"msg_id": "message"},
+                "msg_type": "error",
+                "content": {"ename": "ValueError", "evalue": "", "traceback": []},
+            }
+        )
+    killed = asyncio.Event()
+
+    async def get_iopub_msg(timeout):
+        if messages.empty():
+            await killed.wait()
+            raise queue.Empty
+        return await messages.get()
+
+    async def restart_kernel(now):
+        # The silent cell notices its killed kernel before the restart returns.
+        killed.set()
+        await asyncio.sleep(0.01)
+
+    async def ready(timeout):
+        return None
+
+    async def is_alive():
+        return False
+
+    def client():
+        return SimpleNamespace(
+            execute=lambda *_args, **_options: "message",
+            get_iopub_msg=get_iopub_msg,
+            stop_channels=lambda: None,
+            start_channels=lambda: None,
+            wait_for_ready=ready,
+        )
+
+    frames = []
+
+    async def send(frame):
+        frames.append(frame)
+
+    worker = module.Worker()
+    worker.kernel = SimpleNamespace(
+        restart_kernel=restart_kernel, client=client, is_alive=is_alive
+    )
+    worker.client = client()
+    worker.send = send
+    await worker.handle({"op": "run", "run_id": "run", "code": "cell()"})
+    await asyncio.sleep(0.01)
+    await worker.handle({"op": "restart", "id": "1", "end_running": True})
+
+    result = next(frame for frame in frames if frame["type"] == "result")
+    assert result["status"] == ("failed" if own_failure else "interrupted")
+    errors = [frame["event"]["content"] for frame in frames if frame["type"] == "event"]
+    assert [error["ename"] for error in errors] == ["ValueError"] * own_failure
