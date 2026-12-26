@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -64,6 +65,37 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.mark.parametrize(
+    "request_line",
+    [
+        b'{"op":"spawn","job_id":"gone","argv":["/bin/true"],"cwd":"/"}\n',
+        b'{"op":"spawn","job_id":"gone","argv":[],"cwd":"/"}\n',
+        b"[]\n",
+    ],
+)
+def test_a_refused_spawn_closes_the_passed_descriptors(
+    tmp_path, monkeypatch, request_line
+):
+    runner = Runner(
+        root=tmp_path / "group",
+        client_uid=os.getuid(),
+        client_gid=os.getgid(),
+        socket_path=tmp_path / "runner.sock",
+        state=tmp_path / "state",
+    )
+    monkeypatch.setattr(runner, "authorize", lambda _connection: None)
+    client, served = socket.socketpair()
+    read_fd, write_fd = os.pipe()
+    with client, os.fdopen(read_fd, "rb") as output:
+        socket.send_fds(client, [request_line], [write_fd] * 3)
+        os.close(write_fd)
+        runner.handle(served)
+        assert b'"ok":false' in client.recv(4096)
+        # The pipe ends only when the runner holds no copy of its write end.
+        os.set_blocking(read_fd, False)
+        assert output.read() == b""
 
 
 class FakeHostRunner:

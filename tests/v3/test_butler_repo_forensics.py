@@ -279,6 +279,51 @@ async def test_restore_exact_path_commits_only_that_path(env):
     assert lines[-1]["new_commit"] == result["new_commit"]
 
 
+@pytest.mark.parametrize("staged", [False, True])
+async def test_restore_refuses_to_destroy_uncommitted_edits(env, staged):
+    repo = env["repo"]
+    target = _write(repo, "projects/a/x.txt", "good\n")
+    good = _commit(repo, "v1", target)
+    _write(repo, target, "good\nunsaved work\n")
+    if staged:
+        _git(repo, "add", target)
+    with pytest.raises(GuardrailViolation) as caught:
+        await ButlerRepoForensics().repo_restore(
+            {
+                "repo": str(repo),
+                "paths": [target],
+                "source_commit": good,
+                "message": "restore",
+            }
+        )
+    assert caught.value.rule == "uncommitted_changes" and target in str(caught.value)
+    assert (repo / target).read_text() == "good\nunsaved work\n"
+    assert _audit_lines(env["audit"])[-1]["outcome"] == "refused"
+
+
+async def test_restore_of_a_local_change_already_in_history_is_reported(env):
+    repo = env["repo"]
+    target = _write(repo, "projects/a/x.txt", "old\n")
+    _commit(repo, "v1", target)
+    good = _commit(repo, "v2", _write(repo, target, "good\n"))
+    arguments = {
+        "repo": str(repo),
+        "paths": [target],
+        "source_commit": good,
+        "message": "restore",
+    }
+    _write(repo, target, "old\n")  # v1 still holds this content
+    result = await ButlerRepoForensics().repo_restore(arguments)
+    assert result["state"] == "worktree_restored"
+    assert result["changed_files"] == [target] and result["new_commit"] is None
+    (repo / target).unlink()
+    result = await ButlerRepoForensics().repo_restore(arguments)
+    assert result["state"] == "worktree_restored"
+    assert (repo / target).read_text() == "good\n"
+    result = await ButlerRepoForensics().repo_restore(arguments)
+    assert result["state"] == "no_change" and result["changed_files"] == []
+
+
 async def test_restore_hook_rejection_leaves_staged(env):
     repo = env["repo"]
     target = "projects/a/x.txt"

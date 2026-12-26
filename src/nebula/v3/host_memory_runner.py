@@ -479,7 +479,9 @@ class Runner:
         final.update(populated=False, group_empty=True, current_bytes=0)
         return final
 
-    def spawn(self, request: dict[str, Any], fds: list[int], connection) -> None:
+    def _spawn_request(
+        self, request: dict[str, Any], fds: list[int]
+    ) -> tuple[Path, list[str], str, dict[str, str]]:
         group = self._group(request.get("job_id"))
         argv, cwd, environment = (
             request.get("argv"),
@@ -508,12 +510,26 @@ class Runner:
             raise RunnerError("invalid", "the program path cannot contain '='")
         if not group.is_dir():
             raise RunnerError("absent", "the job group does not exist")
+        return group, argv, cwd, environment
+
+    def _gate(self) -> tuple[Path, int]:
         gates = self.state / "gates"
         gates.mkdir(mode=0o700, exist_ok=True)
         gate_path = gates / uuid.uuid4().hex
         os.mkfifo(gate_path, 0o600)
         # O_RDWR never blocks on a FIFO and keeps a writer open for the stage.
         gate_write = os.open(gate_path, os.O_RDWR)
+        return gate_path, gate_write
+
+    def spawn(self, request: dict[str, Any], fds: list[int], connection) -> None:
+        try:
+            group, argv, cwd, environment = self._spawn_request(request, fds)
+            gate_path, gate_write = self._gate()
+        except BaseException:
+            # The daemon outlives every refused request; so would these.
+            for descriptor in fds:
+                os.close(descriptor)
+            raise
         try:
             process = subprocess.Popen(
                 [
@@ -757,22 +773,25 @@ class Runner:
 def _receive(connection) -> tuple[dict[str, Any], list[int]]:
     buffer = b""
     fds: list[int] = []
-    while not buffer.endswith(b"\n"):
-        data, received, _flags, _address = socket.recv_fds(connection, 65536, 8)
-        fds.extend(received)
-        if not data:
-            break
-        buffer += data
-        if len(buffer) > MAX_REQUEST_BYTES:
-            raise RunnerError("invalid", "request is too large")
     try:
-        message = json.loads(buffer)
-    except ValueError as error:
+        while not buffer.endswith(b"\n"):
+            data, received, _flags, _address = socket.recv_fds(connection, 65536, 8)
+            fds.extend(received)
+            if not data:
+                break
+            buffer += data
+            if len(buffer) > MAX_REQUEST_BYTES:
+                raise RunnerError("invalid", "request is too large")
+        try:
+            message = json.loads(buffer)
+        except ValueError as error:
+            raise RunnerError("invalid", "request is not JSON") from error
+        if not isinstance(message, dict):
+            raise RunnerError("invalid", "request must be an object")
+    except BaseException:
         for descriptor in fds:
             os.close(descriptor)
-        raise RunnerError("invalid", "request is not JSON") from error
-    if not isinstance(message, dict):
-        raise RunnerError("invalid", "request must be an object")
+        raise
     return message, fds
 
 

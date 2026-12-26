@@ -307,6 +307,26 @@ def parse_lsof_listen(text: str) -> list[dict[str, Any]]:
     return rows
 
 
+def parse_socket_table(text: str) -> list[tuple[str, int]]:
+    """Listening TCP sockets from ``ss -Hltn`` or ``netstat -an -p tcp``."""
+
+    rows = []
+    for line in text.splitlines():
+        parts = line.split()
+        # Both print receive queue, send queue, local address, peer address.
+        if len(parts) >= 5 and parts[0] == "LISTEN":
+            address = parts[3]
+        elif len(parts) >= 6 and parts[0].startswith("tcp") and parts[5] == "LISTEN":
+            address = parts[3]
+        else:
+            continue
+        # Linux writes address:port, macOS address.port.
+        port = re.search(r"[:.](\d+)$", address)
+        if port:
+            rows.append((address, int(port.group(1))))
+    return rows
+
+
 def parse_tls_chain(text: str) -> dict[str, Any]:
     chain: list[dict[str, Any]] = []
     for line in text.splitlines():
@@ -692,17 +712,51 @@ class ButlerHostProbes:
             policy, f"probe.{kind}", host, command, timeout=60, reason=reason
         )
         rows = parse_lsof_listen(result["stdout"])
-        # lsof exits 1 with no output when nothing matches.
-        ok = result["exit_code"] == 0 or (
-            result["exit_code"] == 1 and not result["stdout"].strip()
-        )
+        raw = self._raw(result)
+        others_checked = False
+        if port is None or not rows:
+            # Without root, lsof silently omits other users' sockets, so its
+            # empty answer proves nothing. The kernel's table lists them all,
+            # without their owners.
+            sockets = await self._run(
+                policy,
+                f"probe.{kind}",
+                host,
+                "if command -v ss >/dev/null 2>&1; then ss -Hltn; "
+                "else netstat -an -p tcp; fi",
+                timeout=60,
+                reason=reason,
+            )
+            others_checked = (
+                sockets["exit_code"] == 0
+                and not sockets["timed_out"]
+                and not sockets.get("stdout_truncated")
+            )
+            raw["socket_table"] = {
+                key: sockets.get(key) for key in ("exit_code", "timed_out", "stderr")
+            }
+            owned = {row["port"] for row in rows}
+            rows += [
+                {
+                    "command": None,
+                    "pid": None,
+                    "user": None,
+                    "address": address,
+                    "port": number,
+                    "state": "LISTEN",
+                }
+                for address, number in parse_socket_table(sockets["stdout"])
+                if number not in owned and port in (None, number)
+            ]
+        listening = True if rows else False if others_checked else None
         return {
             "kind": kind,
             "port": port,
-            "ok": ok,
-            "listening": bool(rows) if ok else None,
+            "ok": listening is not None,
+            "listening": listening,
+            "other_users_checked": others_checked,
             "listeners": rows,
-            "raw": self._raw(result),
+            "raw": raw,
         }
 
     async def _lease_state(
@@ -1201,7 +1255,10 @@ class ButlerHostProbes:
                         "tcp_reachable(host, target, port, timeout_seconds), "
                         "http_status(url, method HEAD|GET), tls_chain(target, port, "
                         "servername), vpn_configs(host, macOS), listening_ports(host, "
-                        "port?), lsof_port(host, port), lease_state (operator-configured "
+                        "port?), lsof_port(host, port): listening is true, false, or "
+                        "null when other users' sockets could not be checked (null "
+                        "means unknown, never 'not listening'), and a listener with a "
+                        "null pid belongs to another user; lease_state (operator-configured "
                         "command), host_health(host). kind=verify_blocker with claim_kind "
                         "(no_vpn_config, tls_intercepted, disk_full, host_unreachable, "
                         "endpoint_unreachable) runs the matching probe and returns "

@@ -3,7 +3,10 @@
 Every tool here re-reads the operator policy on each call (the kill switch),
 screens the command against the code-enforced guardrails in
 ``butler_supervisor_policy``, runs it with a timeout, and appends one durable
-audit record whether the command ran, failed or was refused. The record holds
+audit record whether the command ran, failed, was cancelled or was refused. A
+command over its time limit, or whose call is cancelled, has its process group
+killed; a child that left that group may survive, which the result and the audit
+record report as ``left_running``. The record holds
 the host, the redacted command, the exit code, the duration and SHA-256
 digests of stdout and stderr. An optional ``event_sink`` also records a Butler
 event for the project.
@@ -47,6 +50,9 @@ EventSink = Callable[[dict[str, Any]], Awaitable[None]]
 
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 1_800
+# After a kill, how long to wait for the exit status and the last output. A
+# detached child can hold the pipes open for as long as it lives.
+_KILL_GRACE_SECONDS = 2.0
 _SIGNALS = {"STOP", "CONT", "TERM", "INT", "HUP", "KILL", "USR1", "USR2"}
 _GATE_RESULT = re.compile(r"\bRESULT\s+(PASS|FAIL)\b", re.IGNORECASE)
 
@@ -239,6 +245,64 @@ def _ssh_argv(host: LabHost, command: str) -> list[str]:
     return [*argv, target, "--", command]
 
 
+class _Output(asyncio.Protocol):
+    """Collects one output pipe; what arrived stays readable at any time."""
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.closed = asyncio.Event()
+        self.write_fd = -1
+        self._transport: asyncio.BaseTransport | None = None
+
+    @classmethod
+    async def open(cls) -> "_Output":
+        output = cls()
+        read_fd, output.write_fd = os.pipe()
+        try:
+            (
+                output._transport,
+                _,
+            ) = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: output, os.fdopen(read_fd, "rb", buffering=0)
+            )
+        except BaseException:
+            output.close_write()
+            raise
+        return output
+
+    def data_received(self, data: bytes) -> None:
+        self.data += data
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.closed.set()
+
+    def close_write(self) -> None:
+        if self.write_fd >= 0:
+            os.close(self.write_fd)
+            self.write_fd = -1
+
+    def close(self) -> None:
+        self.close_write()
+        if self._transport is not None:
+            self._transport.close()
+
+
+def _kill_group(process: asyncio.subprocess.Process) -> None:
+    """Kill the session this call started for its command, and nothing else."""
+
+    try:
+        os.killpg(process.pid, signal_module.SIGKILL)
+    except ProcessLookupError:
+        # diagnostic-expected: the process group exited before the kill.
+        pass
+
+
+async def _finished(process: asyncio.subprocess.Process, *outputs: _Output) -> None:
+    await process.wait()
+    for output in outputs:
+        await output.closed.wait()
+
+
 class ButlerHostOps:
     """Audited supervisor host tools for Butler."""
 
@@ -319,42 +383,88 @@ class ButlerHostOps:
             and "TOKEN" not in key
             and "SECRET" not in key
         }
+        outcome = "completed"
+        cancelled: asyncio.CancelledError | None = None
+        process: asyncio.subprocess.Process | None = None
+        outputs: list[_Output] = []
         try:
-            process = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=cwd,
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            await self._record(
-                policy,
-                {
-                    "tool": tool,
-                    "host": host.name,
-                    "command": display,
-                    "reason": reason,
-                    "outcome": "spawn_failed",
-                    "detail": str(exc),
-                },
-            )
-            raise
-        timed_out = False
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
-        except TimeoutError:
-            # diagnostic-expected: a command over its time limit is a reported
-            # outcome; it is killed and audited as outcome "timeout".
-            timed_out = True
             try:
-                os.killpg(process.pid, signal_module.SIGKILL)
-            except ProcessLookupError:
-                # diagnostic-expected: the process group exited before the kill.
-                pass
-            stdout, stderr = await process.communicate()
+                outputs = [await _Output.open()]
+                outputs.append(await _Output.open())
+                launch = asyncio.ensure_future(
+                    asyncio.create_subprocess_exec(
+                        *argv,
+                        cwd=cwd,
+                        env=env,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=outputs[0].write_fd,
+                        stderr=outputs[1].write_fd,
+                        start_new_session=True,
+                    )
+                )
+                try:
+                    process = await asyncio.shield(launch)
+                except asyncio.CancelledError:
+                    # The command may already run: take it over to stop it.
+                    while not launch.done():
+                        try:
+                            await asyncio.wait({launch})
+                        except asyncio.CancelledError:
+                            # diagnostic-expected: the first one is raised below.
+                            continue
+                    if launch.exception() is None:
+                        process = launch.result()
+                    raise
+                finally:
+                    for output in outputs:
+                        output.close_write()
+                async with asyncio.timeout(timeout):
+                    await _finished(process, *outputs)
+            except OSError as exc:
+                # TimeoutError is an OSError: a started command over its limit
+                # is a reported outcome, killed below and audited as "timeout".
+                if process is None:
+                    await self._record(
+                        policy,
+                        {
+                            "tool": tool,
+                            "host": host.name,
+                            "command": display,
+                            "reason": reason,
+                            "outcome": "spawn_failed",
+                            "detail": str(exc),
+                        },
+                    )
+                    raise
+                outcome = "timeout"
+            except asyncio.CancelledError as exc:
+                # diagnostic-expected: raised again once the audit is written.
+                outcome, cancelled = "cancelled", exc
+            if process is not None and outcome != "completed":
+                _kill_group(process)
+                try:
+                    async with asyncio.timeout(_KILL_GRACE_SECONDS):
+                        await _finished(process, *outputs)
+                except TimeoutError:
+                    # diagnostic-expected: reported below as left_running.
+                    pass
+                except asyncio.CancelledError as exc:
+                    # diagnostic-expected: raised again once the audit is written.
+                    cancelled = cancelled or exc
+            left_running = process is not None and (
+                process.returncode is None
+                or not all(output.closed.is_set() for output in outputs)
+            )
+        finally:
+            for output in outputs:
+                output.close()
+        timed_out = outcome == "timeout"
+        exit_code = process.returncode if process is not None else None
+        stdout, stderr = (
+            [bytes(output.data) for output in outputs]
+            if len(outputs) == 2
+            else (b"", b"")
+        )
         duration = round(time.monotonic() - started, 3)
         out_text, out_cut = _truncate(policy, stdout)
         err_text, err_cut = _truncate(policy, stderr)
@@ -366,8 +476,9 @@ class ButlerHostOps:
                 "command": display,
                 "cwd": cwd,
                 "reason": reason,
-                "outcome": "timeout" if timed_out else "completed",
-                "exit_code": process.returncode,
+                "outcome": outcome,
+                "exit_code": exit_code,
+                **({"left_running": True} if left_running else {}),
                 "duration_seconds": duration,
                 "stdout_sha256": digest(stdout),
                 "stderr_sha256": digest(stderr),
@@ -375,10 +486,13 @@ class ButlerHostOps:
                 "stderr_bytes": len(stderr),
             },
         )
+        if cancelled is not None:
+            raise cancelled
         return {
             "host": host.name,
-            "exit_code": process.returncode,
+            "exit_code": exit_code,
             "timed_out": timed_out,
+            **({"left_running": True} if left_running else {}),
             "duration_seconds": duration,
             "stdout": out_text,
             "stderr": err_text,
