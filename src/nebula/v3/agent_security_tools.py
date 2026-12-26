@@ -1037,8 +1037,13 @@ class SecurityToolsRuntime:
                         except ValueError:
                             # diagnostic-expected: a page may hold a malformed link.
                             continue
-                        if target in visited or any(
-                            queued == target for queued, _ in frontier
+                        # Inline data, mail and script links are not requests,
+                        # and a URL over the request limit cannot be sent.
+                        if (
+                            not target.lower().startswith(("http://", "https://"))
+                            or len(target) > 16_384
+                            or target in visited
+                            or any(queued == target for queued, _ in frontier)
                         ):
                             continue
                         try:
