@@ -190,6 +190,7 @@ from .domain import (
     ChatContentBlock,
     ChatBackend,
     ChatMessage,
+    ChatQueue,
     ChatRole,
     ChatSchedule,
     ChatSession,
@@ -821,6 +822,10 @@ class ChatCompletionRequest(NebulaModel):
     # turn, so the lane is released before the provider is called and later
     # project work need not wait for the answer.
     _lane_turn: bool = PrivateAttr(default=False)
+    # Set for a message someone sent (the chat route and the follow-up queue),
+    # never for a turn Core starts for a goal: a spent goal limit then leaves
+    # the goal out of the turn instead of refusing the message.
+    _operator_message: bool = PrivateAttr(default=False)
     # Core-only recovery context; never accepted from the public request body.
     _butler_recovery_case_id: str | None = PrivateAttr(default=None)
     _butler_recovery_instructions: str | None = PrivateAttr(default=None)
@@ -7283,7 +7288,10 @@ class ChatService:
                 continue
             paused = await self._pause_running_session_goal(
                 goal.session_id,
-                f"The goal's latest response ended {latest.status.value} and "
+                # An operator's message at a spent limit runs without the
+                # goal; how it ended says nothing about why the goal stops.
+                goal.spent_limit_reason()
+                or f"The goal's latest response ended {latest.status.value} and "
                 "nothing is running for it. Review that response, then resume "
                 "the goal.",
                 expected_revision=goal.revision,
@@ -7362,6 +7370,13 @@ class ChatService:
 
         schedules = ChatScheduleService(self.store)
         goals = ChatGoalService(self.store)
+        for schedule in await schedules.started():
+            # The outcome is normally saved as the turn's task ends. A turn
+            # that ended before its start was recorded, or while Core was
+            # restarting, has no task left to do it.
+            turn_id = str(schedule.last_turn_id)
+            if turn_id not in self._active_provider_turns:
+                await self._record_schedule_outcome(schedule.id, turn_id)
         for schedule in await schedules.due():
             try:
                 await self._fire_schedule(schedule, schedules, goals)
@@ -7429,6 +7444,35 @@ class ChatService:
                 )
             )
             return
+        if await self._follow_up_waiting(schedule.session_id):
+            # The operator's message is the next turn; the occurrence stays
+            # due and fires on the first pass after it.
+            return
+        settled = await self.runtime_switcher.settle(schedule.session_id)
+        if settled is None:
+            session = await self.store.get(ChatSession, schedule.session_id)
+            pending = session.metadata.get("pending_runtime_switch")
+            if isinstance(pending, dict):
+                await schedules.skip(
+                    schedule,
+                    "The conversation's model switch needs review; scheduled "
+                    "work waits for it."
+                    if pending.get("status") == "needs_review"
+                    else "The conversation is waiting to switch models; "
+                    "scheduled work waits for it.",
+                )
+            # Otherwise another writer won; the next pass reads it again.
+            return
+        # The switch may have moved the conversation to another provider or
+        # model, which the occurrence follows, or to a harness.
+        reconciled = await schedules.reconcile(schedule)
+        if reconciled is None or not reconciled.enabled:
+            return
+        schedule = reconciled
+        reason = await schedules.revalidate(schedule)
+        if reason:
+            await schedules.skip(schedule, reason)
+            return
         # An occurrence runs with the tools, MCP servers, SSH hosts, hooks,
         # reasoning effort and subagents the operator last chose, exactly as a
         # manual send would.
@@ -7495,6 +7539,17 @@ class ChatService:
                 )
             )
 
+    async def _follow_up_waiting(self, session_id: str) -> bool:
+        """Whether a saved follow-up owns the conversation's next turn."""
+
+        try:
+            queue = await self.store.get(ChatQueue, "chat-queue-" + session_id)
+        except NotFoundError:  # diagnostic-expected: no follow-up queue exists yet
+            return False
+        return not queue.paused and any(
+            item["status"] in {"queued", "claiming", "sending"} for item in queue.items
+        )
+
     async def _record_schedule_outcome(self, schedule_id: str, turn_id: str) -> None:
         """Record how a dispatched scheduled occurrence settled."""
 
@@ -7502,6 +7557,10 @@ class ChatService:
 
         try:
             turn = await self.store.get(ChatTurn, turn_id)
+            if turn.status.value in _UNFINISHED_TURN_STATUSES and self._turn_is_pending(
+                turn
+            ):
+                return
             (
                 await ChatScheduleService(self.store).record_outcome(
                     schedule_id, turn_id=turn_id, status=turn.status.value
@@ -8223,6 +8282,25 @@ class ChatService:
         )
 
     async def prepare_async(self, request: ChatCompletionRequest) -> PreparedChat:
+        """Prepare a turn; an operator's message outlives its goal's limits.
+
+        A message sent while the goal's limit is spent, or too small for this
+        request, runs as an ordinary turn that is not charged to the goal. The
+        goal pauses when nothing of it runs any more.
+        """
+
+        if not request._operator_message or not request.goal_id:
+            return await self._prepare(request)
+        with self.store.database.read_only():
+            goal = await self.store.get(ChatGoal, request.goal_id)
+        if goal.session_id != request.session_id or goal.spent_limit_reason() is None:
+            try:
+                return await self._prepare(request)
+            except GoalBudgetConfigurationError:  # diagnostic-expected: the rest of the goal's limit cannot fit this message; it runs without the goal
+                pass
+        return await self._prepare(request.model_copy(update={"goal_id": None}))
+
+    async def _prepare(self, request: ChatCompletionRequest) -> PreparedChat:
         started_at = utc_now()
         # This runs while a chat start holds its project's work lane. Its plain
         # reads skip the runtime writer key so they do not queue behind the
@@ -8392,19 +8470,9 @@ class ChatService:
                 raise ChatConfigurationError("goal must be running before dispatch")
             now = utc_now()
             elapsed = goal.active_elapsed_seconds(now)
-            exhausted_reason: str | None = None
-            if goal.step_budget is not None and goal.current_step >= goal.step_budget:
-                exhausted_reason = "Goal step budget is exhausted."
-            elif (
-                goal.token_budget is not None
-                and goal.usage.total_tokens >= goal.token_budget
-            ):
-                exhausted_reason = "Goal token budget is exhausted."
-            elif (
-                goal.time_budget_seconds is not None
-                and elapsed >= goal.time_budget_seconds
-            ):
-                exhausted_reason = "Goal active-time budget is exhausted."
+            exhausted_reason = goal.spent_limit_reason(now)
+            if exhausted_reason is not None and request._operator_message:
+                raise GoalBudgetConfigurationError(exhausted_reason.lower())
             if exhausted_reason is not None:
                 paused = await self.store.update(
                     ChatGoal,
@@ -9537,7 +9605,7 @@ class ChatService:
                     model_request = apply_tools_context(model_request, tool_manifest)
             if goal is not None:
                 model_request = await self._fit_goal_request_budget(
-                    goal.id, model_request
+                    goal.id, model_request, pause=not request._operator_message
                 )
             self._ensure_request_capacity(profile, model_request, calibration)
         except BaseException:  # diagnostic-expected: re-raised below
@@ -13696,12 +13764,13 @@ class ChatService:
         return retry
 
     async def _fit_goal_request_budget(
-        self, goal_id: str, request: ModelRequest
+        self, goal_id: str, request: ModelRequest, *, pause: bool = True
     ) -> ModelRequest:
         """Reserve estimated input and bounded output inside remaining goal tokens.
 
         The goal's subagents debit it while this turn runs, so the pause is
         planned on the newest saved goal, as a charge is (``_charge_goal``).
+        Without ``pause`` a request that does not fit leaves the goal as it is.
         """
 
         estimated_input: int | None = None
@@ -13719,6 +13788,8 @@ class ChatService:
                 goal.token_budget - goal.usage.total_tokens - estimated_input
             )
             if available_output >= 1:
+                return None
+            if not pause:
                 return None
             paused = True
             paused_at = utc_now()
@@ -13744,6 +13815,10 @@ class ChatService:
             )
         if goal.token_budget is None:
             return request
+        if available_output < 1:
+            raise GoalBudgetConfigurationError(
+                "goal token budget cannot fit the next provider request"
+            )
         requested_output = request.max_output_tokens or available_output
         return request.model_copy(
             update={"max_output_tokens": min(requested_output, available_output)}
@@ -19223,6 +19298,13 @@ class ChatService:
                 None,
             )
         )
+        if boundary is None and through_latest:
+            raise ChatHistoryConflict(
+                "Butler has not answered in this thread yet; start the side chat "
+                "after its first reply"
+                if butler_side_chat
+                else "this conversation has no message to branch from yet"
+            )
         if boundary is None:
             raise ChatHistoryConflict(
                 "fork message does not belong to the selected conversation"

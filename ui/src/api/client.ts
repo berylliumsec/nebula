@@ -3956,6 +3956,7 @@ function mapChatGoal(value: Record<string, any>): ChatGoal {
       totalTokens: Number(value.usage?.total_tokens ?? 0),
     },
     usageUnknown: value.metadata?.usage_unknown === true,
+    usageEstimated: value.metadata?.usage_estimated === true,
     linkedTurnIds: Array.isArray(value.linked_turn_ids) ? value.linked_turn_ids.map(String) : [],
     blockedReason: typeof value.blocked_reason === "string" ? value.blocked_reason : undefined,
     operatorBlockReason: mapOperatorBlockReason(value),

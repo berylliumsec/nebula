@@ -1690,3 +1690,43 @@ async def test_a_follow_up_that_never_reaches_the_database_goes_to_review(
 
     assert queue.paused and queue.items[0]["status"] == "needs_review"
     assert len(attempts) == MAX_UNDISPATCHED_RETRIES + 1
+
+
+async def _dispatch_attempts(service, monkeypatch, fail):
+    attempts = []
+
+    async def prepare(*args, **kwargs):
+        attempts.append(1)
+        fail()
+
+    monkeypatch.setattr(service.chat, "prepare_async", prepare)
+    queue = await _until_settled(service)
+    assert queue.paused and queue.items[0]["status"] == "needs_review"
+    return len(attempts)
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError, TimeoutError])
+async def test_a_failure_outside_the_database_is_reviewed_at_once(
+    tmp_path, monkeypatch, error
+):
+    store, service, request = await setup_queue(tmp_path)
+    await enqueue(service, request)
+
+    def fail():
+        raise error("harness executable is missing")
+
+    assert await _dispatch_attempts(service, monkeypatch, fail) == 1
+
+
+async def test_a_socket_error_inside_the_database_driver_is_still_an_outage(
+    tmp_path, monkeypatch
+):
+    store, service, request = await setup_queue(tmp_path)
+    await enqueue(service, request)
+    driver = {"__name__": "psycopg.connection_async"}
+    exec("def connect():\n    raise ConnectionRefusedError('refused')", driver)
+
+    assert (
+        await _dispatch_attempts(service, monkeypatch, driver["connect"])
+        == MAX_UNDISPATCHED_RETRIES + 1
+    )

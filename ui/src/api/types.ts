@@ -2135,6 +2135,8 @@ export interface ChatGoal {
   childrenStarted: number;
   usage: ChatUsage;
   usageUnknown?: boolean;
+  /** Part of the usage is an estimate: a turn stopped before the harness reported it. */
+  usageEstimated?: boolean;
   linkedTurnIds: Identifier[];
   blockedReason?: string;
   operatorBlockReason?: OperatorBlockReason;

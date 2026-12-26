@@ -20,6 +20,7 @@ from nebula.v3.chat_schedules import (
     ScheduleWrite,
 )
 from nebula.v3.domain import (
+    ChatQueue,
     ChatSchedule,
     ChatSession,
     ChatTurn,
@@ -628,6 +629,150 @@ async def test_a_scheduled_occurrence_streams_to_the_viewer_the_page_attaches(
             await ChatScheduleService(store).get("session")
         ).last_status == "complete"
         assert (await store.get(ChatTurn, turn_id)).status == ChatTurnStatus.COMPLETE
+
+
+async def _due_goal(tmp_path):
+    store = NebulaStore(tmp_path / "schedules.db")
+    await store.create(Engagement(id="project", name="Project"))
+    await _scheduled_session(store)
+    await _running_goal(store, step_budget=1)
+    provider = FakeProvider("provider", local=True)
+    return store, ChatService(store, provider_factory=lambda _: provider)
+
+
+async def test_a_schedule_waits_for_a_model_switch_that_needs_review(tmp_path):
+    store, chat = await _due_goal(tmp_path)
+    session = await store.get(ChatSession, "session")
+    await store.update(
+        ChatSession,
+        session.id,
+        {
+            "metadata": {
+                **session.metadata,
+                "pending_runtime_switch": {"status": "needs_review", "binding": {}},
+            }
+        },
+        expected_revision=session.revision,
+    )
+
+    await _fire_and_settle(chat)
+
+    assert await store.list_entities(ChatTurn, engagement_id="project") == []
+    latest = await ChatScheduleService(store).get("session")
+    assert latest.last_status == "skipped"
+    assert "switch needs review" in latest.skip_reason
+
+
+async def test_a_schedule_follows_a_switch_applied_just_before_it_runs(
+    tmp_path, monkeypatch
+):
+    store, chat = await _due_goal(tmp_path)
+
+    async def settle(session_id, *, explicit=False):
+        session = await store.get(ChatSession, session_id)
+        if session.model == "model-b":
+            return session
+        return await store.update(
+            ChatSession,
+            session.id,
+            {"model": "model-b"},
+            expected_revision=session.revision,
+        )
+
+    requested = []
+
+    async def prepare(request):
+        requested.append(request.model)
+        raise RuntimeError("the model is all this test reads")
+
+    monkeypatch.setattr(chat.runtime_switcher, "settle", settle)
+    monkeypatch.setattr(chat, "prepare_async", prepare)
+
+    await _fire_and_settle(chat)
+
+    assert requested == ["model-b"]
+    assert (await ChatScheduleService(store).get("session")).model == "model-b"
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_a_waiting_follow_up_goes_before_a_scheduled_run(tmp_path, paused):
+    store, chat = await _due_goal(tmp_path)
+    await store.create(
+        ChatQueue(
+            id="chat-queue-session",
+            engagement_id="project",
+            session_id="session",
+            paused=paused,
+            items=[{"id": "follow-up", "status": "queued"}],
+        )
+    )
+
+    await _fire_and_settle(chat)
+
+    latest = await ChatScheduleService(store).get("session")
+    turns = await store.list_entities(ChatTurn, engagement_id="project")
+    if paused:
+        # Nothing sends a paused queue's messages; the schedule does not wait.
+        assert len(turns) == 1
+    else:
+        assert turns == [] and latest.last_status is None
+        assert latest.next_run_at <= utc_now()
+
+
+async def test_an_edit_does_not_lose_a_scheduled_runs_outcome(tmp_path, monkeypatch):
+    store, chat = await _due_goal(tmp_path)
+    schedules = ChatScheduleService(store)
+    schedule = await schedules.get("session")
+    await schedules.record_run(schedule, turn_id="turn", status="started")
+    get, edited = store.get, []
+
+    async def racing(model, entity_id, *args, **kwargs):
+        found = await get(model, entity_id, *args, **kwargs)
+        if model is ChatSchedule and not edited:
+            edited.append(1)
+            await store.update(
+                ChatSchedule,
+                entity_id,
+                {"enabled": False},
+                expected_revision=found.revision,
+            )
+        return found
+
+    monkeypatch.setattr(store, "get", racing)
+    await schedules.record_outcome(schedule.id, turn_id="turn", status="complete")
+
+    latest = await schedules.get("session")
+    assert latest.last_status == "complete" and latest.enabled is False
+
+
+async def test_a_run_whose_end_nothing_recorded_is_settled_later(tmp_path):
+    """It ended before its start was saved, or while Core was restarting."""
+    store, chat = await _due_goal(tmp_path)
+    schedules = ChatScheduleService(store)
+    turn = await store.create(
+        ChatTurn(
+            engagement_id="project",
+            session_id="session",
+            provider_profile_id="provider",
+            model="model-a",
+            status=ChatTurnStatus.ROUTING,
+        )
+    )
+    await schedules.record_run(
+        await schedules.get("session"), turn_id=turn.id, status="started"
+    )
+
+    await chat.fire_due_schedules()
+    assert (await schedules.get("session")).last_status == "started"
+    await store.update(
+        ChatTurn,
+        turn.id,
+        {"status": ChatTurnStatus.FAILED},
+        expected_revision=turn.revision,
+    )
+    await chat.fire_due_schedules()
+
+    assert (await schedules.get("session")).last_status == "failed"
 
 
 pytestmark = pytest.mark.anyio

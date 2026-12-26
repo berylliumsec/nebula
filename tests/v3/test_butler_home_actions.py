@@ -309,3 +309,25 @@ async def test_gateway_sends_focus_changes_to_the_target(core, outcome):
             {"operation": "nebula.settings.change", "arguments": {}}, change=True
         )
     assert refused.value.reason == "home_change_unavailable"
+
+
+async def test_a_request_resent_while_its_first_send_still_runs_finds_its_command(
+    core, monkeypatch
+):
+    """The two sends stamp different expiries on one Butler request."""
+    handler = core.rpc.handlers[BUTLER_SUBMIT_ACTION]
+    submit, first = core.coordination.submit, []
+
+    async def overtaken(**kwargs):
+        if not first:
+            first.append(None)
+            first[0] = await handler(_submit(core.home))
+            kwargs["payload"] = {
+                **kwargs["payload"],
+                "expires_at_ms": kwargs["payload"]["expires_at_ms"] + 1,
+            }
+        return await submit(**kwargs)
+
+    monkeypatch.setattr(core.coordination, "submit", overtaken)
+
+    assert await handler(_submit(core.home)) == first[0]

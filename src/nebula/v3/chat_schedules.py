@@ -263,6 +263,15 @@ class ChatScheduleService:
             allow_cloud_knowledge=snapshot.get("cloud_knowledge_confirmed") is True,
         )
 
+    async def started(self) -> list[ChatSchedule]:
+        """Schedules whose latest occurrence has no recorded outcome yet."""
+
+        return [
+            item
+            async for item in self.store.iter_readable_entities(ChatSchedule)
+            if item.last_status == "started" and item.last_turn_id
+        ]
+
     async def due(self) -> list[ChatSchedule]:
         # Read every scheduler tick: an unreadable schedule is skipped and
         # recorded instead of stopping every other schedule from firing.
@@ -316,22 +325,24 @@ class ChatScheduleService:
         outcome of an older turn is not written over it.
         """
 
+        def plan(latest: ChatSchedule) -> dict[str, Any] | None:
+            if latest.last_turn_id != turn_id or latest.last_status == status:
+                return None
+            changes: dict[str, Any] = {"last_status": status}
+            if status == "failed":
+                changes["skip_reason"] = (
+                    "Scheduled occurrence failed; it was not retried overlapping."
+                )
+            return changes
+
         try:
-            schedule = await self.store.get(ChatSchedule, schedule_id)
+            # An operator edit can save the schedule at the same moment.
+            schedule = await revise_latest(self.store, ChatSchedule, schedule_id, plan)
         except (
             NotFoundError
         ):  # diagnostic-expected: the schedule was removed while its occurrence ran
             return None
-        if schedule.last_turn_id != turn_id:
-            return None
-        changes: dict[str, Any] = {"last_status": status}
-        if status == "failed":
-            changes["skip_reason"] = (
-                "Scheduled occurrence failed; it was not retried overlapping."
-            )
-        return await self.store.update(
-            ChatSchedule, schedule.id, changes, expected_revision=schedule.revision
-        )
+        return schedule if schedule.last_turn_id == turn_id else None
 
     async def reconcile(self, schedule: ChatSchedule) -> ChatSchedule | None:
         """Retire a schedule whose conversation is gone; pause one whose provider is.

@@ -237,6 +237,26 @@ def register_butler_actions(rpc, runtime_id: str, coordination) -> None:
                 raise ValueError("Butler's scheduled check cannot send this change")
         return lease
 
+    async def already_sent(session, request):
+        existing = await session.scalar(
+            select(RuntimeCommandRow).where(
+                RuntimeCommandRow.actor_id == BUTLER_ACTOR,
+                RuntimeCommandRow.idempotency_key == request.idempotency_key,
+            )
+        )
+        if existing is None:
+            return None
+        if (
+            existing.project_id != request.target_project
+            or existing.name != BUTLER_ACTION_COMMAND
+            or (existing.payload or {}).get("action") != request.action.action
+            or (existing.payload or {}).get("arguments") != request.action.arguments
+        ):
+            raise CoordinationConflict(
+                "This Butler request was already sent with other details"
+            )
+        return {"command_id": existing.id}
+
     async def submit(payload):
         try:
             request = ButlerSubmitRequest.model_validate(payload)
@@ -252,25 +272,10 @@ def register_butler_actions(rpc, runtime_id: str, coordination) -> None:
                 # A resend (lost response, retried tool call) finds the first
                 # command. Its expiry was stamped then, so re-submitting would
                 # change the payload and be refused as a different request.
-                existing = await session.scalar(
-                    select(RuntimeCommandRow).where(
-                        RuntimeCommandRow.actor_id == BUTLER_ACTOR,
-                        RuntimeCommandRow.idempotency_key == request.idempotency_key,
-                    )
-                )
+                sent = await already_sent(session, request)
                 now_ms = await coordination._clock_ms(session)
-            if existing is not None:
-                if (
-                    existing.project_id != request.target_project
-                    or existing.name != BUTLER_ACTION_COMMAND
-                    or (existing.payload or {}).get("action") != request.action.action
-                    or (existing.payload or {}).get("arguments")
-                    != request.action.arguments
-                ):
-                    raise CoordinationConflict(
-                        "This Butler request was already sent with other details"
-                    )
-                return {"command_id": existing.id}
+            if sent is not None:
+                return sent
             command = ButlerActionCommand(
                 **request.action.model_dump(), expires_at_ms=now_ms + ACTION_TTL_MS
             )
@@ -285,15 +290,24 @@ def register_butler_actions(rpc, runtime_id: str, coordination) -> None:
                         "yet; it will after its next update."
                     )
 
-            receipt = await coordination.submit(
-                project_id=request.target_project,
-                actor_id=BUTLER_ACTOR,
-                idempotency_key=request.idempotency_key,
-                name=BUTLER_ACTION_COMMAND,
-                payload=command.model_dump(mode="json"),
-                lane="control",
-                admit=admit,
-            )
+            try:
+                receipt = await coordination.submit(
+                    project_id=request.target_project,
+                    actor_id=BUTLER_ACTOR,
+                    idempotency_key=request.idempotency_key,
+                    name=BUTLER_ACTION_COMMAND,
+                    payload=command.model_dump(mode="json"),
+                    lane="control",
+                    admit=admit,
+                )
+            except CoordinationConflict:
+                # diagnostic-expected: the first send of this request, still
+                # running when it was resent, saved its command meanwhile.
+                async with coordination.database.session() as session:
+                    sent = await already_sent(session, request)
+                if sent is None:
+                    raise
+                return sent
             return {"command_id": receipt.command_id}
         except CoordinationConflict as refusal:
             # diagnostic-expected: a typed refusal (retiring, draining, older worker) reaches Butler as its answer.
