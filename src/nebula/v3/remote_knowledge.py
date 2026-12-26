@@ -11,17 +11,52 @@ import threading
 from typing import Any
 from uuid import uuid4
 
-from .diagnostics import create_diagnostic_task
+import httpx
+
+from .diagnostics import create_diagnostic_task, record_diagnostic
 from .execution_scope import current_execution_lease
+from .index_calls import question_ends
 from .knowledge_index import (
     IndexedKnowledgeChunk,
     KnowledgeIndexError,
     KnowledgeIndexStatus,
+    KnowledgeIndexUnconfirmed,
 )
 from .runtime_coordination import LeaseLost
-from .runtime_ipc import RuntimeIpcError
+from .runtime_ipc import RuntimeIpcError, RuntimeIpcUndispatched
 from .runtime_vault import RuntimeVault
-from .shared_knowledge_rpc import INDEX_CONTENT_BYTES, INDEX_OPERATION, input_purpose
+from .shared_knowledge_rpc import (
+    INDEX_CONTENT_BYTES,
+    INDEX_OPERATION,
+    INDEX_QUERY_CHARACTERS,
+    input_purpose,
+)
+
+CALL_SECONDS = 30.0
+# A source write takes as long as its document needs, and hosts of every
+# release finish a write they accepted before they end its connection, so the
+# end of the connection, not a clock, says the write is over. A host that dies
+# ends it too.
+WRITE_TIMEOUT = httpx.Timeout(CALL_SECONDS, read=None)
+# Failures that prove the host never started the call.
+_NOT_SENT = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    RuntimeIpcUndispatched,
+)
+
+
+def _searches(queries) -> list[str]:
+    """Queries the host accepts: an over-long one becomes its two ends."""
+
+    return list(
+        dict.fromkeys(
+            part
+            for query in queries
+            for part in question_ends(query, INDEX_QUERY_CHARACTERS)
+        )
+    )
 
 
 class _RemoteReranker:
@@ -33,7 +68,22 @@ class _RemoteReranker:
         return bool((self.index._metadata.get("reranker") or {}).get("ready"))
 
     def ensure_started(self):
-        self.index._background("prepare_reranker")
+        try:
+            self.index._background("prepare_reranker")
+        except KnowledgeIndexError as error:
+            # Like the local model, a preparation that cannot start never
+            # fails the search that asked for it.
+            record_diagnostic(
+                "warning",
+                "knowledge",
+                "knowledge.remote.reranker_unavailable",
+                "The host could not be asked to prepare the relevance model; "
+                "the retrieval ranking is used unchanged.",
+                outcome="fallback",
+                stage="knowledge-rerank",
+                retryable=True,
+                exception=error,
+            )
 
     def score(self, pairs):
         return self.index._call("rerank", {"pairs": list(pairs)})
@@ -70,13 +120,14 @@ class RemoteKnowledgeIndex:
     def reranker(self):
         return self._reranker if self._metadata.get("reranker") is not None else None
 
-    async def _rpc(self, action, arguments, lease=None):
+    async def _rpc(self, action, arguments, lease=None, timeout=CALL_SECONDS):
         lease = lease or current_execution_lease()
         if lease is None:
             raise LeaseLost("Shared indexing requires exact project ownership")
         result = await self.client.call(
             INDEX_OPERATION,
             {"lease": asdict(lease), "action": action, "arguments": arguments},
+            timeout=timeout,
         )
         if not isinstance(result, dict) or type(result.get("ok")) is not bool:
             raise KnowledgeIndexError("Invalid shared index result")
@@ -104,13 +155,22 @@ class RemoteKnowledgeIndex:
             "Synchronous shared index calls require the index worker thread"
         )
 
-    def _call(self, action, arguments):
+    def _call(self, action, arguments, *, write=False):
+        """Run one host operation from an index worker thread.
+
+        ``write`` waits for the host to finish, and tells a write that never
+        started from one whose result was lost.
+        """
+
         self._require_thread()
         lease = current_execution_lease()
         if lease is None:
             raise LeaseLost("Shared indexing requires exact project ownership")
         future = asyncio.run_coroutine_threadsafe(
-            self._rpc(action, arguments, lease), self.loop
+            self._rpc(
+                action, arguments, lease, WRITE_TIMEOUT if write else CALL_SECONDS
+            ),
+            self.loop,
         )
         with self._pending_lock:
             self._pending.add(future)
@@ -123,8 +183,17 @@ class RemoteKnowledgeIndex:
 
         future.add_done_callback(completed)
         try:
-            return future.result(timeout=35)
-        except RuntimeIpcError as error:
+            return future.result(timeout=None if write else CALL_SECONDS + 5)
+        except _NOT_SENT as error:
+            raise KnowledgeIndexError(
+                "The shared index is unavailable; saved source data remains intact"
+            ) from error
+        except (RuntimeIpcError, httpx.HTTPError) as error:
+            if write:
+                raise KnowledgeIndexUnconfirmed(
+                    "The host ended this index write without confirming it; "
+                    "read its saved source before retrying"
+                ) from error
             raise KnowledgeIndexError(
                 "The shared index is unavailable; saved source data remains intact"
             ) from error
@@ -177,7 +246,11 @@ class RemoteKnowledgeIndex:
                 "Index input exceeds its protected 32 MiB storage bound"
             ) from error
         try:
-            self._call("bulk", {"kind": kind, "nonce": nonce, "reference": reference})
+            self._call(
+                "bulk",
+                {"kind": kind, "nonce": nonce, "reference": reference},
+                write=kind != "tools",
+            )
         finally:
             self.vault.discard(reference, purpose=purpose)
 
@@ -193,13 +266,17 @@ class RemoteKnowledgeIndex:
         )
 
     def delete_source(self, source_id):
-        if not self._call("delete", {"kind": "engagement", "source_id": source_id}):
+        if not self._call(
+            "delete", {"kind": "engagement", "source_id": source_id}, write=True
+        ):
             raise KnowledgeIndexError(
                 "Legacy index cleanup is deferred; deleted SQL sources stay excluded from retrieval"
             )
 
     def delete_library_item(self, item_id):
-        if not self._call("delete", {"kind": "library", "source_id": item_id}):
+        if not self._call(
+            "delete", {"kind": "library", "source_id": item_id}, write=True
+        ):
             raise KnowledgeIndexError(
                 "Legacy index cleanup is deferred; deleted SQL items stay excluded from retrieval"
             )
@@ -212,7 +289,7 @@ class RemoteKnowledgeIndex:
             IndexedKnowledgeChunk(**row)
             for row in self._call(
                 "query",
-                {"kind": "engagement", "queries": list(queries), "limit": limit},
+                {"kind": "engagement", "queries": _searches(queries), "limit": limit},
             )
         ]
 
@@ -220,7 +297,8 @@ class RemoteKnowledgeIndex:
         return [
             IndexedKnowledgeChunk(**row)
             for row in self._call(
-                "query", {"kind": "library", "queries": list(queries), "limit": limit}
+                "query",
+                {"kind": "library", "queries": _searches(queries), "limit": limit},
             )
         ]
 
@@ -234,13 +312,18 @@ class RemoteKnowledgeIndex:
         self._bulk("tools", dict(documents))
 
     def rank_tools(self, query, fingerprints, *, limit):
-        return [
-            tuple(item)
-            for item in self._call(
+        best: dict[str, float] = {}
+        for search in _searches([query]):
+            for key, score in self._call(
                 "rank_tools",
-                {"query": query, "fingerprints": list(fingerprints), "limit": limit},
-            )
-        ]
+                {
+                    "query": search,
+                    "fingerprints": list(fingerprints),
+                    "limit": limit,
+                },
+            ):
+                best[key] = max(score, best.get(key, score))
+        return sorted(best.items(), key=lambda item: -item[1])[:limit]
 
     async def close(self):
         with self._pending_lock:

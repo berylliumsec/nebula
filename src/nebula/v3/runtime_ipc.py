@@ -301,7 +301,7 @@ class RuntimeRpcClient:
         payload: dict,
         *,
         request_id: str | None = None,
-        timeout: float = 30,
+        timeout: float | httpx.Timeout = 30,
     ) -> Any:
         identity = request_id or str(uuid4())
         body = _encode(

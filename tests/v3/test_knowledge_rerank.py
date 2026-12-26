@@ -87,6 +87,18 @@ def test_the_best_chunk_is_kept_unless_confidently_unrelated():
     assert relevant_candidates("q", candidates, rejected) == []
 
 
+def test_a_question_after_a_long_paste_is_scored_too():
+    paste = "2026-12-25 INFO worker heartbeat ok\n" * 60
+    asked = "Which port does the harbor service listen on?"
+
+    def scorer(pairs):
+        return [3.0 if asked in question else -9.0 for question, _ in pairs]
+
+    assert relevant_candidates(
+        paste + asked, [RerankCandidate("The harbor service listens on 7443.")], scorer
+    ) == [(0, 3.0)]
+
+
 def test_further_chunks_need_the_strict_line_or_a_near_tie_with_the_best():
     candidates = [
         RerankCandidate("strong"),

@@ -26,7 +26,8 @@ from .storage import _row_to_entity
 INDEX_OPERATION = "host.knowledge/v1"
 INDEX_CONTENT_BYTES = 32 * 1024**2
 _KEY = Annotated[str, Field(min_length=1, max_length=200)]
-_QUERY = Annotated[str, Field(min_length=1, max_length=4000)]
+INDEX_QUERY_CHARACTERS = 4000
+_QUERY = Annotated[str, Field(min_length=1, max_length=INDEX_QUERY_CHARACTERS)]
 
 
 def input_purpose(lease, nonce):
