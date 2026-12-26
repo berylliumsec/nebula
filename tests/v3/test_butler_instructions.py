@@ -135,7 +135,8 @@ async def test_one_global_check_wakes_idle_projects_and_persists_across_restart(
     events = await store.replay_operation_events(project_stream_id(anchor))
     assert [event.event_type for event in events] == ["butler.global_periodic_check"]
     assert (await recovery.capture_events(anchor, worker_id)) == 1
-    case = (await store.find_entities(ButlerRecoveryCase, {}, engagement_id=anchor))[0]
+    case = await recovery._claim_case(anchor, worker_id)
+    assert case is not None
     assert case.signal == "butler.global_periodic_check"
     agent = ButlerRecoveryAgent(
         store,
@@ -181,7 +182,7 @@ async def test_one_global_check_wakes_idle_projects_and_persists_across_restart(
             ButlerRecoveryCase,
             case.id,
             {"status": "cancelled", "finished_at": utc_now()},
-            expected_revision=case.revision,
+            expected_revision=(await store.get(ButlerRecoveryCase, case.id)).revision,
         )
     )
     assert await restarted.fire_global_periodic_check(anchor, worker_id)
@@ -538,9 +539,8 @@ async def test_global_check_uses_saved_butler_harness_effort(tmp_path):
     recovery = ButlerRecoveryService(store, instructions_root=tmp_path)
     assert await recovery.fire_global_periodic_check(project.id, worker_id)
     assert (await recovery.capture_events(project.id, worker_id)) == 1
-    case = (
-        await store.find_entities(ButlerRecoveryCase, {}, engagement_id=project.id)
-    )[0]
+    case = await recovery._claim_case(project.id, worker_id)
+    assert case is not None
 
     # A final reply leaves the check goal running until goal.complete is saved.
     class Runtime:
@@ -747,9 +747,8 @@ async def test_global_check_retries_once_on_another_account_after_a_usage_limit(
     recovery = ButlerRecoveryService(store, instructions_root=tmp_path)
     assert await recovery.fire_global_periodic_check(project.id, worker_id)
     assert (await recovery.capture_events(project.id, worker_id)) == 1
-    case = (
-        await store.find_entities(ButlerRecoveryCase, {}, engagement_id=project.id)
-    )[0]
+    case = await recovery._claim_case(project.id, worker_id)
+    assert case is not None
     starts: list[tuple[str, str | None]] = []
     failure = {
         "error": "Claude turn failed: You've hit your weekly limit",

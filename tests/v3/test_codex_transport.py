@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
@@ -274,9 +275,10 @@ async def test_codex_endpoint_connections_accept_frames_over_one_mib(
                 json.dumps({"id": message["id"], "result": {"blob": blob}})
             )
 
-    async def scenario() -> None:
+    async def scenario(socket_directory: str) -> None:
         if transport == HarnessTransport.UNIX:
-            socket_path = tmp_path / "codex.sock"
+            # A Unix socket path holds about 107 bytes; tmp_path can be longer.
+            socket_path = Path(socket_directory) / "codex.sock"
             server = await websockets.unix_serve(
                 handler, str(socket_path), max_size=None
             )
@@ -306,7 +308,8 @@ async def test_codex_endpoint_connections_accept_frames_over_one_mib(
             server.close()
             await server.wait_closed()
 
-    (await scenario())
+    with tempfile.TemporaryDirectory(prefix="nebula-codex-") as directory:
+        await scenario(directory)
 
 
 async def test_codex_resume_does_not_ask_for_the_thread_history(tmp_path):

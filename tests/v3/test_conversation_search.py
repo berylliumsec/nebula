@@ -417,6 +417,19 @@ async def test_compacted_turn_retrieves_the_relevant_paragraph_of_a_long_message
     assert len(long_parts[0]["content"]) < len(long_text) // 10
 
 
+def _only_ranked_excerpts(monkeypatch) -> None:
+    """Leave out the source sentences that fill the rest of the excerpt budget.
+
+    They are chosen for words the working memory lacks, not for the request
+    (test_chat_context_assembly covers them), and would hide which passages
+    the ranking itself found.
+    """
+
+    monkeypatch.setattr(
+        chat_module, "unrepresented_excerpts", lambda *_args, **_kwargs: []
+    )
+
+
 async def test_a_bare_confirmation_retrieves_through_the_recent_operator_request(
     tmp_path, monkeypatch
 ):
@@ -454,6 +467,7 @@ async def test_a_bare_confirmation_retrieves_through_the_recent_operator_request
     (await store.create_many(messages))
     provider = FakeProvider(profile.id, local=True)
     monkeypatch.setattr(chat_module, "provider_from_profile", lambda _: provider)
+    _only_ranked_excerpts(monkeypatch)
 
     prepared = await ChatService(store).prepare(
         ChatCompletionRequest(
@@ -648,6 +662,7 @@ async def test_semantic_ranking_uses_only_an_already_ready_local_model(
     )
     provider = FakeProvider(profile.id, local=True)
     monkeypatch.setattr(chat_module, "provider_from_profile", lambda _: provider)
+    _only_ranked_excerpts(monkeypatch)
     request = ChatCompletionRequest(
         session_id=session.id,
         provider_id=profile.id,

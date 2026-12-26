@@ -1145,6 +1145,13 @@ class ButlerRecoveryAgent:
             )
         )
 
+    async def _local_only(self, project_id: str) -> bool:
+        project = await self.store.get(Engagement, project_id)
+        return bool(
+            project.scope_policy_id
+            and (await self.store.get(ScopePolicy, project.scope_policy_id)).local_only
+        )
+
     async def _packet(
         self, case: ButlerRecoveryCase, *, runtime_local: bool = False
     ) -> str:
@@ -1247,6 +1254,10 @@ class ButlerRecoveryAgent:
                 for goal_id in prior.recovery_goal_ids:
                     goal = await self.store.find_entity(ChatGoal, "id", goal_id)
                     if goal is None:
+                        continue
+                    if not runtime_local and await self._local_only(goal.engagement_id):
+                        # A local account's earlier check opened this goal; a
+                        # cloud account must not read its report.
                         continue
                     reports.append(
                         {

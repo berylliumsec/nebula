@@ -318,7 +318,7 @@ class ButlerImprovementService:
         profile = await self.store.get(
             McpServerProfile, destination.mcp_profile_id or ""
         )
-        if not profile.enabled or profile.hold or (
+        if not profile.enabled or (
             profile.transport == McpTransport.STDIO and not profile.trusted_stdio
         ):
             raise ValueError("Issue MCP server is no longer enabled and trusted")
