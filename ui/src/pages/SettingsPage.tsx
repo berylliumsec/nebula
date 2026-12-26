@@ -1044,7 +1044,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         {openAdvancedGroup === "models-settings" && settingsSection === "advanced-settings" && providers.some((provider) => provider.providerType === "openrouter") && <div className="runtime-usage-grid" aria-label="OpenRouter account credits">{providers.filter((provider) => provider.providerType === "openrouter").map((provider) => <OpenRouterCreditsPanel key={provider.id} api={api} providerId={provider.id} providerName={provider.name} disabled={previewMode} onConfigure={() => openProviderEdit(provider)} />)}</div>}
       </section>
       <section className="settings-section" id="native-skill-settings" data-guide="shared-skills">
-        <div className="section-heading"><div><h2>Shared skills</h2><p>Provider-neutral `.agents/skills` catalogs</p></div><ShowMeHow guide="project-skills" /></div>
+        <div className="section-heading"><div><h2>Shared skills</h2><p>Folders in <code>.agents/skills</code>, for every provider</p></div><ShowMeHow guide="project-skills" /></div>
         <div className="settings-skill-catalog" role="region" aria-label="Shared skill catalogs" aria-busy={skillCatalogLoading} tabIndex={0}>
           {skillCatalogLoading && <p className="setup-footnote">Reading skill catalogs…</p>}
           {skillCatalogError && <DiagnosticErrorNotice error={skillCatalogError} fallback="Skill catalog could not be loaded." />}

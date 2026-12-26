@@ -6,6 +6,14 @@ import type { ChatCompletionRequest } from "../api/types";
 import { isProjectRuntimeUnavailable } from "../api/projectRuntime";
 import { useProjectRuntimeRecovery } from "../hooks/useProjectRuntime";
 
+/** What went wrong, as a sentence. The browser's own words for a lost connection ("Failed to fetch") say nothing useful. */
+function queueProblem(error: unknown, what: string): string {
+  if (error instanceof TypeError) return `${what} because Core did not answer.`;
+  const said = error instanceof Error ? error.message.trim() : "";
+  if (!said) return `${what}.`;
+  return /[.!?…]$/.test(said) ? said : `${said}.`;
+}
+
 export interface QueueItem {
   id: string; key: string; status: string; detail?: string; turn_id?: string;
   /** Core drops the request of a settled (complete or cancelled) follow-up. */
@@ -94,7 +102,7 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string, read
           // diagnostic-expected: the client recorded this read; the queue backs off and reads again when the runtime answers.
           if (isProjectRuntimeUnavailable(e)) { setRuntimeWait(value => value || 1); return "idle"; }
           void logCaughtDiagnostic("interface.assistant_chat.operation_failed", "An assistant chat operation failed.", e, "assistant_chat");
-          setReadError(e instanceof Error ? e.message : "Queue could not be read. Reload to retry.");
+          setReadError(queueProblem(e, "The queue could not be read"));
           return "active";
         }
       },
@@ -117,7 +125,7 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string, read
       return true;
     } catch (e) { void logCaughtDiagnostic("interface.assistant_chat.operation_failed", "An assistant chat operation failed.", e, "assistant_chat");
       // Another chat may be open by now; the change is not its own.
-      if (activePath.current === path) setError(`${e instanceof Error ? e.message : "Queue change failed"}. Reload the queue and reapply your edit; your draft is retained.`);
+      if (activePath.current === path) setError(`${queueProblem(e, "The queue was not changed")} Reload the queue and reapply your edit; your draft is retained.`);
       return false;
     } finally {locked.current = false; setBusy(false);}
   };
@@ -136,5 +144,5 @@ export function useChatQueue(api: ApiClient | undefined, sessionId: string, read
     }
     // diagnostic-expected: the client recorded this read; the shared reconnecting notice explains the wait.
     if (isProjectRuntimeUnavailable(e)) { setRuntimeWait(value => value || 1); return; }
-    void logCaughtDiagnostic("interface.assistant_chat.operation_failed", "An assistant chat operation failed.", e, "assistant_chat");setError(e instanceof Error ? e.message : "Queue reload failed");}}};
+    void logCaughtDiagnostic("interface.assistant_chat.operation_failed", "An assistant chat operation failed.", e, "assistant_chat");setError(queueProblem(e, "The queue could not be read"));}}};
 }

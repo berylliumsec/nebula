@@ -1,4 +1,5 @@
 .root { min-width: 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.root[data-titled] { border-top: 0; }
 .root :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .toggle { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 44px; padding: 4px 0; border: 0; background: transparent; color: var(--text); text-align: left; font: inherit; cursor: pointer; }
 .toggle span { flex: 1; font-weight: 600; font-size: .86rem; }
@@ -15,12 +16,15 @@
 .note, .count { margin: 8px 0; color: var(--muted); font-size: .8rem; line-height: 1.4; }
 .error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; color: var(--danger, var(--text)); font-size: .8rem; }
 .list { display: grid; gap: 6px; list-style: none; margin: 6px 0 0; padding: 0; }
-.row { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-hover); }
-.row summary { min-height: 44px; padding: 9px 10px; cursor: pointer; }
-.row summary::marker { color: var(--muted); }
+.row { min-width: 0; border: 1px solid var(--border-soft); border-radius: 10px; background: var(--surface); }
+.row summary { position: relative; min-height: 44px; padding: 10px 36px 10px 12px; border-radius: inherit; list-style: none; cursor: pointer; }
+.row summary:hover { background: var(--surface-hover); }
+.row summary::-webkit-details-marker { display: none; }
+.rowChevron { position: absolute; top: 12px; right: 12px; color: var(--muted); }
+.row details[open] > summary .rowChevron { transform: rotate(180deg); }
 .preview { display: block; white-space: pre-wrap; font-size: .83rem; line-height: 1.4; }
 .row small { display: block; margin-top: 4px; color: var(--muted); font-size: .74rem; }
-.rowBody { border-top: 1px solid var(--border); padding: 8px 10px; }
+.rowBody { border-top: 1px solid var(--border-soft); padding: 10px 12px; }
 .fullContent { margin: 0 0 8px; white-space: pre-wrap; font-size: .82rem; line-height: 1.45; }
 .source { margin: 0 0 8px; color: var(--muted); font-size: .75rem; }
 .source code { overflow-wrap: anywhere; }
@@ -29,4 +33,3 @@
 .editForm label { font-size: .8rem; }
 .editForm textarea { width: 100%; min-width: 0; box-sizing: border-box; resize: vertical; border: 1px solid var(--border); border-radius: 9px; padding: 8px; background: var(--surface); color: var(--text); font: inherit; font-size: .82rem; }
 .deleteConfirm p { margin: 0 0 7px; font-size: .82rem; }
-@media (max-width: 430px) { .search { flex-wrap: wrap; } .search input { flex-basis: 100%; } .search button { width: 100%; } }

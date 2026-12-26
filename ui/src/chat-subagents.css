@@ -100,6 +100,8 @@
 
 @media (max-width: 760px), (pointer: coarse) {
   .chat-subagent-rail .icon-button { width: 44px; min-height: 44px; }
+  /* The composer is the frame; inside its round corners these rows need none. */
+  .chat-composer-context > .chat-subagent-rail { margin: 0 6px 0 8px; padding: 0 0 0 10px; border: 0; border-radius: 0; }
   .chat-subagent-approval-actions .button, .chat-subagent-card-actions .button,
   .chat-subagent-stop-all, .chat-subagent-result-actions .button { min-height: 44px; }
 }

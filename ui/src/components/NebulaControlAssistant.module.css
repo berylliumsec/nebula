@@ -23,9 +23,11 @@
 .emptyConversation { padding: 20px 4px 16px; }
 .emptyConversation strong { font-size: 1rem; }
 .emptyConversation p { max-width: 32ch; margin: 6px 0 0; color: var(--muted); font-size: .86rem; }
-.ownSettings { border-bottom: 1px solid var(--border); padding: 2px 0 14px; margin-bottom: 12px; }
+/* The list below draws the line between them. */
+.ownSettings { padding: 2px 0; margin-bottom: 16px; }
 .settingsHeading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .settingsHeading span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .8rem; }
+.settingsHeading[data-embedded]:not(:has(> span:not(:empty))) { display: none; }
 .ownSettings form { display: grid; gap: 10px; }
 .ownSettings label { display: grid; gap: 4px; min-width: 0; }
 .ownSettings select { box-sizing: border-box; width: 100%; min-height: 44px; }
@@ -202,7 +204,7 @@
 /* Butler's settings use the app's control styling wherever they are shown. */
 .ownSettings .subagentToggle { display: flex; }
 .ownSettings select,
-.voiceSettings select { padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--canvas); color: var(--text); font: inherit; }
+.voiceSettings select { appearance: none; padding: 0 32px 0 12px; border: 1px solid var(--border); border-radius: var(--radius-control); background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%237f898e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") right 12px center no-repeat var(--canvas); text-overflow: ellipsis; color: var(--text); font: inherit; }
 .embeddedPanel .body { max-width: 680px; padding-left: 0; }
 /* A project thread on a phone has no surrounding pane padding, so the lent chat keeps its own gutter. */
 @media (max-width: 760px) { .embeddedPanel[data-embed-view="chat"] .body { padding-left: 16px; padding-right: 16px; } }

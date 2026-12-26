@@ -409,7 +409,7 @@ it("collects goals from several projects into one question, removes one, and cle
   expect(JSON.parse(sessionStorage.getItem("nebula.butler.askAbout.v1") ?? "[]").map((item: { sessionId: string }) => item.sessionId)).toEqual(["Install driver", "Fuzz parser"]);
 
   await user.click(within(tray).getByRole("button", { name: "Remove Install driver from the question" }));
-  expect(screen.getByText("New thread in")).toBeVisible();
+  expect(screen.queryByText(/Starts 2 threads/)).toBeNull();
   expect(within(screen.getByRole("group", { name: "Goals in your question" })).getByText("About")).toBeVisible();
 
   await user.click(screen.getByRole("button", { name: "Added to question" }));

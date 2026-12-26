@@ -557,7 +557,8 @@ export function logCaughtDiagnostic(
       value: localErrorId,
     });
     if (!/\bReference:\s*(?:err|req)_/i.test(error.message)) {
-      error.message = `${error.message} Reference: ${localErrorId}.`;
+      const sentence = error.message.trim();
+      error.message = `${/[.!?…]$/.test(sentence) ? sentence : `${sentence}.`} Reference: ${localErrorId}.`;
     }
   }
   const reference = typeof classified?.errorId === "string"

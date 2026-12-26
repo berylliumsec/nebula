@@ -109,6 +109,10 @@
   }
 }
 
+/* A heading's actions sit together at its end instead of spreading across the row. */
+#provider-settings > .section-heading { gap: 8px; }
+#provider-settings > .section-heading > div { margin-right: auto; }
+
 /* Provider setup must remain reachable on a phone, on its own page and inside
    the Settings lens. Its heading and three actions cannot fit on one row. */
 @media (max-width: 760px) {
@@ -120,4 +124,6 @@
     flex-basis: 100%;
     min-width: 0;
   }
+  /* The first action's text starts under the heading. */
+  #provider-settings > .section-heading > div + .button { margin-left: -13px; }
 }

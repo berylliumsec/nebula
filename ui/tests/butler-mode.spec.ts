@@ -280,6 +280,16 @@ async function openSelectionActions(page: Page): Promise<void> {
   if (await more.isVisible() && await more.getAttribute("aria-expanded") === "false") await more.click();
 }
 
+/** The model stub decides when chats wait here; other work on this computer must not queue them. */
+async function ignoreHostLoad(api: APIRequestContext): Promise<void> {
+  const pressureResponse = await api.get("host-pressure");
+  expect(pressureResponse.ok(), await pressureResponse.text()).toBe(true);
+  const pressure = await pressureResponse.json() as {host_id: string; revision: number; saved_thresholds: Record<string, number>};
+  const ungated = await coreMutation(api, "put", "host-pressure", {host_id: pressure.host_id, expected_revision: pressure.revision,
+    thresholds: Object.fromEntries(Object.keys(pressure.saved_thresholds).map(name => [name, 1]))});
+  expect(ungated.ok(), await ungated.text()).toBe(true);
+}
+
 async function startThread(page: Page, prompt: string): Promise<void> {
   await showThreads(page);
   const rail = page.getByRole("navigation", {name: "Butler threads"});
@@ -333,13 +343,7 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
         const butler = await coreMutation(api, "post", "chat/control-assistant/session", {engagement_id: projectId, backend: "provider", provider_id: model.id, model: "security-model"});
         expect(butler.ok(), await butler.text()).toBe(true);
       }
-      // The model stub decides when chats wait here; other work on this computer must not queue them.
-      const pressureResponse = await api.get("host-pressure");
-      expect(pressureResponse.ok(), await pressureResponse.text()).toBe(true);
-      const pressure = await pressureResponse.json() as {host_id: string; revision: number; saved_thresholds: Record<string, number>};
-      const ungated = await coreMutation(api, "put", "host-pressure", {host_id: pressure.host_id, expected_revision: pressure.revision,
-        thresholds: Object.fromEntries(Object.keys(pressure.saved_thresholds).map(name => [name, 1]))});
-      expect(ungated.ok(), await ungated.text()).toBe(true);
+      await ignoreHostLoad(api);
       // The board lists goal chats only. In the other project: a goal chat
       // that keeps working until released, a goal Butler proposed (Idle), a
       // cancelled goal (Completed), and a plain chat without a goal.
@@ -2076,6 +2080,7 @@ test("Butler phone layout keeps the board, threads and an unsent question in rea
     const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
     try {
       await waitForCoreApi(api, 90_000);
+      await ignoreHostLoad(api);
       const create = async <T,>(route: string, data: object): Promise<T> => {
         const response = await coreMutation(api, "post", route, data);
         expect(response.ok(), await response.text()).toBe(true);
