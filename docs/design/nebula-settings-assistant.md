@@ -965,6 +965,16 @@ made that many tool calls since its round started or it last used
 events and monitors watching `quiet_subagent` (or stalls) wake Butler, which
 has the goal ask the subagent for what it has and restart the rest on deep.
 Nothing is stopped, paused or slowed.
+A stage row can also open as a goal of its own (`handoff`, off by default):
+work ready for that stage leaves the goal that found it and continues in a new
+goal on the row's models and subagents, once a fresh reviewer confirms the
+row's entry condition (`entry_check`). `completion_criteria` are the new
+goal's defaults. Subagents take efforts up to `xhigh`; Core refuses `max`
+for them. In the section it is
+"Open a goal of its own for work at this stage" with "A reviewer must confirm"
+and "Done when"; Save waits for the condition. Through the API, save the row
+with `handoff`, or `handoff: null` to turn it off. It needs Butler supervisor powers and, like
+the rest of the row, applies at Butler's next check-in without a restart.
 Interactive Butler can discover `butler-goal-models`, read
 `GET /api/v1/butler/goal-models`, and save rows with the current revision in
 the `PUT` body; Core readback confirms the saved rows. `{{nebula.goal_models}}`

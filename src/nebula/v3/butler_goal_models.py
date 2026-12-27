@@ -89,6 +89,18 @@ SUBAGENT_TIER_GUIDANCE = (
 )
 
 
+STAGE_HANDOFF_GUIDANCE = (
+    "A stage that opens as a goal of its own: when a goal's Work item is ready "
+    "for that stage, do not move the item there or let the goal continue it. "
+    "Call nebula.supervisor.hand_off_stage with the item and its evidence. "
+    "Core has a fresh reviewer check the stage's entry condition, then opens "
+    "one goal for the item on the stage's models and moves the item to it; the "
+    "first goal keeps its other work. If the first goal's model refuses the "
+    "work before the condition is shown, pass unproven_reason: the new goal "
+    "opens without the check and must show the condition first."
+)
+
+
 class GoalModelsUpdate(BaseModel):
     default: GoalModelRow | None = None
     stages: list[GoalModelRow] = Field(default_factory=list, max_length=64)
@@ -184,9 +196,18 @@ def _route_main(runtime: GoalModelRuntime) -> dict[str, Any]:
     }
 
 
-def _route_subagents(runtime: GoalModelRuntime) -> dict[str, Any]:
+def _route_subagents(
+    runtime: GoalModelRuntime, *, chosen: bool = True
+) -> dict[str, Any]:
+    """``chosen`` is false when subagents only follow the main runtime.
+
+    A harness main agent's effort is then not forced on its subagents.
+    """
+
     harness = runtime.backend == "harness"
-    effort = runtime.effort if not harness and runtime.effort in _PROVIDER_EFFORTS else None
+    effort = runtime.effort if runtime.effort in _PROVIDER_EFFORTS else None
+    if harness and not chosen:
+        effort = None
     return {
         "provider_id": None if harness else runtime.profile_id,
         "harness_profile_id": runtime.profile_id if harness else None,
@@ -195,6 +216,32 @@ def _route_subagents(runtime: GoalModelRuntime) -> dict[str, Any]:
         # The setting picks where subagents run, never whether a goal has them.
         "only_if_allowed": True,
     }
+
+
+def subagents_on(row: GoalModelRow, runtime: GoalModelRuntime) -> GoalModelRuntime:
+    """The bulk runtime of a goal of ``row`` that runs on ``runtime``.
+
+    A row that lists several models may list one model once per account. Bulk
+    subagents on that same model then follow the goal's account, so they do
+    not stay behind on an account that has run out.
+    """
+
+    bulk = row.subagents
+    if bulk is None:
+        return runtime
+    if (
+        row.alternatives
+        and bulk.backend == runtime.backend == "harness"
+        and bulk.model == runtime.model
+    ):
+        return bulk.model_copy(update={"profile_id": runtime.profile_id})
+    return bulk
+
+
+def bulk_for(row: GoalModelRow, runtime: GoalModelRuntime) -> dict[str, Any]:
+    return _route_subagents(
+        subagents_on(row, runtime), chosen=row.subagents is not None
+    )
 
 
 def policy_from_rows(
@@ -220,7 +267,7 @@ def policy_from_rows(
                     "name": fallback,
                     "stages": [],
                     "main": _route_main(row.fallback),
-                    "subagents": _route_subagents(row.fallback),
+                    "subagents": _route_subagents(row.fallback, chosen=False),
                     "deep_subagents": deep,
                 }
             )
@@ -230,7 +277,7 @@ def policy_from_rows(
                 "name": route_name,
                 "stages": stages,
                 "main": _route_main(runtime),
-                "subagents": _route_subagents(row.subagents or runtime),
+                "subagents": bulk_for(row, runtime),
                 "deep_subagents": deep,
             }
             if fallback is not None and runtime.backend == "harness":
@@ -262,6 +309,23 @@ def policy_from_rows(
             "adopt": True,
             "strict": True,
         }
+    )
+
+
+async def applied_stage_row(store: NebulaStore, label: str) -> GoalModelRow | None:
+    """The applied Goal models row for a Work stage label."""
+
+    models = await read_goal_models(store)
+    if models is None:
+        return None
+    wanted = " ".join(label.split()).casefold()
+    return next(
+        (
+            row
+            for row in _rows(models.applied)[1]
+            if " ".join(row.stage.split()).casefold() == wanted
+        ),
+        None,
     )
 
 
@@ -361,6 +425,20 @@ async def validate_rows(
             runtime = getattr(row, part)
             if runtime is not None:
                 await _validate_runtime(store, runtime, f"{name} {part}")
+                if (
+                    part in {"subagents", "deep_subagents"}
+                    and runtime.effort
+                    and runtime.effort not in _PROVIDER_EFFORTS
+                ):
+                    raise GoalModelsError(
+                        f"{name} {part}: subagents cannot run at "
+                        f"{runtime.effort!r} effort; choose one of "
+                        + ", ".join(_PROVIDER_EFFORTS)
+                    )
+        if row.handoff is not None and (name == "Any stage" or row.main is None):
+            raise GoalModelsError(
+                f"{name}: a goal of its own needs a stage row with a main runtime"
+            )
         if row.alternatives and row.main is None:
             raise GoalModelsError(f"{name}: choose a first model before adding more")
         listed = {_runtime_key(row.main)} if row.main is not None else set()
@@ -434,6 +512,11 @@ def render_rows(
         )
         if row.fallback is not None and row.main.backend == "harness":
             text += f"; when rate-limited {describe_runtime(row.fallback, names)}"
+        if row.handoff is not None:
+            text += (
+                "; opens as a goal of its own once a reviewer confirms: "
+                + " ".join(row.handoff.entry_check.split())
+            )
         return text
 
     lines = ["## Goal models (from Nebula settings)"]
@@ -454,6 +537,8 @@ def render_rows(
         "runtime: leave it out of quota and credit moves. Pin, unpin (route "
         "auto) or change a pinned goal only when the operator asks."
     )
+    if any(row.handoff is not None for row in stages):
+        lines.append(STAGE_HANDOFF_GUIDANCE)
     lines.append(SUBAGENT_TIER_GUIDANCE)
     return "\n".join(lines)
 

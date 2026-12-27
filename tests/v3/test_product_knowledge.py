@@ -126,6 +126,16 @@ def test_product_help_finds_subagent_tiers_and_the_bulk_check_in(monkeypatch):
     assert "bulk check-in" in text
 
 
+def test_product_help_finds_a_stage_that_opens_its_own_goal(monkeypatch):
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    matches = search_product_knowledge(
+        "Make work at a stage open as a goal of its own after a reviewer confirms the entry condition"
+    )
+    text = "\n".join(str(item["text"]) for item in matches).lower()
+    assert "entry_check" in text
+    assert "goal of its own" in text
+
+
 def test_product_help_finds_goal_runtime_lock(monkeypatch):
     monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
     matches = search_product_knowledge(

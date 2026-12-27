@@ -11,6 +11,7 @@ import {
   type GoalModelRow,
   type GoalModelRuntime,
   type GoalModelsGoal,
+  type GoalStageHandoff,
 } from "../api/butlerGoalModels";
 import { REASONING_EFFORTS, type HarnessProfile, type ProviderHealth } from "../api/types";
 import { providerPickableModels } from "../api/providerRuntime";
@@ -51,9 +52,21 @@ function rowsFrom(data: ButlerGoalModels): Rows {
   return { default: { stage: "", ...(data.default ?? {}) }, stages };
 }
 
+/** What Core stores: no blank lines, and nothing until the condition is written. */
+function cleanHandoff(handoff?: GoalStageHandoff | null): GoalStageHandoff | undefined {
+  const check = handoff?.entry_check.trim();
+  if (!check) return undefined;
+  return { entry_check: check, completion_criteria: (handoff?.completion_criteria ?? []).map((line) => line.trim()).filter(Boolean) };
+}
+
+function missesCheck(row: DraftRow): boolean {
+  return Boolean(row.main && row.handoff && !row.handoff.entry_check.trim());
+}
+
 function payload(rows: Rows, order: string[]): { default: GoalModelRow | null; stages: GoalModelRow[] } {
   const clean = (row: DraftRow): GoalModelRow => {
     const alternatives = row.main ? (row.alternatives ?? []).filter((item): item is GoalModelRuntime => Boolean(item)) : [];
+    const handoff = row.main ? cleanHandoff(row.handoff) : undefined;
     return {
       stage: row.stage,
       main: row.main ?? null,
@@ -61,6 +74,7 @@ function payload(rows: Rows, order: string[]): { default: GoalModelRow | null; s
       subagents: row.main ? row.subagents ?? null : null,
       deep_subagents: row.main ? row.deep_subagents ?? null : null,
       fallback: hasHarness(row) ? row.fallback ?? null : null,
+      ...(handoff ? { handoff } : {}),
     };
   };
   return {
@@ -114,7 +128,7 @@ export function unavailable(runtime: GoalModelRuntime | null | undefined, harnes
   return undefined;
 }
 
-export function RuntimePicker({ id, label, value, empty, harnesses, providers, disabled, modelOnly = false, allowCyberAccess = false, onChange }: {
+export function RuntimePicker({ id, label, value, empty, harnesses, providers, disabled, modelOnly = false, allowCyberAccess = false, forSubagents = false, onChange }: {
   id: string;
   label: string;
   value?: GoalModelRuntime | null;
@@ -125,6 +139,8 @@ export function RuntimePicker({ id, label, value, empty, harnesses, providers, d
   /** Pick a model without effort; independent reviewers may still choose cyber access. */
   modelOnly?: boolean;
   allowCyberAccess?: boolean;
+  /** Offer only the efforts Core can run subagents at. */
+  forSubagents?: boolean;
   onChange: (runtime: GoalModelRuntime | null) => void;
 }) {
   const groups = useMemo(() => {
@@ -142,7 +158,8 @@ export function RuntimePicker({ id, label, value, empty, harnesses, providers, d
   }, [harnesses, providers]);
   const current = value ? encode(value) : "";
   const listed = groups.some((group) => group.items.some((item) => item.choices.some((choice) => choice.value === current)));
-  const efforts = modelOnly ? [] : effortsFor(harnesses, value);
+  const runs = (effort: string) => !forSubagents || (REASONING_EFFORTS as string[]).includes(effort);
+  const efforts = modelOnly ? [] : effortsFor(harnesses, value).filter(runs);
   const programs = modelOnly && !allowCyberAccess ? [] : harnessOption(harnesses, value)?.cyberAccessPrograms ?? [];
   const warning = unavailable(value, harnesses, providers);
   const pick = (encoded: string) => {
@@ -150,7 +167,8 @@ export function RuntimePicker({ id, label, value, empty, harnesses, providers, d
     const [backend, profileId, ...model] = encoded.split("|");
     const runtime: GoalModelRuntime = { backend: backend as GoalModelRuntime["backend"], profile_id: profileId, model: model.join("|") };
     const option = harnessOption(harnesses, runtime);
-    if (!modelOnly) runtime.effort = backend === "harness" ? option?.defaultReasoningEffort ?? null : value?.backend === "provider" ? value.effort ?? null : null;
+    const preset = option?.defaultReasoningEffort;
+    if (!modelOnly) runtime.effort = backend === "harness" ? preset && runs(preset) ? preset : null : value?.backend === "provider" ? value.effort ?? null : null;
     onChange(runtime);
   };
   return <div className={styles.picker}>
@@ -163,6 +181,7 @@ export function RuntimePicker({ id, label, value, empty, harnesses, providers, d
     </select>
     {value && efforts.length > 0 && <select aria-label={`${label} effort`} value={value.effort ?? ""} disabled={disabled} onChange={(event) => onChange({ ...value, effort: event.target.value || null })}>
       <option value="">Default effort</option>
+      {value.effort && !efforts.includes(value.effort) && <option value={value.effort}>{value.effort} (unavailable)</option>}
       {efforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
     </select>}
     {value && programs.length > 0 && <select aria-label={`${label} cyber access`} value={value.cyber_access_program ?? ""} disabled={disabled} onChange={(event) => onChange({ ...value, cyber_access_program: (event.target.value || null) as CyberAccessProgram | null })}>
@@ -193,9 +212,11 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
   const [pinning, setPinning] = useState<string>();
   const [checkIn, setCheckIn] = useState<string>(String(CHECK_IN_DEFAULT));
 
+  const untickedRef = useRef<Record<string, GoalStageHandoff>>({});
   const editsRef = useRef<{ base?: ButlerGoalModels; edited: boolean }>({ edited: false });
 
   const adopt = useCallback((next: ButlerGoalModels) => {
+    untickedRef.current = {};
     setBase(next);
     setRows(rowsFrom(next));
     setCheckIn(String(next.bulk_check_in_tool_calls ?? CHECK_IN_DEFAULT));
@@ -247,7 +268,8 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
   const dirty = checkInChanged || rowsChanged;
   // Edits that cannot be saved yet: a model slot without a model, or a check-in that is not a number.
   const unfinished = Boolean(base) && (checkInValue === undefined || [rows.default, ...Object.values(rows.stages)].some((row) => row.alternatives?.includes(null)));
-  const edited = dirty || unfinished;
+  const missingCheck = Boolean(base) && Object.values(rows.stages).some(missesCheck);
+  const edited = dirty || unfinished || missingCheck;
   editsRef.current = { base, edited };
   const changedElsewhere = Boolean(base && data) && !sameSetting(base!, data!);
   const editable = Boolean(api) && !previewMode && !loading && !saving && Boolean(data);
@@ -273,6 +295,14 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     if (runtime === undefined) list.splice(index, 1); else list[index] = runtime;
     return { ...row, alternatives: list };
   });
+
+  const setHandoff = (label: string, handoff: GoalStageHandoff | null) => change(label, (row) => ({ ...row, handoff }));
+  // Ticking again brings back what was there, so an accidental untick loses nothing.
+  const toggleHandoff = (label: string, on: boolean) => {
+    const current = rows.stages[key(label)]?.handoff;
+    if (!on && current) untickedRef.current[key(label)] = current;
+    setHandoff(label, on ? untickedRef.current[key(label)] ?? { entry_check: "", completion_criteria: [] } : null);
+  };
 
   const save = async () => {
     if (!api || !base) return;
@@ -346,11 +376,11 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         {inherits ? <span className={styles.muted}>Use Any stage</span> : <div className={styles.tiers}>
           <div className={styles.tier}>
             <span className={styles.tierLabel} title="Sweeps, command runs, log and index pulls, mechanical edits">Bulk</span>
-            <RuntimePicker id={`${idBase}-subagents`} label={`${name} bulk subagents`} value={row?.subagents} empty="Same as main agent" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} onChange={(runtime) => update(label, "subagents", runtime)} />
+            <RuntimePicker id={`${idBase}-subagents`} label={`${name} bulk subagents`} value={row?.subagents} empty="Same as main agent" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} forSubagents onChange={(runtime) => update(label, "subagents", runtime)} />
           </div>
           <div className={styles.tier}>
             <span className={styles.tierLabel} title="Proofs, root-causing, exploit reasoning, reviews">Deep</span>
-            <RuntimePicker id={`${idBase}-deep-subagents`} label={`${name} deep subagents`} value={row?.deep_subagents} empty="Same as Bulk" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} onChange={(runtime) => update(label, "deep_subagents", runtime)} />
+            <RuntimePicker id={`${idBase}-deep-subagents`} label={`${name} deep subagents`} value={row?.deep_subagents} empty="Same as Bulk" harnesses={harnesses} providers={providers} disabled={!editable || !row?.main} forSubagents onChange={(runtime) => update(label, "deep_subagents", runtime)} />
           </div>
         </div>}
       </div>
@@ -358,6 +388,25 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         <span className={styles.cellLabel}>If rate-limited</span>
         {inherits ? <span className={styles.muted}>Use Any stage</span> : !hasHarness(row) ? <span className={styles.muted}>{row?.main ? "Harness only" : "None"}</span> : <RuntimePicker id={`${idBase}-fallback`} label={`${name} when rate-limited`} value={row?.fallback} empty="None" harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "fallback", runtime)} />}
       </div>
+      {label !== null && row?.main && <div role="cell" className={styles.cell}>
+        <span className={styles.cellLabel}>Own goal</span>
+        <label className={styles.toggle}>
+          <input type="checkbox" checked={Boolean(row.handoff)} disabled={!editable} onChange={(event) => toggleHandoff(label, event.target.checked)} aria-label={`Open a goal of its own for work at ${name}`} />
+          <span>Open a goal of its own for work at this stage</span>
+        </label>
+        {row.handoff && <div className={styles.handoff}>
+          <label htmlFor={`${idBase}-entry-check`}>
+            <span>A reviewer must confirm</span>
+            <textarea id={`${idBase}-entry-check`} aria-label={`${name}: a reviewer must confirm`} rows={3} maxLength={4000} required value={row.handoff.entry_check} disabled={!editable} aria-invalid={missesCheck(row)} aria-describedby={`${idBase}-entry-check-hint`} onChange={(event) => setHandoff(label, { ...row.handoff!, entry_check: event.target.value })} />
+            <small id={`${idBase}-entry-check-hint`} className={missesCheck(row) ? styles.warning : undefined}>{missesCheck(row) ? "Write what must be true before the goal opens." : "A fresh reviewer checks this before the goal opens."}</small>
+          </label>
+          <label htmlFor={`${idBase}-done-when`}>
+            <span>Done when · one per line</span>
+            <textarea id={`${idBase}-done-when`} aria-label={`${name}: done when, one per line`} rows={3} value={(row.handoff.completion_criteria ?? []).join("\n")} disabled={!editable} aria-describedby={`${idBase}-done-when-hint`} onChange={(event) => setHandoff(label, { ...row.handoff!, completion_criteria: event.target.value.split("\n") })} />
+            <small id={`${idBase}-done-when-hint`}>Used unless Butler gives the goal its own.</small>
+          </label>
+        </div>}
+      </div>}
     </div>;
   };
 
@@ -372,7 +421,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
       </div>
       <div className={styles.actions}>
         <button type="button" className="icon-button subtle" disabled={!(edited || changedElsewhere) || saving} onClick={() => data && adopt(data)} aria-label="Discard goal model changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>
-        <button type="button" className="button primary" disabled={!dirty || !editable} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</button>
+        <button type="button" className="button primary" disabled={!dirty || missingCheck || !editable} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</button>
       </div>
     </div>
     {error && <p className="form-error" role="alert">{error}</p>}
@@ -389,7 +438,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
       </p>
       <div className={styles.table} role="table" aria-label="Goal models by Work stage">
         <div className={`${styles.row} ${styles.goalRow} ${styles.header}`} role="row">
-          <span role="columnheader">Stage</span><span role="columnheader">Models · first is preferred</span><span role="columnheader">Subagents · bulk and deep</span><span role="columnheader">If rate-limited</span>
+          <span role="columnheader">Stage</span><span role="columnheader">Models · first is preferred</span><span role="columnheader">Subagents · bulk and deep</span><span role="columnheader">If rate-limited</span><span role="columnheader">Own goal</span>
         </div>
         {renderRow(null)}
         {order.map((label) => renderRow(label))}

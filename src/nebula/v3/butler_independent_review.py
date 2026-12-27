@@ -128,6 +128,7 @@ from .tools import (
 
 
 REVIEW_KEY = "independent_review"
+STAGE_HANDOFFS_KEY = "stage_handoffs"
 REVIEW_HISTORY_KEY = "independent_reviews"
 REVIEW_HISTORY_LIMIT = 20
 APPROVING_VERDICTS = frozenset({"ACCEPT", "ACCEPT_WITH_RESIDUALS"})
@@ -348,12 +349,7 @@ REVIEWER_INSTRUCTIONS = (
     "decides your verdict. Never claim you ran "
     "anything. Return one JSON object matching the schema.\n\nCEILING POLICY:\n"
 )
-# A full-access reviewer verifies on the host instead of judging bytes alone.
-FULL_ACCESS_REVIEWER_INSTRUCTIONS = REVIEWER_INSTRUCTIONS.replace(
-    "using only the evidence file contents provided",
-    "using the evidence files and what you verify yourself",
-).replace(
-    "Never claim you ran anything.",
+FULL_ACCESS_RULES = (
     "You have Butler's access to the Core host: an unrestricted shell, the "
     "goal project's workspace as your working directory, and plain SSH to "
     "the lab hosts. Verify every decisive claim yourself: run the cited "
@@ -362,7 +358,15 @@ FULL_ACCESS_REVIEWER_INSTRUCTIONS = REVIEWER_INSTRUCTIONS.replace(
     "change anything: no edits outside a scratch directory, no commits, "
     "pushes, merges, deploys, restarts, and no goal, Work or Core changes. "
     "In each must_do and in the summary, say what you ran and what it "
-    "showed; claim only what you ran.",
+    "showed; claim only what you ran."
+)
+# A full-access reviewer verifies on the host instead of judging bytes alone.
+FULL_ACCESS_REVIEWER_INSTRUCTIONS = REVIEWER_INSTRUCTIONS.replace(
+    "using only the evidence file contents provided",
+    "using the evidence files and what you verify yourself",
+).replace(
+    "Never claim you ran anything.",
+    FULL_ACCESS_RULES,
 )
 
 
@@ -709,7 +713,13 @@ def is_recorded_verdict(goal: ChatGoal, text: str) -> bool:
     """
 
     record = goal.metadata.get(REVIEW_KEY)
-    return isinstance(record, dict) and text.strip() == verdict_note(record).strip()
+    if isinstance(record, dict) and text.strip() == verdict_note(record).strip():
+        return True
+    # A stage handoff's outcome, kept by Core the same way (butler_stage_handoff).
+    return any(
+        isinstance(entry, dict) and entry.get("note") == text.strip()
+        for entry in goal.metadata.get(STAGE_HANDOFFS_KEY) or []
+    )
 
 
 class ButlerIndependentReview:
@@ -1146,8 +1156,13 @@ class ButlerIndependentReview:
         workspace: str | None,
         session_id: str,
         reviewed_digest: str | None,
+        question: str | None = None,
     ) -> tuple[Any, ...]:
-        """One reviewer's verdict, or ReviewUnavailable when it gives none."""
+        """One reviewer's verdict, or ReviewUnavailable when it gives none.
+
+        ``question`` replaces the closure question for a review that does not
+        judge the goal's completion proposal (see butler_stage_handoff.py).
+        """
 
         model = candidate.model
         harness: tuple[HarnessProfile, HarnessReviewRunner] | None = None
@@ -1183,6 +1198,8 @@ class ButlerIndependentReview:
         instructions = (
             FULL_ACCESS_REVIEWER_INSTRUCTIONS if full_access else REVIEWER_INSTRUCTIONS
         ) + _ceiling_policy(policy)
+        if question is not None:
+            instructions = question + (FULL_ACCESS_RULES if full_access else "")
         reviewer_tools: list[str] = []
         if harness is not None:
             harness_profile, runner = harness
@@ -1217,7 +1234,7 @@ class ButlerIndependentReview:
                     ),
                 )
                 current = await self.work.goals.get(session_id)
-                if proposal_digest(current) != reviewed_digest:
+                if question is None and proposal_digest(current) != reviewed_digest:
                     raise ReviewUnavailable(
                         "goal_changed_during_review",
                         "the goal's completion proposal changed while it was "

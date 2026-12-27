@@ -191,7 +191,29 @@ test("Butler goal models save by Work stage on production LAN Core", async ({ pa
       await page.screenshot({ path: testInfo.outputPath("goal-models-two.png"), fullPage: false });
       await testInfo.attach("goal-models-two", { path: testInfo.outputPath("goal-models-two.png"), contentType: "image/png" });
 
+      // Work reaching a stage may open a goal of its own once a reviewer confirms the operator's condition.
+      const own = section.getByRole("checkbox", { name: "Open a goal of its own for work at Build" });
+      await own.check();
+      await expect(section.getByRole("button", { name: "Save" })).toBeDisabled();
+      const condition = section.getByRole("textbox", { name: "Build: a reviewer must confirm" });
+      const done = section.getByRole("textbox", { name: "Build: done when, one per line" });
+      await condition.fill("The design is shown to work, with a test anyone can repeat.");
+      await done.fill("The build passes\nThe result is documented");
+      for (const control of [condition, done]) {
+        const fit = await control.boundingBox();
+        expect(fit && fit.x >= 0 && fit.x + fit.width <= width + 1, `own goal field fits ${width}px`).toBe(true);
+      }
+      expect(overlaps(await condition.boundingBox(), await done.boundingBox()), "own goal fields overlap").toBe(false);
+      expect(await section.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "own goal scrolls sideways").toBe(true);
+      await own.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: testInfo.outputPath("goal-models-own-goal.png"), fullPage: false });
+      await section.getByRole("button", { name: "Save" }).click();
+      const handoff = { entry_check: "The design is shown to work, with a test anyone can repeat.", completion_criteria: ["The build passes", "The result is documented"] };
+      await expect.poll(async () => ((await (await api.get("butler/goal-models")).json()) as { stages: Array<{ handoff?: unknown }> }).stages[0].handoff, { timeout: 30_000 }).toEqual(handoff);
+
       await page.reload();
+      await expect(page.locator("#butler-goal-models-settings").getByRole("textbox", { name: "Build: a reviewer must confirm" })).toHaveValue(handoff.entry_check, { timeout: 30_000 });
+      await expect(page.locator("#butler-goal-models-settings").getByRole("textbox", { name: "Build: done when, one per line" })).toHaveValue(handoff.completion_criteria.join("\n"));
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Build main agent", exact: true })).toHaveValue(`provider|${deep}|model-deep`, { timeout: 30_000 });
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Build model 2", exact: true })).toHaveValue(`provider|${fast}|deepseek/deepseek-v4-reasoner-0925-fast`);
       await expect(page.locator("#butler-goal-models-settings").getByRole("combobox", { name: "Any stage main agent", exact: true })).toHaveValue(`provider|${fast}|deepseek/deepseek-v4-reasoner-0925-fast`);
