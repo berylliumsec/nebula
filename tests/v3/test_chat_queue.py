@@ -1292,7 +1292,7 @@ async def _queued_harness_chat(tmp_path):
     return store, project, profile, chat, adapter, runtime, dispatch
 
 
-@pytest.mark.parametrize("case", ["butler", "operator", "subagents"])
+@pytest.mark.parametrize("case", ["butler", "operator", "subagents", "other_account"])
 async def test_waiting_settings_apply_before_butlers_message(
     tmp_path, monkeypatch, case
 ):
@@ -1311,6 +1311,11 @@ async def test_waiting_settings_apply_before_butlers_message(
         {"capabilities": profile.capabilities.model_copy(update={"models": models})},
         expected_revision=profile.revision,
     )
+    target = await store.get(type(profile), profile.id)
+    if case == "other_account":
+        target = await store.create(
+            target.model_copy(update={"id": "other-account", "name": "Other"})
+        )
     chats = ChatService(store, provider_factory=lambda _: None)
     chats.runtime_switcher.harness_runtime = runtime
     # The background activation can lose this race; the queue must not need it.
@@ -1323,7 +1328,7 @@ async def test_waiting_settings_apply_before_butlers_message(
         chat,
         ChatAssistantConfigPatch(
             backend="harness",
-            profile_id=profile.id,
+            profile_id=target.id,
             model="test-model-2",
             mcp_server_ids=["mcp-a"],
         ),
@@ -1349,7 +1354,7 @@ async def test_waiting_settings_apply_before_butlers_message(
         ),
         follows_chat_settings=case != "operator",
     )
-    if case == "subagents":
+    if case in {"subagents", "other_account"}:
 
         async def running(*_):
             return True
@@ -1368,7 +1373,8 @@ async def test_waiting_settings_apply_before_butlers_message(
     item = (await service.get(chat.id)).items[0]
     sent = await store.get(ChatTurn, item["turn_id"])
     saved = await store.get(ChatSession, chat.id)
-    applied = case == "butler"
+    # Running subagents hold only a move to another account.
+    applied = case in {"butler", "subagents"}
     assert sent.model == saved.model == ("test-model-2" if applied else old_model)
     assert sent.request_snapshot["mcp_server_ids"] == (["mcp-a"] if applied else [])
     # A switch that must still wait stays saved; the message is sent either way.

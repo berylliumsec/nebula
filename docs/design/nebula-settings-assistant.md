@@ -659,9 +659,12 @@ Core reports the active runtime separately from any saved pending selection.
 Activation waits for the response, unresolved approvals/recovery, subagents and
 the operator's own queued follow-ups to finish. A message Butler queued does
 not hold the selection back: Core applies a waiting selection first, then sends
-the message on the chat's settings at that moment. While subagents run, or with
-an operator message queued, the selection keeps waiting and Butler's message is
-sent on the current settings. A blocked goal without in-flight
+the message on the chat's settings at that moment. Running subagents hold only a
+selection that changes the harness profile or provider; a new model or MCP
+servers on the same harness profile apply while they run, because each subagent
+keeps the session, model and tools it started with. While a selection must wait
+for subagents or an operator message, Butler's message is sent on the current
+settings. A blocked goal without in-flight
 work does not prevent selection; paused and blocked goals keep their state.
 The running Core goal's next turn uses the activated runtime in the same chat.
 Refresh and reconnect retain the pending choice. If privacy, model availability
