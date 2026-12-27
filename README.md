@@ -2,7 +2,7 @@
   <img src="images/logo.png" alt="Nebula Quiet Lens logo" width="120" height="120">
   <h1>Nebula</h1>
   <p><strong>The supervised harness for long-running security research</strong></p>
-  <p>Run Codex, Claude, Grok, or your own models for days, under one supervisor that keeps work moving and checks it before it counts as done.</p>
+  <p>Give Codex, Claude, Grok, or your own models a goal that takes days. One supervisor keeps them moving and checks the work before calling it done.</p>
 </div>
 
 ![Quiet Lens in an empty Nebula chat, revealing the separate navigation, Session rail, composer, and top menu on hover](docs/images/quiet-lens-blank-tour.gif)
