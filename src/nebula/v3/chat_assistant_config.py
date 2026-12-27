@@ -76,6 +76,50 @@ class ChatAssistantConfigPatch(NebulaModel):
         return self
 
 
+async def chat_request_settings(
+    store: NebulaStore, session: ChatSession
+) -> dict[str, Any]:
+    """The request fields a message Butler sends takes from the chat's settings."""
+
+    settings = await chat_assistant_config(store, session)
+    harness = settings["backend"] == ChatBackend.HARNESS.value
+    profile_id = settings["profile_id"]
+    profile = await store.get(
+        HarnessProfile if harness else ProviderProfile, profile_id
+    )
+    return {
+        "backend": ChatBackend(settings["backend"]),
+        "provider_id": None if harness else profile_id,
+        "harness_profile_id": profile_id if harness else None,
+        "model": settings["model"],
+        "tools_enabled": bool(settings["tools_enabled"]),
+        "planning_enabled": bool(settings["planning_enabled"]),
+        "mcp_server_ids": settings["mcp_server_ids"],
+        "mcp_context_mode": settings["mcp_context_mode"],
+        "hook_ids": [] if harness else settings["hook_ids"],
+        "include_knowledge": settings["include_knowledge"],
+        "allow_cloud_knowledge": settings["allow_cloud_knowledge"],
+        "allow_cloud_tool_results": profile.privacy.auto_share_tool_results,
+        "reasoning_effort": None if harness else settings["reasoning_effort"],
+        "allow_subagents": settings["allow_subagents"],
+        "allow_agent_messaging": settings["allow_agent_messaging"],
+        "max_active_subagents": settings["max_active_subagents"],
+        "subagent_reasoning_effort": settings["subagent_reasoning_effort"],
+        **{
+            key: settings[key] if harness else None
+            for key in (
+                "harness_reasoning_effort",
+                "harness_service_tier",
+                "harness_mode",
+                "harness_cyber_access_program",
+                "subagent_provider_id",
+                "subagent_harness_profile_id",
+                "subagent_model",
+            )
+        },
+    }
+
+
 async def chat_assistant_config(
     store: NebulaStore, session: ChatSession, *, butler_default: bool = True
 ) -> dict[str, Any]:

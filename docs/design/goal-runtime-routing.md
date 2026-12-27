@@ -179,7 +179,7 @@ new runtime, the reason and the actor.
   take effect at a boundary anyway, there are several writers, and the
   boundary read is never stale.
 - **Never during a turn.** If the chat is busy (a turn, approval, claim,
-  running subagent or queued follow-up), automatic routing records
+  running subagent or a follow-up the operator queued), automatic routing records
   `deferred` and the next boundary applies it. An explicit route on a busy goal
   saves the existing waiting-for-idle pending switch, which Core applies when
   the goal goes idle or at its next boundary.

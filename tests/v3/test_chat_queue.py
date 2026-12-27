@@ -1292,6 +1292,125 @@ async def _queued_harness_chat(tmp_path):
     return store, project, profile, chat, adapter, runtime, dispatch
 
 
+@pytest.mark.parametrize("case", ["butler", "operator", "subagents"])
+async def test_waiting_settings_apply_before_butlers_message(
+    tmp_path, monkeypatch, case
+):
+    from nebula.v3 import runtime_switching
+    from nebula.v3.chat_assistant_config import (
+        ChatAssistantConfigPatch,
+        update_chat_assistant_config,
+    )
+
+    store, project, profile, chat, _, runtime, _ = await _queued_harness_chat(tmp_path)
+    profile = await store.get(type(profile), profile.id)
+    models = ["test-model", "test-model-2"]
+    await store.update(
+        type(profile),
+        profile.id,
+        {"capabilities": profile.capabilities.model_copy(update={"models": models})},
+        expected_revision=profile.revision,
+    )
+    chats = ChatService(store, provider_factory=lambda _: None)
+    chats.runtime_switcher.harness_runtime = runtime
+    # The background activation can lose this race; the queue must not need it.
+    monkeypatch.setattr(chats.runtime_switcher, "schedule", lambda _: None)
+    service = ChatQueueService(store, chats, runtime)
+    chat = await store.get(ChatSession, chat.id)
+    old_model = chat.model
+    waiting = await update_chat_assistant_config(
+        store,
+        chat,
+        ChatAssistantConfigPatch(
+            backend="harness",
+            profile_id=profile.id,
+            model="test-model-2",
+            mcp_server_ids=["mcp-a"],
+        ),
+        expected_revision=chat.revision,
+    )
+    assert waiting.metadata["pending_runtime_switch"]["status"] == "waiting_for_idle"
+    # Queued while the response runs, so it still carries the old settings.
+    queue = await service.write(
+        chat.id,
+        QueueWrite(
+            action="enqueue",
+            expected_revision=0,
+            idempotency_key="next",
+            request=ChatCompletionRequest(
+                backend="harness",
+                harness_profile_id=profile.id,
+                engagement_id=project.id,
+                session_id=chat.id,
+                model=old_model,
+                messages=[{"role": "user", "content": "Next"}],
+                include_knowledge=False,
+            ),
+        ),
+        follows_chat_settings=case != "operator",
+    )
+    if case == "subagents":
+
+        async def running(*_):
+            return True
+
+        monkeypatch.setattr(
+            runtime_switching, "has_running_subagent_descendant", running
+        )
+    first = await service.latest_turn(chat.id)
+    turn = await store.get(ChatTurn, first.id)
+    await (await runtime.start_chat_turn(turn.harness_turn_id))
+    for _ in range(5):
+        await service.step(await service.get(queue.session_id))
+        if (await service.get(chat.id)).items[0].get("turn_id"):
+            break
+
+    item = (await service.get(chat.id)).items[0]
+    sent = await store.get(ChatTurn, item["turn_id"])
+    saved = await store.get(ChatSession, chat.id)
+    applied = case == "butler"
+    assert sent.model == saved.model == ("test-model-2" if applied else old_model)
+    assert sent.request_snapshot["mcp_server_ids"] == (["mcp-a"] if applied else [])
+    # A switch that must still wait stays saved; the message is sent either way.
+    assert ("pending_runtime_switch" in saved.metadata) is not applied
+    await chats.runtime_switcher.shutdown()
+    await chats.shutdown()
+    await runtime.shutdown()
+
+
+@pytest.mark.parametrize("own_choice", [False, True])
+async def test_editing_butlers_message_keeps_it_on_the_chats_settings(
+    tmp_path, own_choice
+):
+    store, service, request = await setup_queue(tmp_path)
+    queue = await service.write(
+        "s",
+        QueueWrite(
+            action="enqueue",
+            expected_revision=0,
+            idempotency_key="butler",
+            request=request,
+            paused=True,
+        ),
+        follows_chat_settings=True,
+    )
+    saved = dict(queue.items[0]["request"])
+    saved["messages"] = [{**saved["messages"][0], "content": "Edited"}]
+    if own_choice:
+        saved["planning_enabled"] = not saved["planning_enabled"]
+    edited = await service.write(
+        "s",
+        QueueWrite(
+            action="edit",
+            expected_revision=queue.revision,
+            item_id=queue.items[0]["id"],
+            request=ChatCompletionRequest.model_validate(saved),
+        ),
+    )
+    assert edited.items[0]["request"]["messages"][0]["content"] == "Edited"
+    assert edited.items[0]["follows_chat_settings"] is not own_choice
+
+
 @pytest.mark.parametrize("listing_fails", [False, True])
 async def test_queued_codex_skill_survives_the_answer_it_waited_for(
     tmp_path, listing_fails

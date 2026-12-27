@@ -8,7 +8,9 @@ from uuid import uuid4
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func, literal, select
+from .chat_assistant_config import chat_request_settings
 from .runtime_holds import routable, unavailable_detail
+from .runtime_switching import FOLLOWS_CHAT_SETTINGS
 from .stored_entities import decode_stored
 from .project_hold_gate import active_hold, held_detail, is_held
 from .async_utils import cancel_and_join
@@ -480,7 +482,60 @@ class ChatQueueService:
             raise NotFoundError(f"chat turn not found: {turn_id}")
         return header
 
-    async def write(self, session_id, body, device_id=None):
+    async def _with_chat_settings(self, item: dict) -> dict:
+        """This item with its request on the conversation's current settings."""
+
+        saved = item["request"]
+        session = await self.store.get(ChatSession, saved["session_id"])
+        request = ChatCompletionRequest.model_validate(
+            {**saved, **await chat_request_settings(self.store, session)}
+        )
+        current = request.model_dump(mode="json")
+        if current == saved:
+            return item
+        item = {**item, "request": current}
+        runtime = ("backend", "harness_profile_id", "provider_id")
+        if any(current[key] != saved.get(key) for key in runtime):
+            # The switch that moved the conversation authorized this runtime.
+            # An unchanged one keeps the authorization the message was queued
+            # under, so a later change to it still goes to review.
+            harness = request.backend == ChatBackend.HARNESS
+            profile = await self.store.get(
+                HarnessProfile if harness else ProviderProfile,
+                request.harness_profile_id if harness else request.provider_id,
+            )
+            item.update(
+                profile_revision=profile.revision,
+                profile_authorization=runtime_authorization(profile),
+            )
+        return item
+
+    async def _apply_waiting_settings(self, session_id: str) -> None:
+        """Apply settings that waited for this conversation to become idle.
+
+        A switch that must still wait (for subagents, the operator's own
+        follow-ups or a review) stays saved and does not hold the message.
+        """
+
+        switcher = self.store.runtime_switch_service
+        if switcher is None:
+            return
+        for _ in range(3):
+            session = await self.store.get(ChatSession, session_id)
+            pending = session.metadata.get("pending_runtime_switch")
+            if (
+                not isinstance(pending, dict)
+                or pending.get("status") != "waiting_for_idle"
+                or await switcher.reason(session)
+            ):
+                return
+            # None here means another write won the revision; read it again.
+            if await switcher.settle(session_id) is not None:
+                return
+
+    async def write(
+        self, session_id, body, device_id=None, *, follows_chat_settings=False
+    ):
         session = await self.store.get(ChatSession, session_id)
         project_workspace_path = (
             await self.store.get(Engagement, session.engagement_id)
@@ -510,6 +565,25 @@ class ChatQueueService:
         changes = {}
         if body.action in {"enqueue", "edit"}:
             request = body.request
+            edited = next(
+                (
+                    item
+                    for item in items
+                    if body.action == "edit" and item["id"] == body.item_id
+                ),
+                None,
+            )
+            if request is not None and edited and edited.get(FOLLOWS_CHAT_SETTINGS):
+                # New words leave Butler's message on the chat's settings;
+                # choosing other settings makes them the message's own.
+                sent = request.model_dump(mode="json")
+                follows_chat_settings = {**sent, "messages": None} == {
+                    **edited["request"],
+                    "messages": None,
+                }
+                if follows_chat_settings:
+                    refreshed = await self._with_chat_settings({"request": sent})
+                    request = ChatCompletionRequest.model_validate(refreshed["request"])
             if (
                 request is None
                 or len(request.messages) != 1
@@ -576,6 +650,7 @@ class ChatQueueService:
                 # The saved request lists every field, so an explicitly empty
                 # hook choice would otherwise read as none made.
                 "hooks_chosen": "hook_ids" in request.model_fields_set,
+                FOLLOWS_CHAT_SETTINGS: follows_chat_settings,
             }
             if body.action == "enqueue":
                 if not body.idempotency_key:
@@ -1159,6 +1234,9 @@ class ChatQueueService:
         self._inflight.add(item["id"])
         self._claimed.add(item["id"])
         try:
+            if item.get(FOLLOWS_CHAT_SETTINGS):
+                await self._apply_waiting_settings(queue.session_id)
+                item = await self._with_chat_settings(item)
             request = await self.authorization_valid(item)
             request._operator_message = True
             if request.backend == ChatBackend.PROVIDER:
@@ -1185,11 +1263,20 @@ class ChatQueueService:
                     }
                 )
             items = [dict(row) for row in queue.items]
-            next(row for row in items if row["id"] == item["id"])["status"] = "claiming"
+            row = next(row for row in items if row["id"] == item["id"])
+            row.update(item, status="claiming")
             claimed = await self.store.update(
                 ChatQueue, queue.id, {"items": items}, expected_revision=queue.revision
             )
             claim = (claimed.id, claimed.revision, item["id"])
+            if (
+                item.get(FOLLOWS_CHAT_SETTINGS)
+                and await self._with_chat_settings(item) != item
+            ):
+                # The settings changed just before the claim, which now holds
+                # any further switch: send it on the next pass, with the new ones.
+                await self._requeue_claim(queue.id, item["id"])
+                return
             if request.backend == ChatBackend.PROVIDER:
                 request.stream = True
                 request._queue_claim = claim
