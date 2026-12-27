@@ -754,6 +754,15 @@ within 160k tokens instead. In a replay of a day of prod usage that cut Claude
 input by about 40%. The Core host's `NEBULA_CLAUDE_AUTO_COMPACT_WINDOW`
 changes it (tokens, at least 100000; `0` leaves the CLI's own window).
 
+Compaction shortens only the conversation. The system prompt and tool
+definitions return with every request, so when they alone pass the window the
+CLI stops with "Autocompact is thrashing", whatever the agent reads. Core
+therefore gives selected MCP servers at most a quarter of the window for full
+definitions and offers the larger ones through `tool_catalog.*`
+(`attached_servers_on_demand` in `harness_tool_deferral.py`). To diagnose the
+error, compare the input tokens of the first request after a
+`compact_boundary` with its `postTokens`: a large gap is fixed overhead.
+
 Cancellation, reconnection, and restart do not promote a summary over durable
 state. A provider turn with unresolved approval/callback or uncertain command
 outcome remains governed by its pending/recovery record; a new turn is blocked

@@ -2612,6 +2612,12 @@ def claude_auto_compact_window() -> int:
     return max(value, _MIN_CLAUDE_AUTO_COMPACT_WINDOW)
 
 
+def claude_compaction_window() -> int:
+    """The window to budget context for, also when the CLI chooses its own."""
+
+    return claude_auto_compact_window() or DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+
+
 def _claude_compaction_environment() -> dict[str, str]:
     window = claude_auto_compact_window()
     return {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(window)} if window else {}
@@ -20417,6 +20423,14 @@ class HarnessRuntimeService:
                 stem = (stem or "tool")[:80]
                 gateway_name = f"mcp_{digest}_{stem}"
                 mapping[gateway_name] = (profile, tool)
+                if (
+                    core is not None
+                    and "tool_catalog.call" in core.specs
+                    and mcp_tool_runtime_name(profile.id, tool.name) in core.specs
+                ):
+                    # Core offers this selected server on demand: its
+                    # definitions are too large to send with every request.
+                    continue
                 tools.append(
                     {
                         "name": gateway_name,
@@ -20443,8 +20457,6 @@ class HarnessRuntimeService:
                 "allowed_tool_names"
             )
             if allowed is not None:
-                from .mcp import mcp_tool_runtime_name
-
                 required = {
                     "tool_catalog.search",
                     "tool_catalog.load",

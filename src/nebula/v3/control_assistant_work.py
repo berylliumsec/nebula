@@ -202,7 +202,7 @@ CHAT_SETTINGS_FIELDS: dict[str, Any] = {
         "type": "array",
         "items": {"type": "string"},
         "maxItems": 64,
-        "description": "Select enabled MCP servers by ID from chat_settings.available.mcp_servers. Their tools are attached on the next message. Preserve existing IDs when adding a server.",
+        "description": "Select enabled MCP servers by ID from chat_settings.available.mcp_servers. Their tools are attached on the next message; in a Claude chat, a server whose tool definitions are too large to send every time is offered through tool_catalog instead. Preserve existing IDs when adding a server.",
     },
     "excluded_mcp_server_ids": {
         "type": "array",

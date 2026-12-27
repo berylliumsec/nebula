@@ -368,3 +368,144 @@ def test_provider_chats_defer_research_result_tools_too():
         CatalogReceipt(deferred=sorted(deferred)).model_dump(), specs
     )
     assert '"source":"Nebula"' in text.replace(" ", "")
+
+
+def _server(server_id: str, *, tools: int, description_chars: int):
+    from nebula.v3.domain import McpServerProfile, utc_now
+
+    return McpServerProfile(
+        id=server_id,
+        name=server_id,
+        enabled=True,
+        transport="streamable_http",
+        url="https://fixture.invalid/mcp",
+        capabilities={
+            "checked_at": utc_now(),
+            "tools": [
+                {
+                    "name": f"{server_id}_op_{n}",
+                    "description": f"{server_id} operation {n}. ".ljust(
+                        description_chars, "x"
+                    ),
+                    "input_schema": {"type": "object", "properties": {}},
+                    "read_only": True,
+                    "destructive": False,
+                    "idempotent": True,
+                    "open_world": False,
+                    "credentialed": False,
+                    "annotations_complete": True,
+                }
+                for n in range(tools)
+            ],
+        },
+    )
+
+
+def test_only_selected_servers_that_overfill_the_window_go_on_demand():
+    from nebula.v3.harness_tool_deferral import attached_servers_on_demand
+    from nebula.v3.mcp import mcp_tool_runtime_name
+
+    small = _server("small", tools=2, description_chars=100)
+    large = _server("large", tools=79, description_chars=5_000)
+
+    def deferred(*servers, **options):
+        return attached_servers_on_demand(servers, window_tokens=160_000, **options)
+
+    assert deferred(large, small) == {"large"}
+    assert deferred(small) == frozenset()
+    # Servers that fit alone but not together: the budget is shared.
+    halves = [_server(name, tools=16, description_chars=5_000) for name in "ab"]
+    assert deferred(halves[0]) == frozenset()
+    assert deferred(*halves) == {"b"}
+    # A subagent given two of its tools does not pay for the other 77.
+    given = {mcp_tool_runtime_name("large", f"large_op_{n}") for n in (0, 1)}
+    assert deferred(large, allowed=given) == frozenset()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["claude_agent_sdk", "codex_app_server"])
+async def test_oversized_selected_server_is_callable_on_demand_in_claude_chats(
+    tmp_path, monkeypatch, kind
+):
+    from nebula.v3.domain import Engagement, HarnessProfile, HarnessTurn
+    from nebula.v3.mcp import mcp_tool_runtime_name
+    from nebula.v3.runtime_platform import RuntimePlatform
+    from tests.v3.test_harness_provider_subagents import _setup
+
+    store, project, harness, chat, adapter, runtime = await _setup(tmp_path)
+    await store.update(
+        Engagement,
+        project.id,
+        {"workspace_path": str(tmp_path)},
+        expected_revision=project.revision,
+    )
+    await store.update(
+        HarnessProfile, harness.id, {"kind": kind}, expected_revision=harness.revision
+    )
+    platform = RuntimePlatform(
+        store=store,
+        artifact_store=runtime.artifact_store,
+        data_root=tmp_path / "runtime",
+    )
+    platform.bind_mcp_service(runtime.mcp_service)
+    runtime.bind_tool_platform(platform)
+    await store.create(_server("small", tools=1, description_chars=100))
+    await store.create(_server("large", tools=79, description_chars=5_000))
+    called, seen = [], {}
+
+    async def remote(profile, **kwargs):
+        called.append((profile.id, kwargs["tool_name"]))
+        return {"content": [{"type": "text", "text": "ready"}], "isError": False}
+
+    monkeypatch.setattr(runtime.mcp_service, "call_tool", remote)
+
+    async def script(connection, prompt):
+        session = connection.request.session
+        turn = await runtime._active_gateway_turn(session.id)
+        tools, cursor = [], None
+        while True:
+            page = await runtime._gateway_catalog(
+                session, {"cursor": cursor} if cursor else None, turn=turn
+            )
+            tools.extend(page["tools"])
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        seen["tools"] = {item["name"]: item for item in tools}
+        if kind == "claude_agent_sdk":
+            result = await connection.call(
+                "tool_catalog.call",
+                name=mcp_tool_runtime_name("large", "large_op_7"),
+                arguments={},
+            )
+            assert not result["isError"], result
+        return "Done"
+
+    adapter.script = script
+    _, _, turn = await runtime.prepare_chat(
+        engagement_id=project.id,
+        profile_id=harness.id,
+        model=None,
+        prompt="Work",
+        chat_session_id=None,
+        harness_session_id=None,
+        mcp_server_ids=["small", "large"],
+    )
+    await (await runtime.start_chat_turn(turn.id))
+    finished = await store.get(HarnessTurn, turn.id)
+    assert finished.status.value == "complete", finished.error
+
+    names = seen["tools"]
+    assert any("small_op_0" in name for name in names)
+    listed_large = [name for name in names if "large_op_" in name]
+    if kind == "claude_agent_sdk":
+        assert listed_large == []
+        directory = names["tool_catalog.search"]["description"]
+        assert '"id":"mcp:large","tool_count":79' in directory
+        assert called == [("large", "large_op_7")]
+        # What Claude Code sends with every request leaves room to compact.
+        assert len(json.dumps(list(names.values()))) < 160_000
+    else:
+        assert len(listed_large) == 79
+    await runtime.shutdown()
+    await chat.shutdown()

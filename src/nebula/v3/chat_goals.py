@@ -725,6 +725,10 @@ class ChatGoalService:
                         "allow_agent_messaging": body.allow_agent_messaging,
                         "planning_enabled": body.planning_enabled,
                         "tools_enabled": body.tools_enabled,
+                        # Turns read the selection from the chat, not from
+                        # the harness session created above.
+                        "mcp_server_ids": body.mcp_server_ids,
+                        "excluded_mcp_server_ids": body.excluded_mcp_server_ids,
                         **(
                             {"butler_initiated": True}
                             if body.butler_initiated or body.butler_recovery_case_id
