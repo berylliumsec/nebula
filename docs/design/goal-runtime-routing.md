@@ -130,6 +130,10 @@ Policy shape:
   had (`pinned_deep_subagents` in the routing state) and keeps it; a goal
   pinned before tiers existed follows its route's deep tier. Without one,
   deep work runs on bulk and the start result says so.
+- A Goal models row's subagent effort is kept for harness subagents too, when
+  the row names its subagents. Subagents that only follow the main agent, or a
+  fallback, are not forced to its effort. In a row with several models, bulk
+  subagents on the goal's own harness model run on the goal's account.
 - `fallback` names the route a rate-limited harness turn runs on.
   `fallback_cooldown_seconds` (default 900) is how long the goal stays there
   before the harness is tried again.
@@ -138,6 +142,41 @@ Policy shape:
   `review_rejections` times. The default is 2.
 - `projects` is required. Use `"*"` for every project. `goals`, when set,
   narrows routing to those goal chat or goal ids. Use it for a staged rollout.
+
+## A stage that opens as a goal of its own
+
+A Goal models stage row may carry `handoff` (unset by default):
+
+```json
+{"stage": "Build", "main": {"...": "..."}, "subagents": {"...": "..."},
+ "handoff": {"entry_check": "<what a reviewer must confirm>",
+             "completion_criteria": ["<default criteria of the new goal>"]}}
+```
+
+Work ready for that stage then leaves the goal that found it, so that goal
+stays on its own models. Butler calls `nebula.supervisor.hand_off_stage` with
+the goal, its Work item, the objective and the evidence. Core:
+
+1. has a fresh reviewer, from the new stage's Independent reviewer row, decide
+   whether the evidence shows `entry_check`. This review never touches the
+   first goal's completion proposal or its closure review;
+2. on `ACCEPT` or `ACCEPT_WITH_RESIDUALS`, opens one goal on the row's first
+   usable model, with the row's effort and subagents, moves the item to it at
+   the new stage, starts it, and notes the first goal;
+3. on `NOT_READY` or `REJECT`, changes nothing except a note to the first goal
+   with the reviewer's must-dos.
+
+`unproven_reason` opens the goal without the review, for work the first goal's
+model refuses. Showing the condition is then the new goal's first completion
+criterion. A repeated call for the item finishes any step an interrupted call
+left, without a second review, and joins the open goal. An item whose title,
+description or stage changed during the review is not handed off. An item given
+back to the first goal needs a new review, once its earlier goal has ended. Each decision is kept on the first
+goal in `metadata.stage_handoffs` and in the supervisor audit log. The new
+goal requires an independent closure review. Both conditions are the
+operator's words; Core gives them no meaning of its own. The tool needs
+supervisor powers, and rows take effect like any other: saved, then applied at
+Butler's next check-in, with no restart. Existing Work items are not moved.
 
 ## Ownership: never silent
 

@@ -4319,6 +4319,20 @@ class GoalModelRuntime(NebulaModel):
     )
 
 
+class GoalStageHandoff(NebulaModel):
+    """Work reaching this stage continues in a goal of its own.
+
+    ``entry_check`` is what a fresh reviewer must confirm before the goal
+    opens; ``completion_criteria`` are the new goal's defaults. The wording is
+    the operator's: Core gives neither a meaning of its own.
+    """
+
+    entry_check: str = Field(min_length=1, max_length=4_000)
+    completion_criteria: list[
+        Annotated[str, Field(min_length=1, max_length=2_000)]
+    ] = Field(default_factory=list, max_length=20)
+
+
 class GoalModelRow(NebulaModel):
     """A Work stage label and the runtimes its goals run on.
 
@@ -4338,6 +4352,8 @@ class GoalModelRow(NebulaModel):
     # The deep tier: start_subagent with tier "deep" runs here.
     deep_subagents: GoalModelRuntime | None = None
     fallback: GoalModelRuntime | None = None
+    # Unset (the default): work moves to this stage inside its own goal.
+    handoff: GoalStageHandoff | None = None
 
 
 BULK_CHECK_IN_DEFAULT = 150

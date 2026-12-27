@@ -97,6 +97,64 @@ it("saves a stage's bulk and deep subagent tiers and the bulk check-in", async (
   expect(screen.getByRole("spinbutton", { name: /Bulk check-in/ })).toHaveValue(80);
 });
 
+it("keeps a stage's goal of its own when another setting is saved", async () => {
+  const handoff = { entry_check: "The design works.", completion_criteria: ["The build passes"] };
+  request.mockImplementation(async () => snapshot({ stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus" }, handoff }] }));
+  render(<ButlerGoalModelsSettings api={api} />);
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Build bulk subagents" }), "provider|router|flash");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("butler/goal-models", expect.objectContaining({ method: "PUT" })));
+  const body = JSON.parse(request.mock.calls.find(([, init]) => init?.method === "PUT")![1].body);
+  expect(body.stages[0].handoff).toEqual(handoff);
+});
+
+it("opens a goal of its own for a stage once the condition is written, and turns it off again", async () => {
+  request.mockImplementation(async (_path: string, init?: { method?: string; body?: string }) => init?.method === "PUT"
+    ? snapshot({ stages: JSON.parse(init.body ?? "{}").stages, revision: 4 })
+    : snapshot({ stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus" } }] }));
+  render(<ButlerGoalModelsSettings api={api} />);
+  const toggle = await screen.findByRole("checkbox", { name: "Open a goal of its own for work at Build" });
+  expect(toggle).not.toBeChecked();
+  expect(screen.queryByRole("checkbox", { name: /Any stage/ })).toBeNull();
+  await userEvent.click(toggle);
+  // Never saved half-done, also when something else changed.
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Build bulk subagents" }), "provider|router|flash");
+  expect(screen.getByText("Write what must be true before the goal opens.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  await userEvent.type(screen.getByRole("textbox", { name: "Build: a reviewer must confirm" }), "The design works.");
+  // An accidental untick keeps text that was never saved.
+  await userEvent.click(toggle);
+  await userEvent.click(toggle);
+  expect(screen.getByRole("textbox", { name: "Build: a reviewer must confirm" })).toHaveValue("The design works.");
+  await userEvent.type(screen.getByRole("textbox", { name: "Build: done when, one per line" }), "Build passes{Enter}{Enter}Docs exist{Enter}");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  const puts = () => request.mock.calls.filter(([, init]) => init?.method === "PUT").map(([, init]) => JSON.parse(init.body));
+  await waitFor(() => expect(puts()).toHaveLength(1));
+  expect(puts()[0].stages[0].handoff).toEqual({ entry_check: "The design works.", completion_criteria: ["Build passes", "Docs exist"] });
+
+  const saved = await screen.findByRole("checkbox", { name: "Open a goal of its own for work at Build" });
+  await userEvent.click(saved);
+  await userEvent.click(saved);
+  expect(screen.getByRole("textbox", { name: "Build: a reviewer must confirm" })).toHaveValue("The design works.");
+  await userEvent.click(saved);
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(puts()).toHaveLength(2));
+  expect(puts()[1].stages[0].handoff).toBeUndefined();
+});
+
+it("offers subagents only the efforts Core can run them at", async () => {
+  workspace.harnesses[0].modelOptions[0].reasoningEfforts.push({ id: "max" });
+  try {
+    request.mockImplementation(async () => snapshot({ stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus" }, subagents: { backend: "harness", profile_id: "claude", model: "opus" } }] }));
+    render(<ButlerGoalModelsSettings api={api} />);
+    const options = (select: HTMLElement) => within(select).getAllByRole("option").map((option) => (option as HTMLOptionElement).value);
+    expect(options(await screen.findByRole("combobox", { name: "Build main agent effort" }))).toContain("max");
+    expect(options(screen.getByRole("combobox", { name: "Build bulk subagents effort" }))).not.toContain("max");
+  } finally {
+    workspace.harnesses[0].modelOptions[0].reasoningEfforts.pop();
+  }
+});
+
 it("pins an off-model goal through Core's route and reloads", async () => {
   let pinned = false;
   request.mockImplementation(async (path: string, init?: { method?: string; body?: string }) => {

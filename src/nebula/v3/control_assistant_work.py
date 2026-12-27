@@ -75,6 +75,7 @@ from .domain import (
     ChatSubagent,
     ChatTurn,
     Engagement,
+    GoalModelRuntime,
     HarnessProfile,
     HarnessKind,
     HarnessSession,
@@ -1159,6 +1160,8 @@ def _goal_view(goal: ChatGoal) -> dict[str, Any]:
     """A goal for Butler, bounded: its newest supervisor notes clipped, and
     without the delivery log Core keeps for running turns."""
 
+    from .butler_independent_review import STAGE_HANDOFFS_KEY
+
     view = goal.model_dump(mode="json", exclude={"guidance_changes"})
     notes = view.pop("supervisor_notes", [])
     view["supervisor_note_count"] = len(notes)
@@ -1175,6 +1178,17 @@ def _goal_view(goal: ChatGoal) -> dict[str, Any]:
     archive = view["metadata"].pop(PRUNED_NOTES_KEY, None)
     if isinstance(archive, list):
         view["archived_supervisor_note_count"] = len(archive)
+    # Each handoff keeps its review and note; a read needs only where it went.
+    handoffs = view["metadata"].get(STAGE_HANDOFFS_KEY)
+    if isinstance(handoffs, list):
+        view["metadata"][STAGE_HANDOFFS_KEY] = [
+            {
+                **{key: item.get(key) for key in ("item_id", "stage", "at", "session_id")},
+                "verdict": (item.get("review") or {}).get("verdict"),
+                "unproven_reason": item.get("unproven_reason"),
+            }
+            for item in handoffs
+        ]
     return view
 
 
@@ -2671,10 +2685,22 @@ class ControlAssistantWork:
         return await self.goal_detail(project_id, session.id)
 
     async def create_goal_conversation(
-        self, project_id: str, arguments: dict[str, Any]
+        self,
+        project_id: str,
+        arguments: dict[str, Any],
+        *,
+        main: GoalModelRuntime | None = None,
+        subagents: GoalModelRuntime | None = None,
     ) -> dict[str, Any]:
+        """``main`` and ``subagents`` are the operator's saved runtimes for a goal
+        Core opens, used exactly as saved. They are never tool arguments."""
+
         body = await self._goal_conversation_body(
-            project_id, arguments, butler_initiated=True
+            project_id,
+            arguments,
+            main=main,
+            subagents=subagents,
+            butler_initiated=True,
         )
         result = await self._request(
             "POST", "/api/v1/chat/goal-conversations", body.model_dump(mode="json")
@@ -2686,13 +2712,31 @@ class ControlAssistantWork:
         return detail
 
     async def _goal_conversation_body(
-        self, project_id: str, arguments: dict[str, Any], **extra: Any
+        self,
+        project_id: str,
+        arguments: dict[str, Any],
+        *,
+        main: GoalModelRuntime | None = None,
+        subagents: GoalModelRuntime | None = None,
+        **extra: Any,
     ) -> GoalConversationCreate:
         (await self._project(project_id))
         from .butler_goal_models import default_goal_runtime
 
         configured = await default_goal_runtime(self.store)
         effort_chosen = bool(arguments.get("reasoning_effort"))
+        if main is not None:
+            arguments = {
+                **arguments,
+                "backend": main.backend,
+                "profile_id": main.profile_id,
+                "model": main.model,
+                (
+                    "harness_reasoning_effort"
+                    if main.backend == "harness"
+                    else "reasoning_effort"
+                ): main.effort,
+            }
         if {"backend", "profile_id", "model"} & arguments.keys():
             backend, profile_id, model = await self._runtime(arguments)
         elif configured is not None:
@@ -2738,7 +2782,9 @@ class ControlAssistantWork:
             "model": model,
             "harness_reasoning_effort": arguments.get("harness_reasoning_effort"),
             "harness_cyber_access_program": (
-                configured.cyber_access_program
+                main.cyber_access_program
+                if main is not None
+                else configured.cyber_access_program
                 if configured is not None
                 and (configured.backend, configured.profile_id, configured.model)
                 == (backend, profile_id, model)
@@ -2749,7 +2795,7 @@ class ControlAssistantWork:
         # otherwise a Codex goal keeps Core's built-in route.
         runtime = (
             selected
-            if configured is not None
+            if configured is not None or main is not None
             else await self.butler_codex_route(selected)
         )
         allow_subagents = arguments.get("allow_subagents") is True
@@ -2776,9 +2822,18 @@ class ControlAssistantWork:
             harness_reasoning_effort=runtime["harness_reasoning_effort"],
             harness_cyber_access_program=runtime["harness_cyber_access_program"],
             tools_enabled=enabled,
-            # A harness goal's subagents run on its own account and model.
+            # A harness goal's subagents run on its own account and model,
+            # unless Core's caller chose their runtime.
             **(
-                {"subagent_harness_id": profile_id, "subagent_model": runtime["model"]}
+                {
+                    f"subagent_{subagents.backend}_id": subagents.profile_id,
+                    "subagent_model": subagents.model,
+                }
+                if allow_subagents and subagents is not None
+                else {
+                    "subagent_harness_id": profile_id,
+                    "subagent_model": runtime["model"],
+                }
                 if allow_subagents and harness
                 else {}
             ),
@@ -2790,6 +2845,7 @@ class ControlAssistantWork:
                 in {
                     "planning_enabled",
                     "mcp_server_ids",
+                    "excluded_mcp_server_ids",
                     "mcp_context_mode",
                     "allow_subagents",
                     "allow_agent_messaging",

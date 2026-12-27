@@ -26,6 +26,14 @@ export interface GoalModelRow {
   /** The deep subagent tier for reasoning-heavy work; unset uses bulk. */
   deep_subagents?: GoalModelRuntime | null;
   fallback?: GoalModelRuntime | null;
+  /** Work reaching this stage continues in a goal of its own; unset is off. */
+  handoff?: GoalStageHandoff | null;
+}
+
+export interface GoalStageHandoff {
+  /** What a fresh reviewer must confirm before the goal opens. */
+  entry_check: string;
+  completion_criteria?: string[];
 }
 
 export interface GoalModelsStage {

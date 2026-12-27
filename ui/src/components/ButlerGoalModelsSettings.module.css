@@ -416,7 +416,56 @@
   text-transform: none;
 }
 
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: 0.8125rem;
+}
+
+.toggle input {
+  flex: none;
+}
+
+.handoff {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.handoff label {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.handoff textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised, var(--surface));
+  font: inherit;
+  font-size: 0.8125rem;
+  resize: vertical;
+}
+
+@media (max-width: 760px) {
+  .toggle { min-height: var(--touch-target); }
+  /* iOS zooms the page into a smaller field. */
+  .handoff textarea { font-size: 1rem; }
+}
+
 @container (max-width: 520px) {
+  .handoff {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .goalRow > .cell {
     grid-template-columns: minmax(0, 1fr);
   }

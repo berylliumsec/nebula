@@ -193,6 +193,7 @@ SUPERVISOR_ACTIONS = frozenset(
         "nebula.supervisor.repo_audit",
         "nebula.supervisor.repo_restore",
         "nebula.supervisor.independent_review",
+        "nebula.supervisor.hand_off_stage",
         "nebula.supervisor.hygiene_tick",
         "nebula.supervisor.must_do_resolve",
         "nebula.supervisor.must_do_waive",
@@ -216,6 +217,7 @@ _GOAL_SCOPED_SUPERVISOR: dict[str, str] = {
     "nebula.supervisor.post_goal_note": "session_id",
     "nebula.supervisor.route_goal_runtime": "session_id",
     "nebula.supervisor.independent_review": "session_id",
+    "nebula.supervisor.hand_off_stage": "session_id",
     "nebula.supervisor.must_do_resolve": "session_id",
     "nebula.supervisor.must_do_waive": "session_id",
     "nebula.supervisor.recover_stuck_turn": "session_id",
@@ -864,6 +866,7 @@ class ButlerCapabilities:
         from .butler_host_probes import ButlerHostProbes
         from .butler_note_release import ButlerNoteRelease
         from .butler_review_gating import ButlerMustDoResolver
+        from .butler_stage_handoff import ButlerStageHandoff
         from .butler_stuck_turns import ButlerStuckTurns
         from .goal_runtime_routing import ButlerGoalRuntimeRouting
         from .operator_action_requests import ButlerOperatorActions
@@ -883,6 +886,7 @@ class ButlerCapabilities:
             actions += ButlerCoreApi(project_id=project_id, actor=actor).actions()
         if work is not None:
             actions += ButlerIndependentReview(store, work, project_id).actions()
+            actions += ButlerStageHandoff(store, work, project_id).actions()
             actions += ButlerGoalHygiene(store, work).actions()
             actions += ButlerMustDoResolver(store, work, project_id).actions()
             actions += ButlerStuckTurns(store, work, project_id).actions()
