@@ -25,6 +25,11 @@ reaches a working provider turn in numbered parts. Nothing counts as received
 until it went out whole: a Core-added step once saved, a harness prompt once
 the vendor accepted it.
 
+A conversation working on a goal gives every subagent a goal of its own: an
+objective and completion criteria, refused without them. The subagent declares
+the outcome with ``report_goal_outcome``. Until it does, a round that ends is
+followed by another one Core starts, while the parent's goal runs.
+
 Every way a subagent ends reaches the parent: a start failure as the tool
 error, and a finished, failed, stopped or interrupted round as a report that
 carries the error, the tool steps that failed, the last step and any message
@@ -68,6 +73,8 @@ from typing import (
 )
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from .deployment_protocol import BUTLER_HOME_PROJECT
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .chat_snapshot_parts import resolve_request_snapshot
@@ -85,6 +92,7 @@ from .domain import (
     ChatRole,
     ChatSession,
     ChatSubagent,
+    ChatSubagentGoal,
     ChatSubagentMessage,
     ChatSubagentMessageDirection,
     ChatSubagentMessageStatus,
@@ -99,6 +107,7 @@ from .domain import (
     RiskClass,
     RunStatus,
     ScopePolicy,
+    ToolCallOrigin,
     utc_now,
 )
 from .providers import REASONING_EFFORTS, ReasoningEffort
@@ -115,6 +124,7 @@ from .storage import (
     NotFoundError,
     RevisionConflict,
     StoreTransaction,
+    revise_latest,
 )
 from .tool_results import MAX_EXCERPT_BYTES, model_result_bytes
 from .tools import (
@@ -191,7 +201,21 @@ SUBAGENT_TOOL_NAMES = frozenset(
         "stop_subagent",
     }
 )
-SUBAGENT_CHILD_TOOL_NAMES = frozenset({"message_parent", "read_parent_messages"})
+SUBAGENT_GOAL_TOOL_NAME = "report_goal_outcome"
+SUBAGENT_CHILD_TOOL_NAMES = frozenset(
+    {"message_parent", "read_parent_messages", SUBAGENT_GOAL_TOOL_NAME}
+)
+# On a child conversation and its turns' snapshots: it works on a goal.
+SUBAGENT_GOAL_KEY = "subagent_goal"
+# On a turn's request snapshot: its start tool offers ``goal``, so a start under
+# a goal must give one. A turn an older Core prepared may still hold the tool
+# without it, and finishes as it began.
+SUBAGENT_GOALS_OFFERED_KEY = "subagent_goals_offered"
+SUBAGENT_GOAL_REQUIRED = "subagents.goal_required"
+# Rounds Core starts in a row for a subagent that keeps ending without
+# declaring its goal's outcome. Then its parent, which can message it to go
+# on, decides; a parent's message starts the count again.
+SUBAGENT_GOAL_CONTINUATIONS = 5
 # On a turn's request snapshot: it may read its subagents' reports but start no
 # work, because nothing waits for a report that comes after it.
 SUBAGENTS_CLOSED_KEY = "subagents_closed"
@@ -260,6 +284,135 @@ def subagent_capabilities_schema() -> dict[str, Any]:
         },
         "additionalProperties": False,
     }
+
+
+def subagent_goal_schema(*, nullable: bool = False) -> dict[str, Any]:
+    """The goal a start gives its subagent."""
+
+    return {
+        "type": ["object", "null"] if nullable else "object",
+        "properties": {
+            "objective": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4_000,
+                "description": "The result this subagent must achieve.",
+            },
+            "completion_criteria": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {"type": "string", "minLength": 1, "maxLength": 1_000},
+                "description": "Checkable conditions that must all hold for the goal to be met.",
+            },
+        },
+        "required": ["completion_criteria", "objective"],
+        "additionalProperties": False,
+        "description": "The subagent's own goal. Required while this conversation "
+        "works on a goal: Core keeps the subagent working until it declares the "
+        "goal met, with evidence for each criterion, or blocked.",
+    }
+
+
+def _goal_selection(value: Any, *, required: bool) -> ChatSubagentGoal | None:
+    if value is None:
+        if not required:
+            return None
+        raise GuidedToolError(
+            "a subagent started in goal mode needs its own goal",
+            code=SUBAGENT_GOAL_REQUIRED,
+            category="invalid_arguments",
+            problem="This conversation is working on a goal, so every subagent it "
+            "starts needs a goal of its own. No subagent was started.",
+            next_action="Call this tool again with the same arguments plus "
+            "goal: {objective, completion_criteria}, where each criterion can be "
+            "checked.",
+            field="goal",
+            before_execution=True,
+        )
+    objective = value.get("objective") if isinstance(value, dict) else None
+    criteria = value.get("completion_criteria") if isinstance(value, dict) else None
+    if (
+        not isinstance(objective, str)
+        or not objective.strip()
+        or len(objective) > 4_000
+        or not isinstance(criteria, list)
+        or not 1 <= len(criteria) <= 20
+        or not all(
+            isinstance(item, str) and item.strip() and len(item) <= 1_000
+            for item in criteria
+        )
+    ):
+        raise refused_before_execution(
+            InvalidToolArguments(
+                "goal needs an objective and 1 to 20 non-empty completion_criteria"
+            )
+        )
+    return ChatSubagentGoal(
+        objective=objective.strip(),
+        completion_criteria=[item.strip() for item in criteria],
+    )
+
+
+def _goal_brief(goal: ChatSubagentGoal) -> str:
+    return (
+        f"Your goal: {goal.objective}\nCompletion criteria:\n"
+        + "\n".join(
+            f"{index}. {item}" for index, item in enumerate(goal.completion_criteria, 1)
+        )
+        + f"\n\nWork until every criterion is met. Then call {SUBAGENT_GOAL_TOOL_NAME} "
+        "with outcome met and evidence for each criterion, in order, and give your "
+        "report. If something you cannot resolve stops you, call it with outcome "
+        "blocked and say what is needed. If you finish without calling it, Core "
+        "starts you again."
+    )
+
+
+def _goal_continue_prompt(goal: ChatSubagentGoal) -> str:
+    return (
+        "Nebula: your last response ended without declaring your goal's outcome, so "
+        "the goal is still open. Continue from the work you already did; do not "
+        "repeat it. The delegating assistant sees only your final report, so make "
+        "it complete.\n\n" + _goal_brief(goal)
+    )
+
+
+def subagent_goal_state(record: ChatSubagent) -> str | None:
+    """The goal's state as its parent and the operator read it."""
+
+    if record.goal is None:
+        return None
+    if (
+        record.goal.status == "active"
+        and record.status in CHAT_SUBAGENT_TERMINAL_STATUSES
+    ):
+        return "not_met"
+    return record.goal.status
+
+
+def _goal_outcome_text(record: ChatSubagent) -> str:
+    """What a finished subagent's report says about its goal."""
+
+    goal = record.goal
+    if goal is None:
+        return ""
+    if goal.status == "active":
+        return (
+            "Goal not met: it ended without declaring its goal met or blocked. "
+            "Check its report against the criteria; message it to continue."
+        )
+    lines = [f"Goal {goal.status}: {goal.summary}"]
+    lines.extend(
+        f"- {criterion}: {evidence}"
+        for criterion, evidence in zip(goal.completion_criteria, goal.evidence)
+    )
+    return "\n".join(lines)
+
+
+def _report_body(record: ChatSubagent) -> str:
+    return "\n\n".join(
+        part for part in (_goal_outcome_text(record), record.result) if part
+    )
 
 
 def _capability_selection(
@@ -361,6 +514,11 @@ on a start to narrow tools or MCP servers and assign skills, lifecycle hooks,
 knowledge, the command runtime or subagents for that child. Omitted tool and
 MCP fields inherit; an empty list grants none.
 Hooks run only when explicitly assigned to the child.
+While you work on a goal, every start needs a goal for the subagent: an
+objective and checkable completion_criteria. Core keeps it working until it
+declares that goal met or blocked; its report gives the evidence. The subagent
+has your tools unless capabilities narrows them; never leave out one its
+criteria need.
 Call wait_subagents when you need their reports before answering;
 subagents that finish after your answer report back in the conversation.
 message_subagent sends a subagent new instructions or answers its question; a
@@ -1686,6 +1844,14 @@ class SubagentService:
             "id": record.id,
             "name": record.name,
             "task": record.task,
+            "goal": (
+                {
+                    **record.goal.model_dump(mode="json"),
+                    "status": "active" if recovering else subagent_goal_state(record),
+                }
+                if record.goal is not None
+                else None
+            ),
             "status": state,
             "parent_session_id": record.parent_session_id,
             "parent_turn_id": record.parent_turn_id,
@@ -1904,6 +2070,8 @@ class SubagentService:
         }
         if record.rounds > 1:
             payload["round"] = record.rounds
+        if record.goal is not None:
+            payload["goal_status"] = subagent_goal_state(record)
         if record.status != ChatSubagentStatus.RUNNING:
             payload["steps"] = (await self._steps(record))[0]
             return payload
@@ -2035,7 +2203,7 @@ class SubagentService:
         return DeliveryItem(
             key=header["subagent_id"],
             merge_key=header["subagent_id"],
-            text=record.result or "",
+            text=_report_body(record),
             make=make,
             source=record,
         )
@@ -2372,6 +2540,7 @@ class SubagentService:
         reasoning_effort: str | None = None,
         capabilities: dict[str, Any] | None = None,
         tier: str | None = None,
+        goal: Any = None,
     ) -> ChatSubagent:
         if not invocation.chat_turn_id:
             raise ToolNotPermitted(
@@ -2399,6 +2568,7 @@ class SubagentService:
                     capabilities=capabilities,
                     available_mcp_ids=available_mcp_ids,
                     tier=tier,
+                    goal=goal,
                 )
         finally:
             if not lock.locked() and self._start_locks.get(key) is lock:
@@ -2415,6 +2585,7 @@ class SubagentService:
         capabilities: dict[str, Any] | None = None,
         available_mcp_ids: list[str],
         tier: str | None = None,
+        goal: Any = None,
     ) -> ChatSubagent:
         from .chat import ChatCompletionRequest, ChatRequestMessage
 
@@ -2464,6 +2635,11 @@ class SubagentService:
                 "this child was not assigned subagents", rule="subagents.turned_off"
             )
         _refuse_when_closed(parent_turn)
+        child_goal = _goal_selection(
+            goal,
+            required=snapshot.get(SUBAGENT_GOALS_OFFERED_KEY) is True
+            and await self._turn_goal_id(parent_turn) is not None,
+        )
         limit = self._limit(parent_turn)
         mcp_server_ids = [
             item for item in snapshot.get("mcp_server_ids", []) if isinstance(item, str)
@@ -2611,10 +2787,10 @@ class SubagentService:
                     ensure_ascii=False,
                 )
         if not plan_context and parent_turn.goal_id:
-            goal = await self.store.get(ChatGoal, parent_turn.goal_id)
-            if goal.plan:
+            main_goal = await self.store.get(ChatGoal, parent_turn.goal_id)
+            if main_goal.plan:
                 plan_context = "Main goal's plan:\n" + "\n".join(
-                    f"{index}. {step}" for index, step in enumerate(goal.plan, 1)
+                    f"{index}. {step}" for index, step in enumerate(main_goal.plan, 1)
                 )
         if not isinstance(plan_context, str):
             plan_context = ""
@@ -2656,6 +2832,7 @@ class SubagentService:
                 "subagent_parent_session_id": parent_session.id,
                 "subagent_parent_turn_id": parent_turn.id,
                 "planning_enabled": parent_request["planning_enabled"],
+                **({SUBAGENT_GOAL_KEY: True} if child_goal is not None else {}),
                 **({"control_assistant": True} if butler_child else {}),
                 # A Butler child in Butler's own project works on its parent's
                 # focus project; without it the child would act on Butler's.
@@ -2685,6 +2862,7 @@ class SubagentService:
             reasoning_effort=effort,
             name=label,
             task=_bounded(task, 20_000),
+            goal=child_goal,
             parent_request=parent_request,
         )
         async with self.store.transaction() as transaction:
@@ -2699,6 +2877,9 @@ class SubagentService:
         )
         if plan_context:
             content += f"\n\n{plan_context}\nFollow the delegated task within this plan; report progress to the main agent."
+        if child_goal is not None:
+            # First, so a bounded prompt never loses it.
+            content = f"{_goal_brief(child_goal)}\n\nTask:\n{content}"
         child_turn_id: str | None = None
         try:
             if harness_id:
@@ -2829,12 +3010,9 @@ class SubagentService:
 
         siblings = list(siblings)
         goal: ChatGoal | None = None
-        goal_id = parent_turn.goal_id if parent_turn is not None else None
-        if parent_turn is not None and goal_id is None:
-            parent_session = await self.store.get(ChatSession, parent_turn.session_id)
-            parent_record = await self._for_child_session(parent_session)
-            if parent_record is not None:
-                goal_id = await self._ancestor_goal_id(parent_record)
+        goal_id = (
+            await self._turn_goal_id(parent_turn) if parent_turn is not None else None
+        )
         if goal_id is not None:
             try:
                 goal = await self.store.get(ChatGoal, goal_id)
@@ -3090,6 +3268,8 @@ class SubagentService:
             "status": record.status.value,
             "note": note,
         }
+        if record.goal is not None:
+            output["goal_status"] = subagent_goal_state(record)
         if record.parent_request.get("tier_note"):
             output["tier_note"] = record.parent_request["tier_note"]
         if record.parent_request.get("tier") == "deep" and not harness:
@@ -3105,9 +3285,14 @@ class SubagentService:
         parent_turn_id: str | None,
         usage: ChatTokenUsage | None = None,
         report: str | None = None,
+        continue_goal: bool = False,
     ) -> ChatSubagent:
         """Run the child again, in its own conversation, on the parent's
         unread messages. The record is running again when this returns.
+
+        ``continue_goal`` starts the round without a message: the child's
+        last one ended before it declared its goal's outcome. A round started
+        by a message reopens a goal the child had declared.
 
         The new round clears the record's report. ``report``, or a finished
         round's report the parent has not received, becomes a message to the
@@ -3138,7 +3323,7 @@ class SubagentService:
             ChatSubagentMessageDirection.TO_CHILD,
             ChatSubagentMessageStatus.PENDING,
         )
-        if not pending:
+        if not pending and not (continue_goal and record.goal is not None):
             raise RuntimeError("there is no unread message to start a round with")
         body = (
             pending[0].content
@@ -3147,6 +3332,21 @@ class SubagentService:
                 f"{index}. {item.content}" for index, item in enumerate(pending, 1)
             )
         )
+        if pending:
+            prompt = (
+                "The delegating assistant sent you "
+                + ("a message" if len(pending) == 1 else "messages")
+                + f" after your last report:\n\n{body}"
+            )
+            if record.goal is not None:
+                prompt = (
+                    "Your goal is open again, with the message below. The message "
+                    "takes precedence where they differ.\n\n"
+                    f"{_goal_brief(record.goal)}\n\n{prompt}"
+                )
+        else:
+            assert record.goal is not None
+            prompt = _goal_continue_prompt(record.goal)
         model = record.model
         provider_id = record.provider_profile_id
         if not model or not provider_id:
@@ -3166,12 +3366,7 @@ class SubagentService:
                 engagement_id=record.engagement_id,
                 profile_id=record.harness_profile_id,
                 model=model,
-                prompt=_bounded(
-                    "The delegating assistant sent you "
-                    + ("a message" if len(pending) == 1 else "messages")
-                    + f" after your last report:\n\n{body}",
-                    60_000,
-                ),
+                prompt=_bounded(prompt, 60_000),
                 chat_session_id=child.id,
                 harness_session_id=child.harness_session_id,
                 control_assistant=child.metadata.get("control_assistant") is True,
@@ -3201,12 +3396,7 @@ class SubagentService:
                     messages=[
                         ChatRequestMessage(
                             role=ChatRole.USER,
-                            content=_bounded(
-                                "The delegating assistant sent you "
-                                + ("a message" if len(pending) == 1 else "messages")
-                                + f" after your last report:\n\n{body}",
-                                60_000,
-                            ),
+                            content=_bounded(prompt, 60_000),
                         )
                     ],
                     include_knowledge=bool(flags.get("include_knowledge")),
@@ -3263,6 +3453,22 @@ class SubagentService:
                     "reported_at": None,
                     "child_turn_id": next_turn.id,
                     "rounds": latest.rounds + 1,
+                    **(
+                        {
+                            "goal": latest.goal.model_copy(
+                                update={
+                                    "status": "active",
+                                    "summary": "",
+                                    "evidence": [],
+                                    "continuations": 0
+                                    if pending
+                                    else latest.goal.continuations + 1,
+                                }
+                            )
+                        }
+                        if latest.goal is not None
+                        else {}
+                    ),
                     **({"usage": usage} if usage is not None else {}),
                     **(
                         {"parent_turn_id": parent_turn_id}
@@ -4702,6 +4908,28 @@ class SubagentService:
                 if deliver:
                     await self._deliver(record)
                 return
+        elif status == ChatSubagentStatus.COMPLETED and await self._goal_continues(
+            record
+        ):
+            try:
+                (await self._charge_parent_goal(record, turn))
+                await self._start_round(
+                    record, parent_turn_id=None, usage=usage, continue_goal=True
+                )
+            except SubagentRoundSuperseded:  # diagnostic-expected: a stop or another settle owns the record; record this round's outcome
+                pass
+            except Exception as exc:
+                # Its report goes out with the goal still open, so the parent
+                # knows the work is not done.
+                record_caught_exception(
+                    "chat",
+                    "chat.subagent.goal_round_start_failed",
+                    "A subagent with an open goal could not start another round.",
+                    exc,
+                    stage="subagent-goal",
+                )
+            else:
+                return
         (await self._close_child_messages(record, unread_note))
         goal_id = await self._ancestor_goal_id(record)
         pending_charge = (
@@ -4729,6 +4957,275 @@ class SubagentService:
             await self._deliver(record)
             await self._propagate_descendant_report(record)
 
+    async def _goal_continues(self, record: ChatSubagent) -> bool:
+        """Whether a finished round leaves a goal the child should go on with."""
+
+        if (
+            record.goal is None
+            or record.goal.status != "active"
+            or record.goal.continuations >= SUBAGENT_GOAL_CONTINUATIONS
+            or self.chat.shutting_down
+            or record.id in self._stopping
+            or _retracted(record)
+        ):
+            return False
+        goal_id = await self._ancestor_goal_id(record)
+        if goal_id is None:
+            return True
+        try:
+            goal = await self.store.get(ChatGoal, goal_id)
+        except NotFoundError:  # diagnostic-expected: the parent's goal was removed; nothing drives this one
+            return False
+        return goal.status == ChatGoalStatus.RUNNING
+
+    async def start_for_supervisor(
+        self,
+        parent_session_id: str,
+        *,
+        task: str,
+        goal: dict[str, Any],
+        name: str | None = None,
+        context: str | None = None,
+        reasoning_effort: str | None = None,
+        capabilities: dict[str, Any] | None = None,
+        tier: str | None = None,
+        request_id: str,
+        supervisor: str = "Butler",
+    ) -> ChatSubagent:
+        """Start a subagent under a main agent on its supervisor's behalf.
+
+        It is the main agent's subagent: same runtime choice, limits and
+        budget as one it started, and its reports go to it. The main agent is
+        told about it, so it neither repeats the work nor is surprised by the
+        report.
+        """
+
+        await self.store.get(ChatSession, parent_session_id)
+        turns = await self.store.list_session_entities(
+            ChatTurn, parent_session_id, newest_first=True, limit=50
+        )
+        goals = await self.store.find_entities(
+            ChatGoal, {"session_id": parent_session_id}, limit=1
+        )
+        main_goal = goals[0] if goals else None
+        if main_goal is not None and main_goal.status in {
+            ChatGoalStatus.DRAFT,
+            ChatGoalStatus.PAUSED,
+            ChatGoalStatus.BLOCKED,
+        }:
+            raise ConflictError(
+                f"the main goal is {main_goal.status.value}; start or resume it "
+                "before giving it a subagent"
+            )
+        driving = next(
+            (
+                turn
+                for turn in turns
+                if main_goal is None
+                or main_goal.status != ChatGoalStatus.RUNNING
+                or turn.goal_id == main_goal.id
+            ),
+            None,
+        )
+        if driving is None:
+            raise ConflictError(
+                "this chat has not run a turn yet; start it before giving it a subagent"
+            )
+        # Checked here too: outside goal mode a start may leave the goal out.
+        _goal_selection(goal, required=True)
+        key = f"supervisor-subagent:{parent_session_id}:{request_id}"
+        record = await self.start(
+            ToolInvocation(
+                engagement_id=driving.engagement_id,
+                run_id=driving.id,
+                origin=ToolCallOrigin.CHAT,
+                chat_session_id=parent_session_id,
+                chat_turn_id=driving.id,
+                tool_name="start_subagent",
+                workspace=Path("."),
+                idempotency_key=key,
+            ),
+            task=task,
+            name=name,
+            context=context,
+            reasoning_effort=reasoning_effort,
+            capabilities=capabilities,
+            tier=tier,
+            goal=goal,
+        )
+        assert record.goal is not None
+        await self._tell_parent(
+            record,
+            f"{supervisor} started this subagent for you. Its report comes to you. "
+            f"Do not repeat its work.\nGoal: {record.goal.objective}",
+            key,
+        )
+        return await self.get(record.id)
+
+    async def edit_goal(
+        self,
+        parent_session_id: str,
+        subagent_id: str,
+        *,
+        objective: str | None = None,
+        completion_criteria: list[str] | None = None,
+        expected_goal_revision: int,
+        supervisor: str = "Butler",
+    ) -> ChatSubagent:
+        """Change, or first give, a subagent's goal and have it work on that.
+
+        The goal is open again. A working subagent hears the change before its
+        next step; a finished one starts another round. Its main agent is told.
+        """
+
+        record = await self._owned(parent_session_id, subagent_id)
+        current = record.goal
+        revision = current.revision if current is not None else 0
+        if revision != expected_goal_revision:
+            raise ConflictError(
+                "this subagent's goal changed; read it again before editing"
+            )
+        if objective is None and completion_criteria is None:
+            raise ValueError("give a new objective or completion_criteria")
+        goal = _goal_selection(
+            {
+                "objective": objective
+                if objective is not None
+                else (current.objective if current else None),
+                "completion_criteria": completion_criteria
+                if completion_criteria is not None
+                else (current.completion_criteria if current else None),
+            },
+            required=True,
+        )
+        assert goal is not None
+        goal = goal.model_copy(update={"revision": revision + 1})
+        finished = record.status in CHAT_SUBAGENT_TERMINAL_STATUSES
+        if finished:
+            goal_id = await self._ancestor_goal_id(record)
+            if goal_id is not None:
+                main_goal = await self.store.get(ChatGoal, goal_id)
+                if main_goal.status != ChatGoalStatus.RUNNING:
+                    raise ConflictError(
+                        f"the main goal is {main_goal.status.value}, so this finished "
+                        "subagent cannot start another round; resume the main goal "
+                        "first"
+                    )
+        if current is None:
+            child = await self.store.get(ChatSession, record.child_session_id)
+            await revise_latest(
+                self.store,
+                ChatSession,
+                child.id,
+                lambda latest: {
+                    "metadata": {**latest.metadata, SUBAGENT_GOAL_KEY: True}
+                },
+            )
+        record = await revise_latest(
+            self.store, ChatSubagent, record.id, lambda _: {"goal": goal}
+        )
+        self._notify()
+        change = f"{supervisor} changed your goal."
+        await self.send_to_child(
+            parent_session_id,
+            record.id,
+            # A new round's prompt states the goal itself.
+            change if finished else f"{change}\n\n{_goal_brief(goal)}",
+            parent_turn_id=None,
+        )
+        await self._tell_parent(
+            record,
+            f"{supervisor} changed this subagent's goal, and it is working on it. "
+            f"Its report comes to you.\nGoal: {goal.objective}\nCompletion "
+            "criteria:\n" + "\n".join(f"- {item}" for item in goal.completion_criteria),
+            f"supervisor-goal-edit:{record.id}:{goal.revision}",
+        )
+        return await self.get(record.id)
+
+    async def _tell_parent(self, record: ChatSubagent, content: str, key: str) -> None:
+        """Send the main agent a note about its subagent, once per ``key``."""
+
+        if await self._existing_message(record, key) is not None:
+            return
+        await self._add_message(
+            record,
+            ChatSubagentMessageDirection.TO_PARENT,
+            _bounded(content, MESSAGE_CHARACTERS),
+            idempotency_key=key,
+        )
+        await self._deliver(await self.get(record.id))
+
+    async def report_goal_outcome(self, invocation: ToolInvocation) -> dict[str, Any]:
+        """Record what a subagent declares about its own goal."""
+
+        record = await self._invoking_child(invocation)
+        if record.goal is None:
+            raise ToolNotPermitted(
+                "this subagent was given no goal", rule="subagents.no_goal"
+            )
+        criteria = record.goal.completion_criteria
+        outcome = invocation.arguments.get("outcome")
+        summary = invocation.arguments.get("summary")
+        evidence = invocation.arguments.get("evidence") or []
+        if (
+            outcome not in {"met", "blocked"}
+            or not isinstance(summary, str)
+            or not summary.strip()
+            or not isinstance(evidence, list)
+            or not all(isinstance(item, str) and item.strip() for item in evidence)
+        ):
+            raise refused_before_execution(
+                InvalidToolArguments(
+                    "report outcome met or blocked, a summary and text evidence"
+                )
+            )
+        if outcome == "met" and len(evidence) != len(criteria):
+            raise refused_before_execution(
+                InvalidToolArguments(
+                    f"met needs one evidence item for each of the {len(criteria)} "
+                    "completion criteria, in order"
+                )
+            )
+        if self.active(await self.descendants_for_session(record.child_session_id)):
+            raise ToolNotPermitted(
+                "wait for your own working subagents before declaring the outcome",
+                rule="subagents.goal_children",
+            )
+
+        def declare(latest: ChatSubagent) -> dict[str, Any] | None:
+            if (
+                latest.goal is None
+                or latest.child_turn_id != invocation.chat_turn_id
+                or latest.status in CHAT_SUBAGENT_TERMINAL_STATUSES
+            ):
+                raise ToolNotPermitted(
+                    "this subagent round has already ended",
+                    rule="subagents.round_ended",
+                )
+            return {
+                "goal": latest.goal.model_copy(
+                    update={
+                        "status": outcome,
+                        "summary": _bounded(summary.strip(), 4_000),
+                        "evidence": [
+                            _bounded(item.strip(), 1_000)
+                            for item in evidence[: len(criteria)]
+                        ]
+                        if outcome == "met"
+                        else [],
+                    }
+                )
+            }
+
+        await revise_latest(self.store, ChatSubagent, record.id, declare)
+        self._notify()
+        return {
+            "recorded": True,
+            "outcome": outcome,
+            "next_action": "Give your final report now. The delegating assistant "
+            "receives it with this outcome.",
+        }
+
     async def _propagate_descendant_report(self, record: ChatSubagent) -> None:
         """Tell every ancestor when a nested child settles after its parent."""
 
@@ -4748,8 +5245,8 @@ class SubagentService:
                         ChatSubagentMessageDirection.TO_PARENT,
                         f"Nested subagent {record.name} ({record.id}) {record.status.value}.\n"
                         + (
-                            f"Report: {_report_excerpt(record.result, MESSAGE_CHARACTERS - 500)}"
-                            if record.result
+                            f"Report: {_report_excerpt(_report_body(record), MESSAGE_CHARACTERS - 500)}"
+                            if _report_body(record)
                             else "No report was produced."
                         )
                         + (f"\nError: {record.error}" if record.error else ""),
@@ -4920,6 +5417,15 @@ class SubagentService:
                 exc,
                 stage="subagent-settle",
             )
+
+    async def _turn_goal_id(self, turn: ChatTurn) -> str | None:
+        """The goal a turn works on: its own, or the one its supervisors serve."""
+
+        if turn.goal_id is not None:
+            return turn.goal_id
+        session = await self.store.get(ChatSession, turn.session_id)
+        record = await self._for_child_session(session)
+        return await self._ancestor_goal_id(record) if record is not None else None
 
     async def _ancestor_goal_id(self, record: ChatSubagent) -> str | None:
         """A descendant spends the same goal budget as its root supervisor."""
@@ -5919,7 +6425,10 @@ class SubagentService:
     async def _report_text(self, record: ChatSubagent) -> str:
         """A finished subagent's report, with exactly what went wrong."""
 
-        parts = [record.result or ("" if record.error else "No report was produced.")]
+        parts = [
+            _goal_outcome_text(record),
+            record.result or ("" if record.error else "No report was produced."),
+        ]
         if record.error:
             parts.append(f"Error: {record.error}")
         details = _failure_lines(
@@ -6506,6 +7015,43 @@ def _refuse_when_closed(turn: ChatTurn) -> None:
         )
 
 
+class SupervisorSubagentGoalFields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str = Field(min_length=1, max_length=4_000)
+    completion_criteria: list[str] = Field(min_length=1, max_length=20)
+
+
+class SupervisorSubagentStart(BaseModel):
+    """A subagent the operator or Butler gives a main agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task: str = Field(min_length=1, max_length=20_000)
+    goal: SupervisorSubagentGoalFields
+    name: str | None = Field(default=None, max_length=120)
+    context: str | None = Field(default=None, max_length=40_000)
+    # What the child may use, as in start_subagent. Omitted fields are
+    # inherited from the main agent; Core refuses anything it does not have.
+    capabilities: dict[str, Any] | None = None
+    reasoning_effort: str | None = Field(default=None, max_length=20)
+    tier: str | None = Field(default=None, max_length=20)
+    request_id: str = Field(min_length=8, max_length=120)
+
+
+class SupervisorSubagentGoal(BaseModel):
+    """A change to one subagent's goal; omitted fields keep their value."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str | None = Field(default=None, min_length=1, max_length=4_000)
+    completion_criteria: list[str] | None = Field(
+        default=None, min_length=1, max_length=20
+    )
+    # The goal's revision; 0 when the subagent has no goal yet.
+    expected_goal_revision: int = Field(ge=0)
+
+
 class SubagentBroker:
     def __init__(self, service: SubagentService):
         self.service = service
@@ -6546,6 +7092,10 @@ class SubagentBroker:
             raise SubagentWaitPending(
                 wait, "Waiting for the delegating assistant to reply."
             )
+        if name == SUBAGENT_GOAL_TOOL_NAME:
+            return ToolExecutionResult(
+                output=(await self.service.report_goal_outcome(invocation))
+            )
         if name == "read_parent_messages":
             return ToolExecutionResult(
                 output=(await self.service.read_parent_messages(invocation))
@@ -6567,6 +7117,7 @@ class SubagentBroker:
                 tier=arguments.get("tier")
                 if isinstance(arguments.get("tier"), str)
                 else None,
+                goal=arguments.get("goal"),
             )
             return ToolExecutionResult(
                 output=self.service.start_output(record, harness=False)
@@ -6713,9 +7264,10 @@ def subagent_specs() -> dict[str, ToolSpec]:
                     "enum": [*SUBAGENT_TIERS, None],
                     "description": SUBAGENT_TIER_DESCRIPTION,
                 },
+                "goal": subagent_goal_schema(nullable=True),
                 "capabilities": subagent_capabilities_schema(),
             },
-            optional=frozenset({"capabilities", "tier"}),
+            optional=frozenset({"capabilities", "goal", "tier"}),
         ),
         _spec(
             "wait_subagents",
@@ -6762,7 +7314,7 @@ def subagent_specs() -> dict[str, ToolSpec]:
     return {spec.name: spec for spec in specs}
 
 
-def subagent_child_specs() -> dict[str, ToolSpec]:
+def subagent_child_specs(*, goal: bool = False) -> dict[str, ToolSpec]:
     specs = [
         _spec(
             "message_parent",
@@ -6787,6 +7339,27 @@ def subagent_child_specs() -> dict[str, ToolSpec]:
             {},
         ),
     ]
+    if goal:
+        specs.append(
+            _spec(
+                SUBAGENT_GOAL_TOOL_NAME,
+                "Declare the outcome of your goal, just before your final report. "
+                "met: every completion criterion holds, with one evidence item for "
+                "each, in order. blocked: something you cannot resolve stops you; "
+                "say what is needed. Core starts you again if you finish without it.",
+                {
+                    "outcome": {"type": "string", "enum": ["met", "blocked"]},
+                    "summary": {"type": "string", "minLength": 1, "maxLength": 4_000},
+                    "evidence": {
+                        "type": ["array", "null"],
+                        "maxItems": 20,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 1_000},
+                        "description": "For met: what shows each criterion holds.",
+                    },
+                },
+                optional=frozenset({"evidence"}),
+            )
+        )
     return {spec.name: spec for spec in specs}
 
 
@@ -6829,6 +7402,7 @@ def subagent_child_components(
     engagement_id: str,
     workspace: Path,
     scope: ScopePolicy | None = None,
+    goal: bool = False,
 ) -> RuntimeToolComponents:
     """The tools every subagent turn gets to talk to its parent.
 
@@ -6840,7 +7414,7 @@ def subagent_child_components(
         broker=SubagentBroker(service),
         scope=require_project_scope(scope, "Subagent reply"),
         workspace=workspace,
-        specs=subagent_child_specs(),
+        specs=subagent_child_specs(goal=goal),
         runtime_digest="",
     )
 
@@ -6858,6 +7432,9 @@ __all__ = [
     "SUBAGENT_TOOLS_CONTRACT",
     "SUBAGENT_CHILD_INSTRUCTIONS",
     "SUBAGENT_CHILD_TOOL_NAMES",
+    "SUBAGENT_GOAL_KEY",
+    "SUBAGENT_GOAL_TOOL_NAME",
+    "SUBAGENT_GOALS_OFFERED_KEY",
     "FOLLOW_UP_WAITING_NOTE",
     "SUBAGENT_EFFORT_DESCRIPTION",
     "SUBAGENT_LIMIT_CEILING",
@@ -6881,6 +7458,7 @@ __all__ = [
     "pack_delivery",
     "provider_result_fits",
     "subagent_child_components",
+    "subagent_goal_state",
     "subagent_child_specs",
     "subagent_components",
     "subagent_limit",

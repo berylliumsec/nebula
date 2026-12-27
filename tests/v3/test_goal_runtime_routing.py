@@ -1105,7 +1105,13 @@ async def test_harness_goal_turn_uses_provider_subagents(tmp_path, monkeypatch):
                 return "child"
             started = _payload(
                 await connection.call(
-                    "subagent.start", task="Count the routes", name="Routes"
+                    "subagent.start",
+                    task="Count the routes",
+                    name="Routes",
+                    goal={
+                        "objective": "Count the routes",
+                        "completion_criteria": ["The count is reported"],
+                    },
                 )
             )
             seen["started"] = started

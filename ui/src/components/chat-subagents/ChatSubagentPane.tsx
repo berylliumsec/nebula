@@ -31,6 +31,8 @@ interface ChatSubagentPaneProps {
   limit?: number;
 }
 
+const GOAL_LABELS = { active: "working on it", met: "met", blocked: "blocked", not_met: "not met" };
+
 function statusIcon(status: string) {
   if (status === "running") return <LoaderCircle className="spin" size={15} aria-hidden="true" />;
   if (status === "waiting_approval") return <span className="chat-subagent-dot" data-tone="waiting_approval" aria-hidden="true" />;
@@ -149,6 +151,7 @@ export function ChatSubagentPane({
               <strong>{subagent.name}</strong>
               <small>
                 {statusLabel(subagent.status)}
+                {finished && subagent.goal ? ` · goal ${GOAL_LABELS[subagent.goal.status]}` : ""}
                 {subagent.status === "running" && subagent.stepCount > 0 ? ` · step ${subagent.stepCount}` : ""}
                 {` · ${elapsedLabel(subagent.elapsedSeconds)}`}
                 {subagent.usage.totalTokens ? ` · ${compactTokens(subagent.usage.totalTokens)} tokens` : ""}
@@ -179,6 +182,12 @@ export function ChatSubagentPane({
             </ol>}
 
             {!compact && subagent.task && <p className="chat-subagent-task">{subagent.task}</p>}
+            {subagent.goal && <div className="chat-subagent-capabilities">
+              <strong>Goal · {GOAL_LABELS[subagent.goal.status]}</strong>
+              <span>{subagent.goal.objective}</span>
+              <ul>{subagent.goal.completionCriteria.map((item, index) => <li key={index}>{item}</li>)}</ul>
+              {subagent.goal.summary && <span>{subagent.goal.summary}</span>}
+            </div>}
             {subagent.capabilities && <p className="chat-subagent-capabilities">
               <strong>Assigned capabilities</strong>
               {subagent.capabilities.toolNames && <span>Tools: {subagent.capabilities.toolNames.join(", ") || "none"}</span>}

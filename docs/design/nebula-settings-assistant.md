@@ -1652,6 +1652,19 @@ conversation. Reloading preserves the same case and investigation, and restartin
 Core reattaches to existing investigation turns rather than duplicating work.
 
 
+## Subagent goals
+
+A subagent that a goal's main agent starts always has a goal of its own, with
+completion criteria; Core refuses the start without one. Core keeps it working
+until it declares the goal met or blocked, and reports to the main agent. Open a
+subagent in the Subagents drawer to read its goal and state. Butler mode's board
+lists only main goals. Ask Butler to give a main agent a subagent
+(`nebula.work.start_subagent`), to change a subagent's goal
+(`nebula.work.update_subagent_goal`), or to watch one
+(`nebula.monitors.create` with `subagent_id`): only a watched subagent's blocked
+or unmet goal wakes Butler. Subagents started before this feature keep working
+without a goal.
+
 ## Monitoring goals from a Butler thread
 
 A **monitor** keeps a standing instruction in one Butler thread, such as "watch

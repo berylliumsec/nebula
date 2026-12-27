@@ -1242,7 +1242,7 @@
       "butler": {
         "discover": "nebula.work.subagents",
         "read": "nebula.work.subagent",
-        "change": "nebula.work.stop_subagent and nebula.work.stop_subagents"
+        "change": "nebula.work.start_subagent, nebula.work.update_subagent_goal, nebula.work.stop_subagent and nebula.work.stop_subagents"
       },
       "authority": "Selected project and exact delegated-child identity; parent owns guidance and Core cancellation; child stop does not authorize another project",
       "observed_result_test": "tests/v3/test_control_assistant_work.py::test_subagent_stop_reads_back_and_rejects_another_project",

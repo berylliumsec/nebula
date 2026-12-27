@@ -4083,6 +4083,8 @@ export interface ChatSubagentView {
     maxActiveSubagents?: number | null;
     skills?: { name: string; path: string }[];
   };
+  /** The child's own goal; Core requires one while the parent works on a goal. */
+  goal?: { objective: string; completionCriteria: string[]; status: "active" | "met" | "blocked" | "not_met"; summary: string };
   stepCount: number;
   /** The last few tool steps Core kept for the operator, newest last. */
   recentSteps: ChatSubagentStep[];

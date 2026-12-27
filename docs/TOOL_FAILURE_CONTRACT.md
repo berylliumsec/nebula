@@ -147,6 +147,7 @@ call.
 | The parent's goal token budget is used up (its subagents spend it, #570) | `budget_exhausted` (`goal_tokens`) |
 | The turn's catalog search and load allowance is used up | `budget_exhausted` (`catalog_discovery_calls_per_turn`) |
 | Subagents turned off for the conversation, a subagent starting its own, no provider model, no provider chat turn | `permission_denied` |
+| A start without `goal` while the conversation works on a goal | `invalid_arguments` (`subagents.goal_required`, before execution) |
 | `message_parent` from outside a subagent or after its round ended | `permission_denied` |
 | Agent messaging turned off, outside a chat, or for another project | `permission_denied` |
 | Blank task or message, unknown subagent or peer id, unknown `reasoning_effort`, nothing to wait for | `invalid_arguments` (before execution) |

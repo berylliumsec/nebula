@@ -4204,6 +4204,9 @@ class ButlerMonitor(Entity):
     target_kind: Literal["goal", "project"]
     target_project_id: str = Field(min_length=1, max_length=200)
     target_goal_id: str | None = Field(default=None, max_length=200)
+    # Narrows a goal monitor to one of that goal's subagents: it wakes on what
+    # the subagent's own goal does, not on the main goal.
+    target_subagent_id: str | None = Field(default=None, max_length=200)
     # Display names saved at creation so a list never needs another project.
     target_label: str = Field(min_length=1, max_length=500)
     project_label: str = Field(default="", max_length=500)
@@ -5074,6 +5077,26 @@ CHAT_SUBAGENT_TERMINAL_STATUSES = frozenset(
 )
 
 
+class ChatSubagentGoal(NebulaModel):
+    """What a subagent must achieve, and what it declared about it.
+
+    ``active`` until the subagent declares an outcome. Core starts another
+    round while it is; a finished subagent whose goal is still active ended
+    without meeting it.
+    """
+
+    objective: str = Field(min_length=1, max_length=4_000)
+    completion_criteria: list[str] = Field(min_length=1, max_length=20)
+    status: Literal["active", "met", "blocked"] = "active"
+    summary: str = Field(default="", max_length=4_000)
+    # One entry per completion criterion, in order, once it is met.
+    evidence: list[str] = Field(default_factory=list, max_length=20)
+    # Rounds Core started since the parent's last instruction.
+    # Raised by each edit; the record's own revision changes as the child works.
+    revision: int = Field(default=1, ge=1)
+    continuations: int = Field(default=0, ge=0)
+
+
 class ChatSubagent(Entity):
     """A child conversation delegated by a parent turn.
 
@@ -5102,6 +5125,8 @@ class ChatSubagent(Entity):
     rounds: int = Field(default=1, ge=1)
     name: str = Field(min_length=1, max_length=120)
     task: str = Field(min_length=1, max_length=20_000)
+    # Required for a subagent started while its conversation works on a goal.
+    goal: ChatSubagentGoal | None = None
     status: ChatSubagentStatus = ChatSubagentStatus.RUNNING
     usage: ChatTokenUsage = Field(default_factory=ChatTokenUsage)
     started_at: datetime = Field(default_factory=utc_now)

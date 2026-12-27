@@ -104,6 +104,19 @@ describe("the subagents an operator can see and act on", () => {
     expect(screen.getByText("Assigned capabilities")).toBeInTheDocument();
   });
 
+  it("shows a child's goal, its criteria and how it ended", async () => {
+    const user = userEvent.setup();
+    render(<ChatSubagentPane {...paneProps} subagents={[subagent({
+      status: "completed",
+      goal: { objective: "List every undocumented route", completionCriteria: ["Each route is named"], status: "blocked", summary: "No access to the router files." },
+    })]} />);
+    expect(screen.getByText(/goal blocked/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Map documented API routes/ }));
+    expect(screen.getByText("Goal · blocked")).toBeInTheDocument();
+    expect(screen.getByText("Each route is named")).toBeInTheDocument();
+    expect(screen.getByText("No access to the router files.")).toBeInTheDocument();
+  });
+
   it("opens a child that needs a decision and records the operator's answer", async () => {
     const user = userEvent.setup();
     decideApproval.mockResolvedValue({});

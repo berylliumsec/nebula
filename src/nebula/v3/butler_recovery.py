@@ -741,7 +741,7 @@ async def record_subagent_start_failure(
 ) -> None:
     """Save the exact Core-observed refusal beside the failed tool receipt."""
 
-    from .chat_subagents import SUBAGENTS_CLOSED_KEY
+    from .chat_subagents import SUBAGENT_GOAL_REQUIRED, SUBAGENTS_CLOSED_KEY
 
     if (
         call.tool_name != "subagent.start"
@@ -763,6 +763,9 @@ async def record_subagent_start_failure(
         return
     if turn.request_snapshot.get(SUBAGENTS_CLOSED_KEY) is True:
         # A Mission's final turn starts none by design: nothing to recover.
+        return
+    if getattr(error, "code", None) == SUBAGENT_GOAL_REQUIRED:
+        # The agent repeats the call with a goal: nothing to recover.
         return
     goal = (
         (await _entity_in_transaction(transaction, ChatGoal, turn.goal_id))

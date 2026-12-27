@@ -68,6 +68,7 @@ from nebula.v3.providers import (
     ProviderHealth,
     ProviderKind,
 )
+from nebula.v3.tools import GuidedToolError
 from nebula.v3.storage import NebulaStore, NotFoundError
 from nebula.v3.tool_results import MAX_EXCERPT_BYTES, model_result_bytes
 from nebula.v3.tools import ToolInvocation
@@ -1421,6 +1422,38 @@ async def test_subagent_stop_reads_back_and_rejects_another_project(tmp_path):
     async def scenario():
         with pytest.raises(ValueError, match="this project's work roster"):
             await work.stop_subagent(other.id, record.id)
+        # A chat that never ran has nothing to give a subagent to; Core says so.
+        with pytest.raises(ValueError, match="has not run a turn yet"):
+            await dispatch_work_tool(
+                work,
+                selected.id,
+                "nebula.work.start_subagent",
+                {
+                    "session_id": parent.id,
+                    "task": "Read the code",
+                    "goal": {"objective": "Read it", "completion_criteria": ["Read"]},
+                    "request_id": "request-1",
+                },
+            )
+        goal = {
+            "subagent_id": record.id,
+            "expected_goal_revision": 0,
+            "objective": "Review the code",
+            "completion_criteria": ["Every file is covered"],
+        }
+        with pytest.raises(ValueError, match="this project's work roster"):
+            await dispatch_work_tool(
+                work, other.id, "nebula.work.update_subagent_goal", goal
+            )
+        given = await dispatch_work_tool(
+            work, selected.id, "nebula.work.update_subagent_goal", goal
+        )
+        assert given["goal"]["objective"] == "Review the code"
+        assert given["goal"]["revision"] == 1
+        with pytest.raises(GuidedToolError, match="goal changed"):
+            await dispatch_work_tool(
+                work, selected.id, "nebula.work.update_subagent_goal", goal
+            )
         stopped = await dispatch_work_tool(
             work,
             selected.id,

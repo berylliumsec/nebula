@@ -244,7 +244,12 @@ async def test_provider_chat_does_not_delegate_past_an_exhausted_goal_budget(
         )
         components = prepared.tool_components
         calls = {
-            "start_subagent": {"task": "More.", "name": None, "context": None},
+            "start_subagent": {
+                "task": "More.",
+                "name": None,
+                "context": None,
+                "goal": {"objective": "Do it", "completion_criteria": ["Done"]},
+            },
             # Another round of a finished child is another running subagent.
             "message_subagent": {"subagent_id": finished.id, "message": "Again."},
         }

@@ -135,6 +135,8 @@ _BACKGROUND_CHANGES = frozenset(
         "nebula.work.propose_goal_chat",
         "nebula.work.handoff_goal",
         "nebula.work.create_goal_child",
+        "nebula.work.start_subagent",
+        "nebula.work.update_subagent_goal",
         "nebula.work.stop_subagent",
         "nebula.work.stop_subagents",
         "nebula.work.stop_native_subagent",

@@ -34,6 +34,12 @@ default Butler oversight authority level (`butler-oversight-ui.md`).
   `{kind: "project", project_id}` (any goal in that project). Targets are
   limited to the thread's project and its sub-projects
   (`parent_engagement_id` descendants).
+- `target_subagent_id` (optional, on a goal target): narrows the monitor to one
+  of that goal's subagents. It wakes when that subagent's round ends with its
+  goal met, blocked or not met, never on the main goal's own activity, and it
+  ends when the goal is met. `wake_on` does not apply to it. Without such a
+  monitor a subagent's outcome goes only to its main agent; with one the main
+  agent still gets the report and Butler is told as well.
 - `instruction`: the operator's words, kept verbatim. It holds both the
   condition and what to do, and may be open-ended ("keep me updated").
 - `until`: `done` (Butler decides the instruction is complete) or

@@ -58,6 +58,7 @@ from nebula.v3.providers import ModelRequest, ModelResponse, ModelUsage, ToolCal
 from nebula.v3.storage import NebulaStore
 from nebula.v3.tools import ToolCallOrigin, ToolInvocation
 from tests.v3.test_chat_subagents import (
+    _met,
     RoutedProvider,
     _call,
     _drain,
@@ -828,6 +829,10 @@ async def test_goal_token_budget_stops_subagents_while_they_spend(
                     task="Scan everything.",
                     name="Scan",
                     context=None,
+                    goal={
+                        "objective": "Do it",
+                        "completion_criteria": ["Done"],
+                    },
                 ),
                 _call("p2", "wait_subagents", subagent_ids=None, mode=None),
             ],
@@ -1104,12 +1109,19 @@ async def _waiting_parent(tmp_path: Path):
 
     provider = RoutedProvider(
         parent=[
-            _call("s", "start_subagent", task="Job", name="Worker", context=None),
+            _call(
+                "s",
+                "start_subagent",
+                task="Job",
+                name="Worker",
+                context=None,
+                goal={"objective": "Do it", "completion_criteria": ["Done"]},
+            ),
             _call("w", "wait_subagents", subagent_ids=None, mode=None),
             _call("f", "finish_response"),
             _response(text="All done."),
         ],
-        child=[_response(text="Report.")],
+        child=[_met("met"), _response(text="Report.")],
     )
     provider.child_gate = asyncio.Event()
     store, project, _, chat = await _setup(tmp_path, provider)
