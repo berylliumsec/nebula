@@ -379,6 +379,11 @@ async def validate_rows(
         default.subagents or default.deep_subagents or default.fallback
     ):
         raise GoalModelsError("Any stage: choose a main runtime first")
+    try:
+        policy_from_rows(default, stages)
+    except ValueError as exc:
+        # Never save rows routing cannot load: they would stop all routing.
+        raise GoalModelsError(f"Goal routing cannot use these rows: {exc}") from exc
 
 
 def _runtime_key(runtime: GoalModelRuntime) -> tuple[str, str, str]:
@@ -440,8 +445,9 @@ def render_rows(
     lines.append(
         "Where a stage lists several models (first is preferred), a goal on any "
         "of them stays there: move goals between them as quota and credits "
-        "require. Core moves an unpinned goal on none of them to the first at "
-        "its next turn. A goal moved to a model its stage does not list is "
+        "require. Core moves an unpinned goal on none of them to the first one "
+        "that can run at its next turn, and moves a goal whose account is out "
+        "of usage to the same model on another listed account. A goal moved to a model its stage does not list is "
         "pinned there until it is moved back to a listed model. A goal pinned "
         "to its runtime (the operator's Pin in Goal models, or "
         "route_goal_runtime release) keeps its model, effort and subagent "

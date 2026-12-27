@@ -936,7 +936,10 @@ scheduled check-in applies the saved rows, and each unpinned goal then moves
 to its stage's runtime after its running turn. A row may list several
 models, first preferred (`alternatives` in the row): a goal on any of them
 stays there, so Butler moves goals between them by quota and credits, and a
-goal on none of them moves to the first. A goal moved to a model its stage
+goal on none of them moves to the first that is ready. To use every Claude
+account, list the model once per account: when a goal's account runs out of
+usage, Core moves an unpinned goal to the same model on another listed
+account, and only then to the rate-limited runtime. A goal moved to a model its stage
 does not list stays pinned until it is back on a listed model; Pin and Unpin in the section's off-model list do the same through
 `POST /chat/sessions/{id}/goal/runtime-route` (`release`, `auto`). A
 pinned goal keeps its model, effort and subagent runtime: Butler's quota and

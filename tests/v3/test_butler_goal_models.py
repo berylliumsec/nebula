@@ -408,3 +408,174 @@ async def test_unpinning_on_a_listed_model_ignores_an_unavailable_first_model(tm
             )
     finally:
         await env.close()
+
+
+def _on(profile_id: str) -> dict:
+    return {**HARNESS, "profile_id": profile_id}
+
+
+ACCOUNTS_ROW = {
+    "stage": "Validation",
+    "main": HARNESS,
+    "alternatives": [_on("claude-2"), _on("claude-3")],
+}
+
+
+async def _accounts(env) -> None:
+    """Two more Claude accounts beside the fixture's ``claude``."""
+
+    from nebula.v3.domain import HarnessProfile
+
+    first = await env.store.get(HarnessProfile, "claude")
+    for name in ("claude-2", "claude-3"):
+        await env.store.create(
+            HarnessProfile.model_validate(
+                {**first.model_dump(exclude={"revision"}), "id": name, "name": name}
+            )
+        )
+
+
+async def _fail_turn_state(env, profile_id: str, reason: str) -> None:
+    from nebula.v3.domain import HarnessProfile
+
+    profile = await env.store.get(HarnessProfile, profile_id)
+    await env.store.update(
+        HarnessProfile,
+        profile_id,
+        {
+            "capabilities": profile.capabilities.model_copy(
+                update={"turn_state": "failed", "last_turn_failure_reason": reason}
+            )
+        },
+        expected_revision=profile.revision,
+    )
+
+
+async def _claude_window(env, *, remaining: float, resets_in: int) -> None:
+    from datetime import timedelta
+
+    from nebula.v3.domain import HarnessQuotaObservation, utc_now
+
+    await env.store.create(
+        HarnessQuotaObservation(
+            engagement_id="project",
+            harness_profile_id="claude",
+            window_id="seven_day",
+            window_label="Weekly limit",
+            source="claude.RateLimitEvent",
+            used_percent=100 - remaining,
+            remaining_percent=remaining,
+            observed_at=utc_now(),
+            resets_at=utc_now() + timedelta(minutes=resets_in),
+        )
+    )
+
+
+async def test_a_goal_leaves_a_spent_account_for_another_listed_one(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        await _accounts(env)
+        session = await _manual_harness(env, await _provider_goal(env))
+        await _stage(env, session, "validation")
+        await _save_apply(env, tmp_path, [ACCOUNTS_ROW])
+        await _evaluate(env, session)
+        # Another failure moves nothing.
+        await _fail_turn_state(env, "claude", "timeout")
+        assert (await _evaluate(env, session))["outcome"] == "in_policy"
+        assert (await env.store.get(ChatSession, session.id)).harness_profile_id == "claude"
+
+        await _fail_turn_state(env, "claude", "quota_exhausted")
+        await _fail_turn_state(env, "claude-2", "quota_exhausted")
+        await env.chat.runtime_switcher.settle(session.id)
+        moved = await env.store.get(ChatSession, session.id)
+        assert moved.harness_profile_id == "claude-3"
+        assert moved.model == HARNESS_MODEL
+        assert (await _evaluate(env, moved))["outcome"] == "in_policy"
+    finally:
+        await env.close()
+
+
+async def test_unpinning_skips_a_spent_first_account_but_a_pin_stays(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        await _accounts(env)
+        session = await _manual_harness(env, await _provider_goal(env))
+        await _stage(env, session, "validation")
+        await _save_apply(env, tmp_path, [ACCOUNTS_ROW])
+        await routing.route_goal_runtime(
+            env.store, session.id, route="release", reason="Pin", actor="operator"
+        )
+        await _fail_turn_state(env, "claude", "quota_exhausted")
+        assert (await _evaluate(env, session))["outcome"] == "released"
+        assert (await env.store.get(ChatSession, session.id)).harness_profile_id == "claude"
+        await routing.route_goal_runtime(
+            env.store, session.id, route="auto", reason="Unpin", actor="operator"
+        )
+        await env.chat.runtime_switcher.settle(session.id)
+        moved = await env.store.get(ChatSession, session.id)
+        assert moved.harness_profile_id == "claude-2"
+        assert not routing.runtime_pinned(_state(moved))
+    finally:
+        await env.close()
+
+
+@pytest.mark.parametrize(("resets_in", "spent"), [(60, True), (-1, False)])
+async def test_a_spent_account_is_offered_again_after_its_reset(tmp_path, resets_in, spent):
+    env = await _env(tmp_path)
+    try:
+        await _fail_turn_state(env, "claude", "quota_exhausted")
+        assert await routing.account_spent(env.store, "claude")
+        await _claude_window(env, remaining=0, resets_in=resets_in)
+        assert await routing.account_spent(env.store, "claude") is spent
+    finally:
+        await env.close()
+
+
+async def test_a_limited_turn_continues_on_each_listed_account_once(tmp_path):
+    from nebula.v3.chat_goals import GoalWrite
+    from nebula.v3.harnesses import HarnessTurnFailedError
+
+    env = await _env(tmp_path)
+    try:
+        await _accounts(env)
+        session = await _provider_goal(env, mcp=False, step_budget=6)
+        await _stage(env, session, "validation")
+        session = await _manual_harness(env, session)
+        await _save_apply(env, tmp_path, [ACCOUNTS_ROW])
+        await _evaluate(env, session)
+        for _ in range(3):
+            env.adapter.failures.append(
+                HarnessTurnFailedError(
+                    "Claude AI usage limit reached",
+                    vendor_error_info={"subtype": "error", "api_error_status": 429},
+                )
+            )
+        goal = await env.goals.get(session.id)
+        await env.goals.write(
+            session.id, GoalWrite(expected_revision=goal.revision, action="start")
+        )
+        assert await env.runtime.dispatch_running_goal(session.id, "Begin validation")
+        await env.settled()
+        state = _state(await env.store.get(ChatSession, session.id))
+        moves = [
+            event["new_runtime"]["profile_id"]
+            for event in state["events"]
+            if event["action"] == "rate_limit_fallback"
+        ]
+        # Every account once, then it stops: no bounce back to a spent one.
+        assert moves == ["claude-2", "claude-3"]
+        assert set(state[routing.LIMITED_KEY]) >= {"claude", "claude-2"}
+    finally:
+        await env.close()
+
+
+async def test_every_account_on_every_stage_loads_as_a_policy():
+    from nebula.v3.butler_goal_models import GoalModelRow, policy_from_rows
+
+    accounts = [_on(f"claude-{index}") for index in range(8)]
+    row = {"main": accounts[0], "alternatives": accounts[1:], "fallback": PROVIDER}
+    policy = policy_from_rows(
+        GoalModelRow.model_validate(row),
+        [GoalModelRow.model_validate({**row, "stage": f"Stage {n}"}) for n in range(64)],
+    )
+    assert len(policy.routes) == 65 * 9

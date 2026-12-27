@@ -33,7 +33,8 @@ A row may list several models, first preferred (`alternatives`). Each becomes
 a route; the first carries the stage and names the others in `alternatives`.
 A goal on any of them is in policy and stays there, so Butler can move goals
 between a stage's models by quota and credits without pinning them; a goal on
-none of them moves to the first. A goal moved to a model its stage does not
+none of them moves to the first that is ready. List a model once per account
+(for example every Claude profile) to let goals use all of them. A goal moved to a model its stage does not
 list (by Butler for capacity, or by hand) is pinned with
 `release_kind: "hand"`, and Core unpins it once it is back on a listed model.
 A pin placed with the `release` route action stays until it is unpinned
@@ -234,8 +235,20 @@ any of these:
 - a vendor `rateLimitExceeded` or `usageLimitExceeded`
 - error text such as "usage limit", "rate limit" or "hit your limit"
 
-When the goal is owned and on a route that names a `fallback`, Core does these
-things in order:
+An owned goal first continues on the same model on another account its stage
+lists, when one is ready. It stays there: no cooldown is recorded, because that
+account is also in policy. `limited_profiles` in the routing state names the
+accounts this goal was limited on within `fallback_cooldown_seconds`, so spent
+accounts never bounce a goal between them.
+
+The same move happens before a turn when the goal's account is already spent
+(`account_spent`: its last turn failed on a limit, and its reported window has
+not reset). A spent account is offered again once its window resets, because
+only a turn marks it verified. Other failures, such as a timeout, move nothing.
+Pins and named routes are never replaced.
+
+When no other account is ready and the route names a `fallback`, Core does
+these things in order:
 
 1. Records `cooldown` (`route`, `until`).
 2. Switches the goal to the fallback route and records a `rate_limit_fallback`
