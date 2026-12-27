@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 
+from .diagnostics import record_caught_exception
 from .domain import NebulaModel, RunnerProfile
 from .memory_actor import memory_actor
 from .memory_budget import (
@@ -105,6 +107,7 @@ class MemoryApi:
                     permitted_profiles=[item.id for item in profiles if item.enabled],
                     capabilities=self._capabilities(),
                 )
+                await self._limit_host_commands()
                 return {**result.model_dump(mode="json"), "profiles": profiles}
             except MemoryBudgetConflict as error:
                 # diagnostic-expected: revision conflicts require explicit readback.
@@ -179,6 +182,17 @@ class MemoryApi:
             """Running and queued Host commands across every project."""
             response.headers["Cache-Control"] = "private, no-store"
             view = await self.service.host_command_view()
+            if tool_call_id is None and self.host_runner is not None:
+                try:
+                    async with asyncio.timeout(2):
+                        capability = await self.host_runner.capabilities()
+                except TimeoutError:
+                    # diagnostic-expected: a slow runner leaves this unknown.
+                    return view
+                if capability.kernel_enforced:
+                    view = view.model_copy(
+                        update={"total_limit": capability.total_limit}
+                    )
             if tool_call_id is not None:
                 view = view.model_copy(
                     update={
@@ -314,6 +328,27 @@ class MemoryApi:
             )
             for profile in profiles
         ]
+
+    async def _limit_host_commands(self) -> None:
+        """Give the runner the saved budget; the next command also sends it."""
+
+        if self.host_runner is None:
+            return
+        try:
+            async with asyncio.timeout(5):
+                total = await self.service.host_command_total_bytes(
+                    await self.host_runner.capabilities()
+                )
+                if total is not None:
+                    await self.host_runner.limit_total(total)
+        except (MemoryBudgetError, TimeoutError) as error:
+            record_caught_exception(
+                "runtime",
+                "memory.total_limit_unapplied",
+                "The saved memory budget did not reach the host memory runner; the next Host command applies it.",
+                error,
+                stage="memory-budget",
+            )
 
     async def _refresh_host_runner(self) -> None:
         """Report the protected local runner as the Host (local) environment."""

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import os
 from typing import Any
@@ -65,6 +66,24 @@ QUEUE_HEARTBEAT_SECONDS = 5.0
 QUEUE_STALE_SECONDS = 30.0
 _LABEL_TEXT_LIMIT = 300
 
+# Most Host commands use far less memory than the limit that kills them. While
+# the runner enforces one limit over all of them together, a command holds this
+# much at first and then what it is seen to use, so memory it never touches does
+# not keep others waiting. Its own kernel limit is unchanged.
+DEFAULT_HOST_COMMAND_START_BYTES = 512 * MIB
+# Admission records the starting charge under this label. A job without it holds
+# its full limit, as every job did before.
+START_CHARGE_LABEL = "start_charge_bytes"
+# A usage sample older than this no longer says what a command uses now.
+USAGE_STALE_SECONDS = 30.0
+
+
+def host_command_start_bytes() -> int:
+    configured = os.environ.get("NEBULA_HOST_COMMAND_START_MIB", "")
+    if configured.isdecimal() and int(configured) >= 16:
+        return int(configured) * MIB
+    return DEFAULT_HOST_COMMAND_START_BYTES
+
 
 class HostCommandSettings(NebulaModel):
     revision: int = Field(ge=1)
@@ -94,6 +113,9 @@ class HostCommandItem(NebulaModel):
     detached: bool = False
     cancel_requested: bool = False
     position: int | None = None
+    # Memory in use when last sampled, and what the budget counts for it.
+    used_bytes: int | None = None
+    held_bytes: int = 0
     command: str | None = None
     cwd: str | None = None
     owner_kind: str | None = None
@@ -117,6 +139,8 @@ class HostCommandItem(NebulaModel):
             detached=bool(labels.get("detached")),
             cancel_requested=bool(labels.get("cancel_requested")),
             position=position,
+            used_bytes=job.evidence.current_bytes if job.evidence else None,
+            held_bytes=_held_charge(job),
             command=labels.get("command"),
             cwd=labels.get("cwd"),
             owner_kind=labels.get("owner_kind"),
@@ -131,11 +155,34 @@ class HostCommandItem(NebulaModel):
         )
 
 
+@dataclass(frozen=True)
+class HostCommandPlaces:
+    """What one read of the queue says about the commands a process waits for."""
+
+    states: dict[str, str]
+    order: dict[str, int]
+    running: int
+    limit: int
+
+    def position(self, job_id: str) -> HostCommandQueuePosition:
+        ahead = self.order.get(job_id, len(self.order))
+        return HostCommandQueuePosition(
+            position=ahead + 1,
+            ahead=ahead,
+            running=self.running,
+            limit=self.limit,
+            state="queued",
+        )
+
+
 class HostCommandView(NebulaModel):
     settings: HostCommandSettings
+    # Commands using a slot; exited ones whose processes stayed are not in it.
     running_count: int
     running: list[HostCommandItem]
     queued: list[HostCommandItem]
+    # Whether the installed runner limits all commands together; None: not asked.
+    total_limit: bool | None = None
 
 
 def host_command_labels(**values: Any) -> dict[str, Any]:
@@ -253,16 +300,64 @@ def _capacity_domain(snapshot: dict[str, Any] | None) -> str | None:
     return None
 
 
-async def _held_bytes(session, domain: str | None) -> int:
-    rows = await session.execute(
-        select(MemoryJobRow.reserved_bytes, MemoryJobRow.snapshot).where(
+def _limits_charge(job, limits: MemoryLimits) -> int:
+    """What a job holds under these limits: its starting charge or all of them."""
+
+    full = _charge(job, limits)
+    start = (job.labels or {}).get(START_CHARGE_LABEL)
+    return min(full, start) if type(start) is int else full
+
+
+def _held_charge(job: "MemoryJobRow | MemoryJob") -> int:
+    """Bytes of the budget a held job uses now.
+
+    A job admitted on its starting charge counts at its observed use once that
+    is higher. Without a recent sample its use is unknown, so it counts in full.
+    """
+
+    reserved = int(job.reserved_bytes)
+    if (
+        type((job.labels or {}).get(START_CHARGE_LABEL)) is not int
+        or not job.evidence
+        or job.state in {"reserved", "starting", "finished", "queued", "blocked"}
+    ):
+        return reserved
+    evidence = MemoryEnforcementEvidence.model_validate(job.evidence)
+    full = _charge(job, evidence.applied)
+    if job.pending_limits:
+        full = max(full, _charge(job, MemoryLimits.model_validate(job.pending_limits)))
+    if job.state != "running" or not _sampled_recently(evidence):
+        return max(reserved, full)
+    return max(reserved, min(full, evidence.current_bytes or 0))
+
+
+def _sampled_recently(evidence: MemoryEnforcementEvidence) -> bool:
+    try:
+        observed = datetime.fromisoformat(evidence.observed_at or "")
+    except ValueError:
+        # diagnostic-expected: evidence without a readable time counts as old.
+        return False
+    if observed.tzinfo is None:
+        return False
+    return (utc_now() - observed).total_seconds() <= USAGE_STALE_SECONDS
+
+
+async def _held_bytes(
+    session, domain: str | None, *, outside_profile: str | None = None
+) -> int:
+    rows = await session.scalars(
+        select(MemoryJobRow).where(
             MemoryJobRow.state.in_(_HELD), MemoryJobRow.reserved_bytes > 0
         )
     )
     return sum(
-        int(reserved)
-        for reserved, snapshot in rows
-        if _capacity_domain(snapshot) == domain
+        _held_charge(row)
+        for row in rows
+        if _capacity_domain(row.snapshot) == domain
+        and (
+            outside_profile is None
+            or (row.snapshot or {}).get("profile_id") != outside_profile
+        )
     )
 
 
@@ -309,6 +404,23 @@ def _charge(job, limits: MemoryLimits) -> int:
         limits.reservation_bytes
         + EffectiveMemoryPolicy.model_validate(job.snapshot).runner_overhead_bytes
     )
+
+
+def _start_charge(job, capabilities: MemoryRunnerCapabilities) -> int:
+    """What a waiting job must find free: a small start only under a total limit."""
+
+    full = EffectiveMemoryPolicy.model_validate(job.snapshot).reservation_bytes
+    if job.resource_kind == HOST_COMMAND_KIND and capabilities.total_limit:
+        return min(full, host_command_start_bytes())
+    return full
+
+
+@dataclass
+class _Room:
+    administrator: MemoryAdministratorLimits
+    capacity: int
+    used: int
+    reserve_gap: bool
 
 
 class MemoryBudgetService:
@@ -438,13 +550,11 @@ class MemoryBudgetService:
                     return None
             administrator = self.administrator()
             policy = MemoryBudgetPolicy.model_validate(row.policy)
-            charged = int(
-                await session.scalar(
-                    select(func.sum(MemoryJobRow.reserved_bytes)).where(
-                        MemoryJobRow.state.in_(_HELD)
-                    )
+            charged = sum(
+                _held_charge(row)
+                for row in await session.scalars(
+                    select(MemoryJobRow).where(MemoryJobRow.state.in_(_HELD))
                 )
-                or 0
             )
             target = min(
                 self.default_reserve_bytes(administrator),
@@ -752,69 +862,115 @@ class MemoryBudgetService:
             job = await self._get(session, job_id)
             if job.state not in {"queued", "blocked"}:
                 return _job(job)
-            snapshot = EffectiveMemoryPolicy.model_validate(job.snapshot)
-            if (capabilities.environment, capabilities.profile_id) != (
-                snapshot.environment,
-                snapshot.profile_id,
-            ):
-                raise MemoryBudgetConflict(
-                    "runner identity differs from the job's frozen policy"
-                )
-            require_memory_enforcement(snapshot.limits, capabilities)
-            policy = MemoryBudgetPolicy.model_validate(policy_row.policy)
-            validate_policy(policy, self.administrator())
-            domain = _capacity_domain(job.snapshot)
-            used = await _held_bytes(session, domain)
-            administrator = self.administrator()
-            if domain is None:
-                from .runtime_memory import runtime_memory_footprint
-
-                runtime_memory = await runtime_memory_footprint(
-                    session, services_floor=administrator.minimum_reserve_bytes
-                )
-                reserve_gap = (
-                    runtime_memory.minimum_core_reserve_bytes > policy.reserve_bytes
-                )
-            else:
-                reserve_gap = False
-            capacity = _domain_capacity(
-                domain, policy, administrator, capabilities.capacity_bytes
-            )
-            waiting_turn = None
+            room = await self._room(session, policy_row, job, capabilities)
+            waiting_turn, ahead_bytes = None, 0
             if job.resource_kind == HOST_COMMAND_KIND:
-                waiting_turn = await self._host_command_turn(session, job)
+                waiting_turn, ahead_bytes = await self._host_command_turn(
+                    session, job, capabilities
+                )
             if waiting_turn is not None:
                 job.state, job.detail = "queued", waiting_turn
-            elif (
-                reserve_gap
-                or used + snapshot.reservation_bytes > capacity
-                or snapshot.limits.max_bytes > administrator.maximum_job_bytes
-                or snapshot.limits.swap_bytes > administrator.maximum_swap_bytes
-            ):
-                job.state, job.detail = (
-                    "queued",
-                    "Increase Core reserve or retire inactive runtimes before admitting more compute. Existing jobs keep their limits."
-                    if reserve_gap
-                    else "Waiting for aggregate memory capacity. Existing jobs keep their reserved limits.",
-                )
+                job.revision += 1
+                job.updated_at = utc_now()
             else:
-                job.state, job.detail, job.reserved_bytes = (
-                    "reserved",
-                    None,
-                    snapshot.reservation_bytes,
-                )
-                # A committed charge must identify the controller before its
-                # next await. RESERVED is also the durable no-launch boundary.
-                job.launch_owner = owner.model_dump(mode="json") if owner else None
-                if job.resource_kind == HOST_COMMAND_KIND:
-                    job.labels = {
-                        **(job.labels or {}),
-                        "admitted_at": utc_now().isoformat(),
-                    }
-            job.revision += 1
-            job.updated_at = utc_now()
+                self._admit(job, capabilities, owner, room, ahead_bytes)
             await session.flush()
             return _job(job)
+
+    async def _room(self, session, policy_row, job, capabilities) -> "_Room":
+        """The budget one admission may use on this job's machine."""
+
+        policy = MemoryBudgetPolicy.model_validate(policy_row.policy)
+        administrator = self.administrator()
+        validate_policy(policy, administrator)
+        domain = _capacity_domain(job.snapshot)
+        reserve_gap = False
+        if domain is None:
+            from .runtime_memory import runtime_memory_footprint
+
+            runtime_memory = await runtime_memory_footprint(
+                session, services_floor=administrator.minimum_reserve_bytes
+            )
+            reserve_gap = (
+                runtime_memory.minimum_core_reserve_bytes > policy.reserve_bytes
+            )
+        return _Room(
+            administrator=administrator,
+            capacity=_domain_capacity(
+                domain, policy, administrator, capabilities.capacity_bytes
+            ),
+            used=await _held_bytes(session, domain),
+            reserve_gap=reserve_gap,
+        )
+
+    @staticmethod
+    def _admit(job, capabilities, owner, room: "_Room", ahead_bytes: int) -> bool:
+        """Reserve for one waiting job, or record why it still waits."""
+
+        snapshot = EffectiveMemoryPolicy.model_validate(job.snapshot)
+        if (capabilities.environment, capabilities.profile_id) != (
+            snapshot.environment,
+            snapshot.profile_id,
+        ):
+            raise MemoryBudgetConflict(
+                "runner identity differs from the job's frozen policy"
+            )
+        require_memory_enforcement(snapshot.limits, capabilities)
+        charge, now = _start_charge(job, capabilities), utc_now()
+        job.revision += 1
+        job.updated_at = now
+        if (
+            room.reserve_gap
+            or room.used + ahead_bytes + charge > room.capacity
+            or snapshot.limits.max_bytes > room.administrator.maximum_job_bytes
+            or snapshot.limits.swap_bytes > room.administrator.maximum_swap_bytes
+        ):
+            job.state, job.detail = (
+                "queued",
+                "Increase Core reserve or retire inactive runtimes before admitting more compute. Existing jobs keep their limits."
+                if room.reserve_gap
+                else "Waiting for aggregate memory capacity. Existing jobs keep their reserved limits.",
+            )
+            return False
+        job.state, job.detail, job.reserved_bytes = "reserved", None, charge
+        # A committed charge must identify the controller before its next
+        # await. RESERVED is also the durable no-launch boundary.
+        job.launch_owner = owner.model_dump(mode="json") if owner else None
+        if job.resource_kind == HOST_COMMAND_KIND:
+            job.labels = {
+                **(job.labels or {}),
+                "admitted_at": now.isoformat(),
+                **(
+                    {START_CHARGE_LABEL: charge}
+                    if charge < snapshot.reservation_bytes
+                    else {}
+                ),
+            }
+        room.used += charge
+        return True
+
+    async def host_command_total_bytes(
+        self, capabilities: MemoryRunnerCapabilities
+    ) -> int | None:
+        """The limit the runner enforces over all of its jobs together.
+
+        Containers use the same budget outside the runner, so what they hold
+        is not available to its jobs.
+        """
+
+        if not capabilities.total_limit:
+            return None
+        with self.database.read_only():
+            async with self.database.session() as session:
+                row = await session.get(MemoryBudgetPolicyRow, POLICY_SCOPE)
+                policy = MemoryBudgetPolicy.model_validate(row.policy)
+                elsewhere = await _held_bytes(
+                    session, None, outside_profile=capabilities.profile_id
+                )
+        capacity = _domain_capacity(
+            None, policy, self.administrator(), capabilities.capacity_bytes
+        )
+        return max(16 * MIB, capacity - elsewhere)
 
     # -- Host command queue (docs/design/host-command-queue.md) -------------
 
@@ -875,22 +1031,26 @@ class MemoryBudgetService:
 
     @staticmethod
     async def _host_command_order(session) -> tuple[list[MemoryJobRow], int]:
-        """Fresh queued Host commands in fair admission order, and running count.
+        """Fresh queued Host commands in fair admission order, and slots in use.
 
         High-priority commands (a ``priority`` label of ``high``) come first.
         Then the next command comes from the project with the fewest running
         (and already ordered) Host commands; within a project, the oldest first.
+
+        Processes a command left behind keep their memory charge and their
+        weight in that order, but not a slot: nothing waits for them to end.
         """
-        running_rows = await session.execute(
-            select(MemoryJobRow.project_id, func.count())
-            .where(
+        load: dict[str | None, int] = {}
+        running = 0
+        for project, labels in await session.execute(
+            select(MemoryJobRow.project_id, MemoryJobRow.labels).where(
                 MemoryJobRow.resource_kind == HOST_COMMAND_KIND,
                 MemoryJobRow.state.in_(_HELD),
             )
-            .group_by(MemoryJobRow.project_id)
-        )
-        load = {project: int(count) for project, count in running_rows}
-        running = sum(load.values())
+        ):
+            load[project] = load.get(project, 0) + 1
+            if not (labels or {}).get("detached"):
+                running += 1
         fresh_after = utc_now() - timedelta(seconds=QUEUE_STALE_SECONDS)
         queued = list(
             await session.scalars(
@@ -920,8 +1080,14 @@ class MemoryBudgetService:
             load[pick.project_id] = load.get(pick.project_id, 0) + 1
         return ordered, running
 
-    async def _host_command_turn(self, session, job: MemoryJobRow) -> str | None:
-        """None when this queued Host command may be admitted now."""
+    async def _host_command_turn(
+        self, session, job: MemoryJobRow, capabilities: MemoryRunnerCapabilities
+    ) -> tuple[str | None, int]:
+        """Why this queued Host command must wait, and the memory owed ahead of it.
+
+        A command may start before ones ahead of it only while a slot and the
+        starting memory of each of those stay free: their own workers admit them.
+        """
 
         settings = await self._host_command_limit(session)
         ordered, running = await self._host_command_order(session)
@@ -929,39 +1095,85 @@ class MemoryBudgetService:
             return (
                 f"Waiting for a Host command slot: {running} of "
                 f"{settings.running_at_once} running."
-            )
+            ), 0
         ids = [row.id for row in ordered]
         ahead = ids.index(job.id) if job.id in ids else len(ids)
-        if ahead:
-            return f"Waiting in line: {ahead} Host command(s) ahead."
-        return None
+        if running + ahead >= settings.running_at_once:
+            return f"Waiting in line: {ahead} Host command(s) ahead.", 0
+        return None, sum(_start_charge(row, capabilities) for row in ordered[:ahead])
 
-    async def host_command_position(self, job_id: str) -> HostCommandQueuePosition:
-        """Read-only: where a Host command stands, without touching its row."""
+    async def host_command_places(self, job_ids: Sequence[str]) -> "HostCommandPlaces":
+        """One read for every command this process waits for."""
 
-        async with self.database.session() as session:
-            row = await self._get(session, job_id)
-            settings = await self._host_command_limit(session)
-            ordered, running = await self._host_command_order(session)
-            ids = [item.id for item in ordered]
-            ahead = ids.index(job_id) if job_id in ids else len(ids)
-            return HostCommandQueuePosition(
-                position=ahead + 1 if row.state == "queued" else 0,
-                ahead=ahead if row.state == "queued" else 0,
-                running=running,
-                limit=settings.running_at_once,
-                state=row.state,
-            )
+        with self.database.read_only():
+            async with self.database.session() as session:
+                states = {
+                    job_id: state
+                    for job_id, state in await session.execute(
+                        select(MemoryJobRow.id, MemoryJobRow.state).where(
+                            MemoryJobRow.id.in_(job_ids)
+                        )
+                    )
+                }
+                settings = await self._host_command_limit(session)
+                ordered, running = await self._host_command_order(session)
+                return HostCommandPlaces(
+                    states=states,
+                    order={row.id: index for index, row in enumerate(ordered)},
+                    running=running,
+                    limit=settings.running_at_once,
+                )
 
-    async def touch_queued(self, job_id: str) -> None:
-        """Heartbeat: a live worker still waits for this queued job."""
+    async def admit_host_commands(
+        self,
+        waiting: dict[str, tuple[MemoryLaunchOwner, MemoryRunnerCapabilities]],
+    ) -> tuple[dict[str, MemoryJob], dict[str, MemoryBudgetError]]:
+        """Admit every one of these commands that may start now, in fair order.
 
-        async with self.database.session() as session:
+        Another worker's command ahead keeps its slot and starting memory free.
+        The same transaction is these commands' heartbeat. One that cannot be
+        admitted at all is returned with its error; the others go on.
+        """
+
+        admitted: dict[str, MemoryJob] = {}
+        refused: dict[str, MemoryBudgetError] = {}
+        async with self._write() as session:
+            policy_row = await self._policy(session)
             await session.execute(
                 update(MemoryJobRow)
-                .where(MemoryJobRow.id == job_id, MemoryJobRow.state == "queued")
+                .where(
+                    MemoryJobRow.id.in_(list(waiting)), MemoryJobRow.state == "queued"
+                )
                 .values(updated_at=utc_now())
             )
+            limit = (await self._host_command_limit(session)).running_at_once
+            ordered, running = await self._host_command_order(session)
+            room: _Room | None = None
+            ahead_bytes = 0
+            rows: dict[str, MemoryJobRow] = {}
+            for job in ordered:
+                if running >= limit:
+                    break
+                if job.id not in waiting:
+                    capabilities = next(iter(waiting.values()))[1]
+                    ahead_bytes += _start_charge(job, capabilities)
+                    running += 1
+                    continue
+                owner, capabilities = waiting[job.id]
+                if room is None:
+                    room = await self._room(session, policy_row, job, capabilities)
+                try:
+                    if not self._admit(job, capabilities, owner, room, ahead_bytes):
+                        break
+                except MemoryBudgetError as error:
+                    # diagnostic-expected: returned to the one command it concerns.
+                    refused[job.id] = error
+                    continue
+                running += 1
+                rows[job.id] = job
+            await session.flush()
+            admitted = {job_id: _job(row) for job_id, row in rows.items()}
+        return admitted, refused
 
     async def cancel_stale_queued(self, *, actor_id: str = "system") -> list[str]:
         """Cancel queued Host commands whose waiting worker stopped heartbeating."""
@@ -1550,7 +1762,10 @@ class MemoryBudgetService:
             proposed = job.pending_limits
             evidence = self._keep_auxiliary(old, evidence)
             job.evidence = evidence.model_dump(mode="json")
-            job.reserved_bytes, job.pending_limits = _charge(job, old.applied), None
+            job.reserved_bytes, job.pending_limits = (
+                _limits_charge(job, old.applied),
+                None,
+            )
             job.state, job.application_state, job.detail = (
                 "running",
                 "failed",
@@ -1630,14 +1845,17 @@ class MemoryBudgetService:
                 old.swap_bytes, request.limits.swap_bytes
             )
             intermediate += snapshot.runner_overhead_bytes
-            extra = max(0, intermediate - job.reserved_bytes)
+            # A job on its starting charge keeps it: the runner's total limit,
+            # not a reservation, bounds what it may grow to.
+            started_small = type((job.labels or {}).get(START_CHARGE_LABEL)) is int
+            extra = 0 if started_small else max(0, intermediate - job.reserved_bytes)
             domain = _capacity_domain(job.snapshot)
             used = await _held_bytes(session, domain)
             policy = MemoryBudgetPolicy.model_validate(row.policy)
             capacity = _domain_capacity(
                 domain, policy, administrator, capability.capacity_bytes
             )
-            if used + extra > capacity:
+            if extra and used + extra > capacity:
                 raise MemoryBudgetError(
                     "aggregate capacity is unavailable for the increased running limit"
                 )
@@ -1689,7 +1907,7 @@ class MemoryBudgetService:
                 MemoryEnforcementEvidence.model_validate(previous), evidence
             )
             job.reserved_bytes, job.evidence = (
-                _charge(job, target),
+                _limits_charge(job, target),
                 evidence.model_dump(mode="json"),
             )
             job.pending_limits, job.application_state, job.state = (

@@ -620,6 +620,43 @@ async def test_viewer_cancellation_does_not_cancel_execution_or_block_controls(
     )
 
 
+async def test_a_quiet_stream_gets_keepalives_only_between_events(boundary):
+    _, client = boundary.api()
+    accepted = await client.post("/api/v1/synthetic", headers=_AUTH, json={})
+    command = accepted.json()["receipt"]["command_id"]
+
+    entered = asyncio.Event()
+
+    async def producer(_scope, _receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        # A long event is saved in parts; the viewer must get it whole.
+        for body in (b"data: first\n\n", b"data: long ", b"event\n\n"):
+            await send({"type": "http.response.body", "body": body, "more_body": True})
+            entered.set()
+            await asyncio.sleep(1.3)
+        await send({"type": "http.response.body", "body": b""})
+
+    worker = asyncio.create_task(
+        DurableHttpRunner(boundary.delivery, producer, operator_token=_TOKEN).run_one(
+            boundary.lease, lane="work"
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    seen = await asyncio.wait_for(
+        client.get(f"/api/v1/runtime/requests/{command}/response", headers=_AUTH), 15
+    )
+    assert await worker
+    assert seen.content == (
+        b"data: first\n\n: keepalive\n\ndata: long event\n\n: keepalive\n\n"
+    )
+
+
 async def test_api_factory_rejects_migration_ownership(boundary):
     with pytest.raises(ValueError, match="never migrate"):
         create_api_worker(

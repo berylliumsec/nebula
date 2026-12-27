@@ -110,6 +110,8 @@ class MemoryRunnerCapabilities(NebulaModel):
     explicit_swap: bool = False
     pressure_threshold: bool = False
     live_update: bool = False
+    # The runner also enforces one kernel limit over all of its jobs together.
+    total_limit: bool = False
     capacity_bytes: MemoryBytes | None = None
     # ``watchdog``: a best-effort sampling supervisor that tracks and kills the
     # command's process tree (macOS SSH hosts), not kernel containment.

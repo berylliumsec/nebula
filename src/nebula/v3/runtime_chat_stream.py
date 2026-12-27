@@ -25,6 +25,7 @@ from .runtime_coordination import (
     StreamFrame,
 )
 from .runtime_chat_acceptance import bind_stream_cursor
+from .runtime_delivery import SSE_KEEPALIVE, SSE_KEEPALIVE_SECONDS
 
 SEGMENT_END = "runtime_stream_end"
 
@@ -319,9 +320,9 @@ class RuntimeChatJournal:
                 if pending is None:
                     # diagnostic-expected: the result is read below; iterator exhaustion is expected and cleanup joins pending work.
                     pending = asyncio.create_task(anext(iterator))
-                done, _ = await asyncio.wait({pending}, timeout=15)
+                done, _ = await asyncio.wait({pending}, timeout=SSE_KEEPALIVE_SECONDS)
                 if not done:
-                    yield b": keep-alive\n\n"
+                    yield SSE_KEEPALIVE
                     continue
                 try:
                     kind, payload = pending.result()

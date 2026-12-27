@@ -47,7 +47,8 @@ when Core stops stays saved and runs after the restart; it never blocks
 
 Set a per-job ceiling, an explicit swap allowance (zero by default), an optional
 pressure threshold where a runner supports it, and a total job budget. The total
-reserves each job's ceiling **plus swap** before launch. Increasing the Core
+reserves each job's ceiling **plus swap** before launch; Host commands under a
+runner with a total limit start with less (see below). Increasing the Core
 reserve reduces available job capacity. Dedicated network/loopback helpers have
 an additional 64 MiB reservation and explicit zero swap; their capacity stays
 charged until their removal is verified. Visible current and ancestor cgroup
@@ -282,11 +283,33 @@ process exists. Every command then starts inside that group as Core's OS user:
 - Usage, peak and the kernel `oom_kill` count are sampled from the group.
   A positive `oom_kill` count ends the worker with `memory_limit_exceeded`; the
   next command starts a new worker with the same saved budget.
+- All jobs together share one kernel limit: the job budget (Core reserve
+  excluded) less what containers hold. Core sends it with every new group,
+  before a container starts and when the budget is saved, and the runner reports
+  `total_limit` in its info. When it is reached the kernel first drops file
+  cache, then stops the command using the most memory; that command's result
+  says the total was reached, not its own limit. Lowering the budget
+  does not cut below what running commands use at that moment: the limit
+  follows as their memory is freed.
 - Running-limit changes are written to the group and read back.
 - Cleanup writes `cgroup.kill`, waits for `populated 0` and removes the group
   before Core releases capacity. If Core dies, the reconciler asks the same
   runner (checked by its persistent instance authority) to remove the group,
   whose name is derived from the job identity.
+
+Most Host commands use a small part of their limit. With a runner that reports
+`total_limit`, a command therefore holds 512 MiB when it starts (or its limit,
+if lower), and then what it is seen to use once that is more. The limit that
+stops it is unchanged. A command whose use cannot be read for 30 seconds counts
+in full. With an older runner every command holds its full limit, and
+**Settings → Host commands** says so. To update it, replace
+`/usr/lib/nebula/memory-runner/host_memory_runner.py` (the DEB does this) and
+restart `nebula-memory-runner@<user>`; the restart stops running Host commands.
+`NEBULA_HOST_COMMAND_START_MIB` changes the starting amount.
+
+"Running at once" (default 8) is then usually what makes commands wait. Raise it
+when the Core host has free processors: about one command per 1.3 GiB of job
+budget kept total use inside the budget in measured agent work.
 
 Remaining boundary: Host commands still run as Core's OS user with its
 filesystem and network access. The runner prevents them from leaving the

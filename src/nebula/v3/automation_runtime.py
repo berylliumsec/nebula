@@ -821,6 +821,7 @@ class ManagedHostRuntimeSession(HostRuntimeSession):
     async def _settle(self, process_id: str, job, owner=None) -> None:
         marked = False
         while not job.ended:
+            read = True
             try:
                 report = await self.runner.observe(job.job_id)
             except Exception as caught_error:
@@ -833,15 +834,17 @@ class ManagedHostRuntimeSession(HostRuntimeSession):
                     caught_error,
                     stage="host-command-settle",
                 )
-                report = {"populated": True}
+                report, read = {"populated": True}, False
             if not (report and report.get("populated")):
                 break
-            if not marked:
+            if read and not marked:
                 # Detached processes (nohup, setsid, &) outlived the command.
+                # They give up its slot, so an unread group is not marked.
                 await self.memory_compute.service.mark_host_command(
                     job.job_id, detached=True
                 )
                 marked = True
+                self.memory_compute.host_queue_changed()
             if owner is not None and await _owner_ended(owner):
                 # Leftover: nothing can address these processes any more.
                 count = report.get("process_count")

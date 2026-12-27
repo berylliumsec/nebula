@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from "react";
 import {Square, X} from "lucide-react";
 import type {ApiClient} from "../api/client";
-import {cancelHostCommand, elapsedSince, getHostCommands, isHostCommandView, memoryAmount, ordinal, type HostCommandItem} from "../api/memoryBudgets";
+import {cancelHostCommand, elapsedSince, getHostCommands, hostCommandMemory, isHostCommandView, ordinal, type HostCommandItem} from "../api/memoryBudgets";
 import {logCaughtDiagnostic} from "../diagnostics/logger";
 import styles from "./HostCommandStatus.module.css";
 
@@ -19,8 +19,8 @@ export function mayBeHostCommand(card: {capability: string; status: string; rece
 
 export function hostCommandStatusText(item: HostCommandItem, now: number): string {
   if (item.state === "queued") return ["Waiting for Host capacity", item.position ? `${ordinal(item.position)} in line` : "", elapsedSince(item.queued_at, now)].filter(Boolean).join(" · ");
-  if (item.detached) return `Exited · detached process still running · ${memoryAmount(item.reserved_bytes)}`;
-  return `Running · ${elapsedSince(item.started_at ?? item.queued_at, now)} · ${memoryAmount(item.reserved_bytes)}`;
+  if (item.detached) return `Exited · detached process still running · ${hostCommandMemory(item)}`;
+  return `Running · ${elapsedSince(item.started_at ?? item.queued_at, now)} · ${hostCommandMemory(item)}`;
 }
 
 /** Live Host queue state for one run_command tool call, read from Core. */
@@ -92,7 +92,7 @@ export function HostCommandStatus({api, toolCallId}: {api: ApiClient; toolCallId
         {queued ? <X size={15} aria-hidden="true" /> : <Square size={13} aria-hidden="true" fill="currentColor" />}
       </button>
     </div>
-    {item.detached && !queued && <small className={styles.hint}>Its capacity stays held until the detached process exits or you stop it.</small>}
+    {item.detached && !queued && <small className={styles.hint}>Its memory stays counted until the detached process exits or you stop it.</small>}
     {error && <small className={styles.error} role="alert">{error}</small>}
   </div>;
 }

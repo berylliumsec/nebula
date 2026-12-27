@@ -46,6 +46,26 @@ from .memory_policy import (
 # A queued Host command waits in the fair queue for up to 30 minutes; the
 # operator can cancel it sooner (docs/design/host-command-queue.md).
 HOST_COMMAND_QUEUE_SECONDS = 30 * 60.0
+QUEUE_POLL_SECONDS = 0.5
+# Failed reads of the queue in a row before its waiting commands are told.
+QUEUE_FAILURES = 10
+# A usage sample is saved when it moved this much, or this long after the last:
+# every save takes the budget row that admissions need.
+SAMPLE_CHANGE_BYTES = 32 * MIB
+SAMPLE_REFRESH_SECONDS = 10.0
+
+
+class _QueueWaiter:
+    """One Host command waiting for this process's dispatcher."""
+
+    def __init__(
+        self, owner: MemoryLaunchOwner, capability: MemoryRunnerCapabilities
+    ) -> None:
+        self.owner, self.capability = owner, capability
+        self.changed = asyncio.Event()
+        self.position: HostCommandQueuePosition | None = None
+        self.job: Any = None
+        self.error: Exception | None = None
 
 
 class HostCommandCancelled(MemoryBudgetError):
@@ -125,9 +145,25 @@ class HostMemoryJob:
         from .host_memory_client import host_evidence
 
         interval = getattr(self.runner, "sample_seconds", 0.7)
+        clock = asyncio.get_running_loop().time
+        saved: tuple[float, int, int] | None = None
+        failing = False
         while True:
             await asyncio.sleep(interval)
-            report = await self.runner.observe(self.job_id)
+            try:
+                report = await self.runner.observe(self.job_id)
+            except Exception as error:
+                # Until it reads again the budget counts this job in full.
+                if not failing:
+                    record_caught_exception(
+                        "runtime",
+                        "memory.usage_unread",
+                        "A Host command's memory use could not be read; it is read again.",
+                        error,
+                        stage="memory-usage",
+                    )
+                failing = True
+                continue
             if report is None:
                 # The runner restarted or the group vanished; nothing can run in
                 # it any more. Verify removal and settle the job. An operator
@@ -146,6 +182,17 @@ class HostMemoryJob:
                 # as the OCI adapter does. The next command starts a new job.
                 self._settle_in_background("memory_limit_exceeded")
                 return
+            current, peak = (
+                value if type(value) is int else 0
+                for value in (report.get("current_bytes"), report.get("peak_bytes"))
+            )
+            if (
+                saved is not None
+                and clock() - saved[0] < SAMPLE_REFRESH_SECONDS
+                and abs(current - saved[1]) < SAMPLE_CHANGE_BYTES
+                and peak - saved[2] < SAMPLE_CHANGE_BYTES
+            ):
+                continue
             try:
                 await self.controller.service.observe(
                     self.job_id,
@@ -161,6 +208,19 @@ class HostMemoryJob:
             except MemoryBudgetConflict:
                 # diagnostic-expected: application/cleanup can race a usage sample.
                 continue
+            except Exception as error:
+                if not failing:
+                    record_caught_exception(
+                        "runtime",
+                        "memory.usage_unsaved",
+                        "A Host command's memory use could not be saved; it is saved again.",
+                        error,
+                        stage="memory-usage",
+                    )
+                failing = True
+                continue
+            failing = False
+            saved = (clock(), current, peak)
 
     async def close(self, reason: MemoryTerminationReason = "completed") -> None:
         if self._closing is None:
@@ -202,6 +262,8 @@ class HostMemoryJob:
                 detail=(
                     "The memory watchdog killed this command's process tree for exceeding its limit; no tracked process remains."
                     if watchdog
+                    else "All Host commands together reached the total memory budget, or the Core host ran out of memory, and the kernel stopped this one, which was within its own limit. Every descendant was removed. Run it again when fewer commands run, or lower Host commands running at once."
+                    if report.get("oom_count") == 0
                     else "Kernel reported a memory-limit kill in this host group; every descendant was removed."
                 )
                 if oom
@@ -226,6 +288,7 @@ class HostMemoryJob:
             raise
         finally:
             self.controller.job_runners.pop(self.job_id, None)
+            self.controller.host_queue_changed()
 
 
 compute_context: ContextVar[ComputeContext | None] = ContextVar(
@@ -326,6 +389,9 @@ class MemoryComputeController:
         self.guard_directory = data_root / "memory-guards"
         self.runners: dict[str | None, Any] = {}
         self.job_runners: dict[str, Any] = {}
+        self._queue_waiters: dict[str, _QueueWaiter] = {}
+        self._queue_wake = asyncio.Event()
+        self._queue_dispatcher: asyncio.Task | None = None
 
     async def run_sandbox(
         self,
@@ -532,6 +598,7 @@ class MemoryComputeController:
                 raise MemoryBudgetConflict(
                     "job already has an execution owner or a terminal result; explicit retries need a new job identity"
                 )
+            await self.fit_host_commands()
             identity = await runner_identity(runner, create=True)
             if identity is None:
                 # Without it, nothing could later prove cleanup and free capacity.
@@ -683,9 +750,9 @@ class MemoryComputeController:
         """Admit a protected Host job through the runner.
 
         A Host command (``resource_kind="host_command"``) waits in the shared
-        fair queue: it checks its place with a read, writes only to claim the
-        head or to heartbeat, reports its position through ``on_queued``, and
-        stops waiting when the operator cancels it.
+        fair queue: one dispatcher per process places and admits all of its
+        waiting commands, reports each position through ``on_queued``, and
+        stops the wait of one the operator cancels.
         """
         from .host_memory_client import host_evidence, host_group_id
         from .memory_recovery import runner_fingerprint, runner_identity
@@ -745,7 +812,19 @@ class MemoryComputeController:
                 job.revision,
                 MemoryLaunchGroups(group_id=host_group_id(job_id)),
             )
-            report = await runner.create(job_id, job.snapshot.limits)
+            total = await self.service.host_command_total_bytes(capability)
+            report = await (
+                runner.create(job_id, job.snapshot.limits)
+                if total is None
+                else runner.create(job_id, job.snapshot.limits, total_bytes=total)
+            )
+            if (
+                job.reserved_bytes < job.snapshot.reservation_bytes
+                and type(report.get("total_max_bytes")) is not int
+            ):
+                raise MemoryEnforcementUnavailable(
+                    "The host memory runner no longer limits all commands together, so this one did not start; run it again."
+                )
             evidence = host_evidence(
                 report,
                 job_id,
@@ -765,58 +844,185 @@ class MemoryComputeController:
         except BaseException:
             # diagnostic-expected: every failed admission settles or stays charged.
             async def cleanup():
-                current = await self.service.get_job(job_id)
-                if current.state in {"queued", "blocked"}:
-                    await self.service.cancel_not_started(
-                        job_id, current.revision, actor_id="system"
-                    )
-                elif current.state == "reserved":
-                    await self.service.release_prelaunch(
-                        job_id, current.revision, owner=owner
-                    )
-                elif claimed and not started:
-                    await HostMemoryJob(self, runner, job_id).close("launch_failed")
+                for attempt in range(3):
+                    current = await self.service.get_job(job_id)
+                    try:
+                        if current.state in {"queued", "blocked"}:
+                            await self.service.cancel_not_started(
+                                job_id, current.revision, actor_id="system"
+                            )
+                        elif current.state == "reserved":
+                            await self.service.release_prelaunch(
+                                job_id, current.revision, owner=owner
+                            )
+                        elif claimed and not started:
+                            await HostMemoryJob(self, runner, job_id).close(
+                                "launch_failed"
+                            )
+                        break
+                    except MemoryBudgetConflict:
+                        # The dispatcher admitted it between this read and
+                        # write: give back what it holds now.
+                        if attempt == 2:
+                            raise
+                self.host_queue_changed()
 
             await finish_cleanup(cleanup())
             raise
 
+    async def fit_host_commands(self) -> None:
+        """Limit all Host commands together to what other jobs leave free."""
+
+        from .host_memory_client import HostMemoryRunner
+
+        runner = HostMemoryRunner.from_environment()
+        total = await self.service.host_command_total_bytes(await runner.capabilities())
+        if total is not None:
+            await runner.limit_total(total)
+
+    def host_queue_changed(self) -> None:
+        """A slot or memory may be free, or a command joined: look again now."""
+
+        self._queue_wake.set()
+
     async def _wait_in_host_command_queue(self, job, capability, owner, on_queued):
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + HOST_COMMAND_QUEUE_SECONDS
-        touched = loop.time()
-        reported = None
-        while True:
-            if job.state == "blocked":
-                job = await self.service.reserve(job.id, capability, owner=owner)
-            position = await self.service.host_command_position(job.id)
-            if position.state == "finished":
-                raise HostCommandCancelled(
-                    "Cancelled by the operator while queued; it never started."
+        if job.state == "blocked":
+            job = await self.service.reserve(job.id, capability, owner=owner)
+        if job.state != "queued":
+            return job
+        waiter = _QueueWaiter(owner, capability)
+        self._queue_waiters[job.id] = waiter
+        self.host_queue_changed()
+        if self._queue_dispatcher is None or self._queue_dispatcher.done():
+            self._queue_dispatcher = create_diagnostic_task(
+                self._dispatch_host_commands(),
+                feature="runtime",
+                event_code="memory.host_command_dispatch_failed",
+                failure_message="The Host command queue stopped unexpectedly.",
+                name="memory-host-command-dispatch",
+            )
+        try:
+            async with asyncio.timeout(HOST_COMMAND_QUEUE_SECONDS):
+                while True:
+                    await waiter.changed.wait()
+                    waiter.changed.clear()
+                    if waiter.error is not None:
+                        raise waiter.error
+                    if waiter.job is not None:
+                        return waiter.job
+                    if on_queued is not None and waiter.position is not None:
+                        await on_queued(waiter.position)
+        except TimeoutError as error:
+            if waiter.error is error:
+                raise
+            raise MemoryAdmissionTimeout(
+                f"Waited {HOST_COMMAND_QUEUE_SECONDS / 60:g} minutes in the Host "
+                "command queue without a free slot; it was not started. "
+                "Try again, or raise Host commands running at once."
+            ) from error
+        finally:
+            self._queue_waiters.pop(job.id, None)
+
+    async def _dispatch_host_commands(self) -> None:
+        """Admit for every Host command waiting in this process.
+
+        One read places them all and one write admits as many as may start, so
+        waiting costs the same however many wait. A change made here is acted
+        on at once; the poll notices other workers' changes.
+        """
+
+        try:
+            await self._dispatch_while_waiting()
+        except asyncio.CancelledError as error:
+            self._fail_waiters(error)
+            raise
+
+    async def _dispatch_while_waiting(self) -> None:
+        clock = asyncio.get_running_loop().time
+        touched, failures = clock(), 0
+        while self._queue_waiters:
+            self._queue_wake.clear()
+            waiters = dict(self._queue_waiters)
+            try:
+                places = await self.service.host_command_places(list(waiters))
+                may_start = any(
+                    places.running + places.order.get(job_id, places.limit)
+                    < places.limit
+                    for job_id in waiters
                 )
-            if position.state != "queued":
-                return await self.service.get_job(job.id)
-            if position.ahead == 0 and position.running < position.limit:
-                job = await self.service.reserve(job.id, capability, owner=owner)
-                touched = loop.time()
-                if job.state != "queued":
-                    return job
-            elif loop.time() - touched >= QUEUE_HEARTBEAT_SECONDS:
-                await self.service.touch_queued(job.id)
-                touched = loop.time()
-            if on_queued is not None and (
-                reported is None
-                or (reported.ahead, reported.running, reported.limit)
-                != (position.ahead, position.running, position.limit)
-            ):
-                reported = position
-                await on_queued(position)
-            if loop.time() >= deadline:
-                raise MemoryAdmissionTimeout(
-                    f"Waited {HOST_COMMAND_QUEUE_SECONDS / 60:g} minutes in the Host "
-                    "command queue without a free slot; it was not started. "
-                    "Try again, or raise Host commands running at once."
+                admitted, refused = {}, {}
+                if may_start or clock() - touched >= QUEUE_HEARTBEAT_SECONDS:
+                    admitted, refused = await self.service.admit_host_commands(
+                        {
+                            job_id: (waiter.owner, waiter.capability)
+                            for job_id, waiter in waiters.items()
+                        }
+                    )
+                    touched = clock()
+                for job_id, waiter in waiters.items():
+                    await self._settle_waiter(
+                        job_id,
+                        waiter,
+                        places,
+                        admitted.get(job_id),
+                        refused.get(job_id),
+                    )
+                failures = 0
+            except Exception as error:
+                failures += 1
+                record_caught_exception(
+                    "runtime",
+                    "memory.host_command_queue_unread",
+                    "The Host command queue could not be read; waiting commands keep their place.",
+                    error,
+                    stage="host-command-queue",
                 )
-            await asyncio.sleep(0.5)
+                if isinstance(error, MemoryBudgetError) or failures >= QUEUE_FAILURES:
+                    self._fail_waiters(error)
+            try:
+                await asyncio.wait_for(self._queue_wake.wait(), QUEUE_POLL_SECONDS)
+            except asyncio.TimeoutError:
+                # diagnostic-expected: the poll notices other workers' changes.
+                pass
+
+    async def _settle_waiter(self, job_id, waiter, places, job, error) -> None:
+        """Tell one waiting command what this round of the queue decided."""
+
+        state = places.states.get(job_id)
+        if job is not None:
+            waiter.job = job
+        elif error is not None:
+            waiter.error = error
+        elif state == "queued":
+            position = places.position(job_id)
+            if position != waiter.position:
+                waiter.position = position
+                waiter.changed.set()
+            return
+        elif state == "finished":
+            waiter.error = HostCommandCancelled(
+                "Cancelled by the operator while queued; it never started."
+            )
+        else:
+            try:
+                waiter.job = await self.service.get_job(job_id)
+            except MemoryBudgetError as missing:
+                # diagnostic-expected: only this command's job is unreadable.
+                waiter.error = missing
+        self._queue_waiters.pop(job_id, None)
+        waiter.changed.set()
+
+    def _fail_waiters(self, error: BaseException) -> None:
+        for waiter in self._queue_waiters.values():
+            waiter.error = (
+                error
+                if isinstance(error, Exception)
+                else MemoryEnforcementUnavailable(
+                    "The Host command queue stopped before this command started; run it again."
+                )
+            )
+            waiter.changed.set()
+        self._queue_waiters.clear()
 
     async def reject_unsupported(
         self,

@@ -58,7 +58,7 @@ describe("HostCommandStatus", () => {
     render(<HostCommandStatus api={api} toolCallId="call-1" />);
     await flush();
     expect(screen.getByText("Exited · detached process still running · 2 GiB")).toBeVisible();
-    expect(screen.getByText("Its capacity stays held until the detached process exits or you stop it.")).toBeVisible();
+    expect(screen.getByText("Its memory stays counted until the detached process exits or you stop it.")).toBeVisible();
     expect(screen.getByRole("button", {name: "Stop command"})).toBeEnabled();
   });
 

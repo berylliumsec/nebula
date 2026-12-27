@@ -56,6 +56,16 @@ describe("Host command settings", () => {
     expect(within(queued).getByLabelText("Position 1")).toBeVisible();
   });
 
+  it("shows memory in use and says when the runner cannot limit all commands together", async () => {
+    const {api, state} = fixture();
+    state.running = [item({reserved_bytes: 512 * 1024 ** 2, held_bytes: 512 * 1024 ** 2, used_bytes: 12 * 1024 ** 2})];
+    state.running_count = 1; state.total_limit = false;
+    renderSection(api);
+    expect(await screen.findByText("1 of 2 running · 1 queued · 0.5 GiB reserved")).toBeVisible();
+    expect(screen.getByText(/1m 5s · 12 MiB/)).toBeVisible();
+    expect(screen.getByText(/cannot limit all commands together/)).toBeVisible();
+  });
+
   it("saves running at once with the revision and confirms only after read-back", async () => {
     const user = userEvent.setup();
     const {api, request} = fixture();

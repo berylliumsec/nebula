@@ -24,7 +24,8 @@ completed, failed, timed out, or "cancelled by the operator".
 | Invariant | Owner |
 | --- | --- |
 | Capacity is held only by running work: a command's reservation starts when it is admitted and ends when its group is empty. | Core DB (`memory_jobs`) |
-| At most `host_command_limit` Host commands run at once across all projects and workers, and their reservations fit the memory budget. | Core DB, admission transaction |
+| At most `host_command_limit` Host commands run at once across all projects and workers, and the memory they hold fits the budget. Processes left behind hold memory, not a place. | Core DB, admission transaction |
+| A command holds less than its limit only while the runner enforces one kernel limit over all of them. | Runner `total_limit`, admission transaction |
 | Admission is fair: the next command comes from the project with the fewest running Host commands, oldest first within a project. | Core DB, admission order |
 | A queued command never blocks another owner, a session, or a worker. | Execution worker |
 | Every queued or running command can be cancelled by the operator or by stopping its turn, and its result says so. | Core API → worker |
@@ -42,10 +43,25 @@ running, or holding a detached group) so they do not pin the project, and the
 owner's next command opens a fresh session on the target worker.
 
 **Queue.** Queued jobs stay in `memory_jobs` (state `queued`), shared by every worker.
-One admission transaction (under the existing budget lock) admits a job only when:
-it is first in fair order, the running count is below the limit, and its reservation
-fits. Waiting workers check with a read and write only to admit or to heartbeat
-(every 5 s), replacing today's write every 0.2 s.
+One admission transaction (under the existing budget lock) admits a job only when
+its place in fair order is within the free slots, and its starting memory fits
+beside that of every command ahead of it. A command ahead that another worker owns
+keeps its slot and memory free until that worker admits it, so no worker waits for
+another's poll. Each worker has one dispatcher for all of its waiting commands: one
+read places them, one write admits as many as may start and is their heartbeat
+(every 5 s). It acts at once when a command joins or ends in its process, and polls
+every 0.5 s for other workers' changes.
+
+**Memory held.** A command is charged 512 MiB at admission (`start_charge_bytes` in
+its labels), then its last sampled use once that is higher. An unknown, stale (30 s)
+or changing use counts as the full limit. Usage is sampled every 0.7 s and saved when
+it moves by 32 MiB or after 10 s, because each save takes the budget lock. Without the
+runner's total limit a command is charged in full.
+
+**Why.** With every command charged its full limit, a 32 GiB budget admitted eight
+4 GiB commands whose real use was a median 1.5 GiB together, and agents queued behind
+idle memory. Measured on a test Core with production-shaped commands and 100 agents:
+17 commands a minute before, 114 after.
 
 **Limit setting.** `host_command_limit` joins the memory budget policy: "Host commands
 running at once", 1–64, default 8. It is saved through the existing memory-budget
@@ -58,7 +74,7 @@ a 30-minute safety limit.)
 **Command lifecycle.** `CommandExecution.status` gains `queued`:
 `queued → running → completed | failed | timed_out | cancelled | interrupted`.
 A foreground command returns when its main process exits. If it left detached
-processes (`nohup`, `setsid`, `&`), its group stays charged and listed as "detached"
+processes (`nohup`, `setsid`, `&`), its group stays charged and listed as "detached", without a slot,
 until those exit, the operator cancels it, or they become leftover (below).
 
 **Leftover processes.** A process is *leftover* when the shell of the command that
