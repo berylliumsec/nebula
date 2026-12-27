@@ -43,6 +43,10 @@ Rules (see docs/design/goal-runtime-routing.md):
 * **Rate-limit fallback.** A harness goal turn that fails on a usage or rate
   limit runs again on its route's ``fallback`` runtime; the route is tried
   again after ``fallback_cooldown_seconds``.
+* **Every listed account.** A goal whose account is spent moves to the same
+  model on another account its stage lists before the ``fallback`` is used,
+  and a goal on none of its stage's runtimes goes to the first ready one.
+  Pins and named routes are never replaced.
 """
 
 from __future__ import annotations
@@ -91,6 +95,13 @@ FALLBACK_INSTRUCTION = (
     "runtime. Core moved this goal to its fallback runtime for this turn. "
     "Review the saved state and continue the goal."
 )
+ACCOUNT_INSTRUCTION = (
+    "The previous response stopped at a usage or rate limit. Core moved this "
+    "goal to another account with the same model. Review the saved state and "
+    "continue the goal."
+)
+LIMITED_KEY = "limited_profiles"
+"""Routing state: harness profiles this goal was limited on, until when."""
 _TRUE = {"1", "true", "yes", "on"}
 _LIVE_GOAL = {
     ChatGoalStatus.DRAFT,
@@ -204,7 +215,9 @@ class Promotion(_Strict):
 
 
 class RoutingPolicy(_Strict):
-    routes: list[Route] = Field(min_length=1, max_length=32)
+    # Goal models expands to one route per listed model and fallback: up to 65
+    # rows of 8 models and a fallback each.
+    routes: list[Route] = Field(min_length=1, max_length=640)
     promotion: Promotion | None = None
     projects: list[str] = Field(min_length=1, max_length=200)
     goals: list[str] = Field(default_factory=list, max_length=500)
@@ -591,7 +604,7 @@ async def desired_route(
         until = _parse_time(cooldown.get("until"))
         fallback = policy.route(route.fallback)
         if (
-            cooldown.get("route") == route.name
+            cooldown.get("route") in {item.name for item in policy.group(route)}
             and until is not None
             and until > now
             and fallback is not None
@@ -631,8 +644,126 @@ def _harness_ready(
     return None
 
 
+async def account_spent(
+    store: NebulaStore, profile_id: str, now: datetime | None = None
+) -> bool:
+    """Whether a harness account's last turn hit a limit that still holds.
+
+    Only a turn makes a profile verified again, so a spent account is offered
+    once more after its reported window resets; otherwise nothing would try it.
+    """
+
+    from .harness_quota_observations import reported_quota
+
+    try:
+        profile = await store.get(HarnessProfile, profile_id)
+    except NotFoundError:  # diagnostic-expected: readiness reports a missing profile
+        return False
+    caps = profile.capabilities
+    reason = caps.last_turn_failure_reason
+    if caps.turn_state != "failed" or reason not in _RATE_LIMIT_REASONS:
+        return False
+    quota = await reported_quota(store, profile_id, now=now)
+    if any(item.remaining_percent <= 0 for item in quota.snapshots):
+        return True
+    # A short rate limit passes by itself; spent quota needs a seen reset.
+    return reason == "quota_exhausted" and not quota.reset_windows
+
+
+def _limited_profiles(state: Mapping[str, Any], now: datetime) -> dict[str, str]:
+    """Profiles this goal was limited on recently: no move goes back to one."""
+
+    saved = state.get(LIMITED_KEY)
+    return {
+        key: value
+        for key, value in (saved if isinstance(saved, dict) else {}).items()
+        if (until := _parse_time(value)) is not None and until > now
+    }
+
+
+async def _first_ready(
+    store: NebulaStore,
+    routes: list[Route],
+    state: Mapping[str, Any],
+    now: datetime,
+) -> Route | None:
+    """The first of ``routes`` that can run a turn now."""
+
+    limited = _limited_profiles(state, now)
+    for item in routes:
+        if item.main.backend == "harness" and item.main.profile_id in limited:
+            continue
+        try:
+            await check_route_ready(store, item, now=now)
+        except RoutingRefused:  # diagnostic-expected: the next listed runtime is tried
+            continue
+        return item
+    return None
+
+
+def _other_accounts(policy: RoutingPolicy, group: Route, current: Route) -> list[Route]:
+    """The stage's routes with ``current``'s model on another harness account."""
+
+    return [
+        item
+        for item in policy.group(group)
+        if item.main.backend == "harness"
+        and item.main.model == current.main.model
+        and item.main.profile_id != current.main.profile_id
+    ]
+
+
+async def _leave_spent_account(
+    store: NebulaStore,
+    policy: RoutingPolicy,
+    group: Route,
+    current: Route,
+    state: Mapping[str, Any],
+    now: datetime,
+) -> Route | None:
+    """Where a goal on a spent account goes, or ``None`` to stay."""
+
+    if current.main.backend != "harness" or not await account_spent(
+        store, current.main.profile_id, now
+    ):
+        return None
+    return await _first_ready(store, _other_accounts(policy, group, current), state, now)
+
+
+async def _choose_route(
+    store: NebulaStore,
+    policy: RoutingPolicy,
+    group: Route,
+    signature: Mapping[str, Any],
+    current: Mapping[str, Any],
+    state: Mapping[str, Any],
+    now: datetime,
+) -> Route:
+    """The route of ``group`` for a goal that matches none of it exactly.
+
+    A goal whose main runtime is listed keeps that account (only its subagents
+    differ) unless the account is spent. Otherwise the first ready route wins;
+    when none is ready the first is returned and its refusal is reported.
+    """
+
+    near = policy.matching(group, signature, current, main_only=True)
+    if near is not None:
+        if near.main.backend != "harness" or not await account_spent(
+            store, near.main.profile_id, now
+        ):
+            return near
+        other = await _leave_spent_account(store, policy, group, near, state, now)
+        if other is not None:
+            return other
+    return await _first_ready(store, policy.group(group), state, now) or group
+
+
 async def check_route_ready(
-    store: NebulaStore, route: Route, *, state: Mapping[str, Any] | None = None
+    store: NebulaStore,
+    route: Route,
+    *,
+    state: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
 ) -> None:
     """Refuse a route to an unverified harness or a disabled provider.
 
@@ -658,10 +789,16 @@ async def check_route_ready(
     for backend, profile_id, model in targets:
         try:
             if backend == "harness":
+                profile = await store.get(HarnessProfile, profile_id)
+                limit_over = (
+                    profile.capabilities.last_turn_failure_reason in _RATE_LIMIT_REASONS
+                    and not await account_spent(store, profile_id, now)
+                )
                 problem = _harness_ready(
-                    await store.get(HarnessProfile, profile_id),
+                    profile,
                     model,
-                    rate_limited=rate_limited and profile_id == route.main.profile_id,
+                    rate_limited=limit_over
+                    or (rate_limited and profile_id == route.main.profile_id),
                 )
             else:
                 provider = await store.get(ProviderProfile, profile_id)
@@ -1075,6 +1212,27 @@ async def evaluate_goal_runtime_route(
     environ: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
+    """Bring an owned goal to its route before its next turn starts."""
+
+    result = await _evaluate_once(store, session_id, environ=environ, now=now)
+    if result is not None and result["outcome"] == "in_policy":
+        session = await store.get(ChatSession, session_id)
+        if session.harness_profile_id and await account_spent(
+            store, session.harness_profile_id, now
+        ):
+            # Just adopted or unpinned on a spent account: move it before the
+            # turn instead of failing the turn first.
+            result = await _evaluate_once(store, session_id, environ=environ, now=now)
+    return result
+
+
+async def _evaluate_once(
+    store: NebulaStore,
+    session_id: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
     """Bring an owned goal to its route before its next turn starts.
 
     Returns what was decided, or ``None`` when routing does not apply.
@@ -1245,6 +1403,16 @@ async def evaluate_goal_runtime_route(
                 f"{reason} selects {route.name}, but the goal's runtime "
                 f"{describe(signature)} was chosen outside routing; it is left as is",
             )
+    override = policy.route(state.get("override"))
+    if matched is not None and override is None:
+        other = await _leave_spent_account(store, policy, route, matched, state, now)
+        if other is not None:
+            reason = f"{reason}; {matched.name} is out of usage"
+            route, matched = other, None
+    elif matched is None and override is None:
+        route = await _choose_route(
+            store, policy, route, signature, current, state, now
+        )
     if matched is not None:
         route = matched
         if state.get("route") != route.name or state.get("status") not in {
@@ -1528,6 +1696,7 @@ async def route_goal_runtime(
     target_route, why = await desired_route(
         store, policy, session, goal, planned, utc_now()
     )
+    stage_route = target_route
     switcher = store.runtime_switch_service
     busy = await switcher.reason(session) if switcher is not None else None
     if target_route is not None and planned["override"] is None:
@@ -1535,7 +1704,18 @@ async def route_goal_runtime(
     in_policy = target_route is None or matches_route(
         signature, target_route, current, strict=policy.strict
     )
+    if in_policy and stage_route is not None and planned["override"] is None:
+        other = await _leave_spent_account(
+            store, policy, stage_route, target_route, planned, utc_now()
+        )
+        if other is not None:
+            why = f"{why}; {target_route.name} is out of usage"
+            target_route, in_policy = other, False
     if target_route is not None and not in_policy:
+        if planned["override"] is None:
+            target_route = await _choose_route(
+                store, policy, target_route, signature, current, planned, utc_now()
+            )
         # Only a switch needs the route's runtime. A goal already on one of
         # its stage's models is unpinned there although another is unavailable.
         await check_route_ready(store, target_route, state=state)
@@ -1666,7 +1846,10 @@ async def run_goal_turn_on_fallback(
     *,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    """Rerun a rate-limited harness goal turn on its route's fallback runtime.
+    """Rerun a rate-limited harness goal turn on another account or runtime.
+
+    The same model on another account the stage lists comes first, then the
+    route's ``fallback``.
 
     Returns whether the goal continues on the fallback (the caller then skips
     its own failure handling). Any refusal leaves the failure as it was.
@@ -1699,7 +1882,6 @@ async def run_goal_turn_on_fallback(
     fallback = policy.route(route.fallback) if route is not None else None
     if (
         route is None
-        or fallback is None
         or state.get("owned") is not True
         or route.main.backend != "harness"
         or session.backend != ChatBackend.HARNESS
@@ -1718,39 +1900,65 @@ async def run_goal_turn_on_fallback(
         # A switch must not wait behind this turn's own recovery; the normal
         # failure handling keeps the goal.
         return False
-    try:
-        await check_route_ready(store, fallback)
-    except RoutingRefused as exc:
-        record_caught_exception(
-            "chat",
-            "chat.goal.runtime_fallback_refused",
-            "A rate-limited goal turn could not use its fallback runtime.",
-            exc,
-            stage="goal-runtime-routing",
-        )
-        return False
-    until = utc_now() + timedelta(seconds=route.fallback_cooldown_seconds)
+    now = utc_now()
+    until = now + timedelta(seconds=route.fallback_cooldown_seconds)
+    limited = {
+        **_limited_profiles(state, now),
+        str(route.main.profile_id): until.isoformat(),
+    }
+    accounts: list[Route] = []
+    if policy.route(state.get("override")) is None:
+        # A named route stays on the account the operator or Butler chose.
+        group = next((r for r in policy.routes if route.name in r.alternatives), route)
+        accounts = _other_accounts(policy, group, route)
+    target = await _first_ready(store, accounts, {LIMITED_KEY: limited}, now)
+    same_model = target is not None
+    if target is None:
+        if fallback is None or (
+            fallback.main.backend == "harness" and fallback.main.profile_id in limited
+        ):
+            return False
+        try:
+            await check_route_ready(store, fallback, now=now)
+        except RoutingRefused as exc:
+            record_caught_exception(
+                "chat",
+                "chat.goal.runtime_fallback_refused",
+                "A rate-limited goal turn could not use its fallback runtime.",
+                exc,
+                stage="goal-runtime-routing",
+            )
+            return False
+        target = fallback
     current, _ = await effective_config(store, session)
     try:
         await _switch(
             store,
             session,
             goal,
-            fallback,
+            target,
             current,
             reason=(
                 f"the {route.name} harness turn stopped at a usage or rate limit; "
-                f"this turn runs on {fallback.name}, and {route.name} is tried again "
-                f"after {until.isoformat()}"
+                + (
+                    f"the goal continues on {target.name}, the same model on "
+                    "another account"
+                    if same_model
+                    else f"this turn runs on {target.name}, and {route.name} is "
+                    f"tried again after {until.isoformat()}"
+                )
             ),
             actor="core",
             action="rate_limit_fallback",
             extra_state={
-                "cooldown": {
+                LIMITED_KEY: limited,
+                "cooldown": None
+                if same_model
+                else {
                     "route": route.name,
                     "until": until.isoformat(),
                     "turn_id": turn.id,
-                }
+                },
             },
             accept_compaction=policy.adopt,
         )
@@ -1766,7 +1974,9 @@ async def run_goal_turn_on_fallback(
             # diagnostic-expected: an operator action on the goal wins; it
             # stays on the fallback runtime and resumes from there.
             return False
-    dispatched = await runtime.dispatch_running_goal(session.id, FALLBACK_INSTRUCTION)
+    dispatched = await runtime.dispatch_running_goal(
+        session.id, ACCOUNT_INSTRUCTION if same_model else FALLBACK_INSTRUCTION
+    )
     return (
         dispatched is not None
         or (await goals.get(session.id)).status == ChatGoalStatus.RUNNING
