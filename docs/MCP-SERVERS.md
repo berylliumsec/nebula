@@ -192,7 +192,11 @@ offered and does not fail the turn. The on-demand servers join only a turn that
 already uses tools, such as a command-runtime chat or one with a ticked server,
 so a plain provider chat stays one. A managed harness exposes its ticked servers
 through its gateway and can discover eligible unselected sources through Core's
-on-demand catalog. Both paths retain project policy, data-transfer consent,
+on-demand catalog. In a Claude chat, ticked servers whose tool definitions
+together exceed a quarter of Claude Code's compaction window (160k tokens by
+default) are offered through that catalog too: Claude Code cannot compact tool
+definitions, so sending them in full would leave no room for the conversation.
+Smaller ticked servers stay in full. Both paths retain project policy, data-transfer consent,
 tool approvals and narrowed child assignments. Notebook MCP requires explicit
 selection on both backends and is excluded from automatic discovery.
 

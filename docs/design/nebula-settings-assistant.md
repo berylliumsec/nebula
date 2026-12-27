@@ -1163,7 +1163,12 @@ Disabling or revoking the source removes its
 active definitions and execution permission; historical calls remain. Jev is
 optional, respects the existing project privacy opt-in, and ranks only eligible
 definitions absent at their current complete digest. Native harness tool loading
-keeps its existing behavior. Prompt-cache savings are not implied by persistence.
+keeps its existing behavior, except that a Claude chat offers a selected MCP
+server through `tool_catalog` when its definitions are too large to send with
+every request; the server stays selected and its tools stay callable. An
+"Autocompact is thrashing" failure means fixed context such as tool definitions
+fills the window: unselect large MCP servers rather than asking the agent to
+read less. Prompt-cache savings are not implied by persistence.
 Provider turns request low effort; Core's provider adapter maps or omits that
 control for the selected model. Harness model options determine low effort and
 fast selection. An existing harness conversation may rebind to its advertised

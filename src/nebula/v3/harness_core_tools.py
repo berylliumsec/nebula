@@ -34,6 +34,7 @@ from .domain import (
     ChatSession,
     ChatTurn,
     Engagement,
+    HarnessKind,
     HarnessProfile,
     McpServerProfile,
     ScopePolicy,
@@ -55,6 +56,7 @@ from .sandbox import AnalysisOnlyRunner
 from .policy import PolicyEngine
 from .skill_catalog import SkillSnapshot, skill_resource_components
 from .harness_tool_deferral import (
+    attached_servers_on_demand,
     catalog_directory,
     core_tool_deferred,
     runtime_tool_deferred,
@@ -192,6 +194,24 @@ async def _core_components(
             decode_stored(McpServerProfile, item)
             for item in snapshot.get("mcp_catalog_snapshot", [])
         )
+        if profile.kind == HarnessKind.CLAUDE_AGENT_SDK:
+            from .harnesses import claude_compaction_window
+
+            attached = tuple(
+                decode_stored(McpServerProfile, item) for item in session.mcp_snapshot
+            )
+            on_demand = attached_servers_on_demand(
+                attached,
+                window_tokens=claude_compaction_window(),
+                bypass_permissions=scope.bypass_permissions,
+                allowed=snapshot.get("allowed_tool_names"),
+            )
+            listed = {item.id for item in catalog_profiles}
+            catalog_profiles += tuple(
+                item
+                for item in attached
+                if item.id in on_demand and item.id not in listed
+            )
         ssh = tuple(
             decode_stored(SshEnvironment, item)
             for item in snapshot.get("ssh_environment_snapshot", [])

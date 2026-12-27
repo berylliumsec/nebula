@@ -2374,3 +2374,37 @@ async def test_dispatch_starts_the_turn_when_a_note_retires_on_the_way(tmp_path)
     [note] = (await goals.get(session_id)).supervisor_notes
     assert note.text == "Try the second approach."
     assert note.delivered_turn_id == turn_id
+
+
+async def test_new_harness_goal_keeps_its_selected_mcp_servers_on_the_first_turn(
+    tmp_path,
+):
+    store, _engagement, _profile, mcp, _adapter, runtime = await _runtime(tmp_path)
+    goals = ChatGoalService(store, runtime)
+    created = await goals.create_conversation(
+        GoalConversationCreate(
+            engagement_id="eng-a",
+            backend=ChatBackend.HARNESS,
+            harness_profile_id="harness-a",
+            model="test-model",
+            mcp_server_ids=[mcp.id],
+            objective="Investigate with the selected server",
+            completion_criteria=["The result has evidence"],
+            step_budget=1,
+        )
+    )
+    await goals.write(
+        created.session.id,
+        GoalWrite(expected_revision=created.goal.revision, action="start"),
+    )
+    assert await runtime.dispatch_running_goal(created.session.id, "Begin")
+    await _wait_for_goal(goals, created.session.id, ChatGoalStatus.PAUSED)
+
+    chat = await store.get(ChatSession, created.session.id)
+    # The first turn used the session the goal was created with.
+    assert chat.harness_session_id == created.session.harness_session_id
+    session = await store.get(HarnessSession, chat.harness_session_id)
+    assert session.mcp_server_ids == [mcp.id]
+    [turn] = await store.list_session_entities(ChatTurn, chat.id)
+    assert turn.request_snapshot["mcp_server_ids"] == [mcp.id]
+    await runtime.shutdown()

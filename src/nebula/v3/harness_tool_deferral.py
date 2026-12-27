@@ -17,14 +17,21 @@ things there cost context on every later request until the vendor compacts:
   A directory of their names and purposes rides on ``tool_catalog.search``'s
   description, which the vendor reads once per process, so the model knows
   they exist without searching and the cached prompt prefix stays stable.
+
+* A server selected for a Claude chat is normally sent in full. Claude Code
+  compacts within a fixed window and cannot compact tool definitions, so
+  servers whose definitions would take most of that window are offered
+  through the same catalog (``attached_servers_on_demand``).
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
+from .domain import McpServerProfile
+from .mcp import mcp_tool_runtime_name, usable_mcp_tools
 from .tool_catalog import DEFERRED_CORE_TOOLS, tool_directory
 from .tool_results import (
     TOOL_RESULT_SCHEMA,
@@ -55,6 +62,50 @@ def core_tool_deferred(name: str) -> bool:
     """Whether a sourceless core tool is offered through the catalog."""
 
     return name in DEFERRED_CORE_TOOLS
+
+
+# The part of Claude Code's compaction window that selected MCP servers may
+# fill with full tool definitions. The rest holds the system prompt, Nebula's
+# own tools (about 35k tokens) and the conversation.
+ATTACHED_TOOLS_WINDOW_SHARE = 0.25
+# Tool-definition JSON measured about 3.5 characters per token; 3 errs on the
+# side of deferring.
+_DEFINITION_CHARS_PER_TOKEN = 3
+
+
+def attached_servers_on_demand(
+    profiles: Sequence[McpServerProfile],
+    *,
+    window_tokens: int,
+    bypass_permissions: bool = False,
+    allowed: Collection[str] | None = None,
+) -> frozenset[str]:
+    """Selected servers too large to send in full within ``window_tokens``.
+
+    The smallest servers stay in full while they fit the budget together; the
+    others go on demand whole, so an agent finds all of a server's tools in
+    one place. ``allowed`` counts only the tools a subagent was given.
+    """
+
+    budget = window_tokens * ATTACHED_TOOLS_WINDOW_SHARE * _DEFINITION_CHARS_PER_TOKEN
+    sizes = {
+        profile.id: sum(
+            len(tool.name)
+            + len(tool.description)
+            + len(json.dumps(tool.input_schema, ensure_ascii=False))
+            for tool in usable_mcp_tools(profile, bypass_permissions=bypass_permissions)
+            if allowed is None
+            or mcp_tool_runtime_name(profile.id, tool.name) in allowed
+        )
+        for profile in profiles
+    }
+    deferred: set[str] = set()
+    used = 0
+    for server_id, size in sorted(sizes.items(), key=lambda item: (item[1], item[0])):
+        used += size
+        if used > budget:
+            deferred.add(server_id)
+    return frozenset(deferred)
 
 
 def model_facing_gateway_result(result: Any) -> Any:
@@ -147,9 +198,11 @@ def catalog_directory(deferred: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+    "ATTACHED_TOOLS_WINDOW_SHARE",
     "DEFERRED_CORE_TOOLS",
     "PINNED_RUNTIME_TOOLS",
     "RECEIPT_GUIDANCE",
+    "attached_servers_on_demand",
     "catalog_directory",
     "core_tool_deferred",
     "model_facing_gateway_result",
