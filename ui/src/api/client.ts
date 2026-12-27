@@ -4508,6 +4508,7 @@ interface WireChatSubagent {
     max_active_subagents?: number | null;
     skills?: { name: string; path: string }[];
   } | null;
+  goal?: { objective: string; completion_criteria?: string[]; status?: string; summary?: string } | null;
   step_count?: number;
   recent_steps?: { tool?: string; detail?: string; status?: string }[];
   approval?: { id: string; status?: string; tool?: string; detail?: string; risk_class?: string | null; rationale?: string | null } | null;
@@ -4551,6 +4552,12 @@ function mapChatSubagent(value: WireChatSubagent): ChatSubagentView {
       allowSubagents: value.capabilities.allow_subagents,
       maxActiveSubagents: value.capabilities.max_active_subagents,
       skills: value.capabilities.skills,
+    } : undefined,
+    goal: value.goal ? {
+      objective: value.goal.objective,
+      completionCriteria: value.goal.completion_criteria ?? [],
+      status: value.goal.status === "met" || value.goal.status === "blocked" || value.goal.status === "not_met" ? value.goal.status : "active",
+      summary: value.goal.summary ?? "",
     } : undefined,
     stepCount: value.step_count ?? 0,
     recentSteps: (value.recent_steps ?? []).map((step) => ({

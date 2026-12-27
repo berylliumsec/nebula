@@ -449,6 +449,10 @@ from .chat_subagents import (
     GOAL_BUDGET_STOP_NOTE,
     PARENT_STOPPED_NOTE,
     SUBAGENT_CHILD_INSTRUCTIONS,
+    SUBAGENT_CHILD_TOOL_NAMES,
+    SUBAGENT_GOAL_KEY,
+    SUBAGENT_GOAL_TOOL_NAME,
+    SUBAGENT_GOALS_OFFERED_KEY,
     SUBAGENT_DEPTH_CEILING,
     SUBAGENT_LIMIT_CEILING,
     SUBAGENT_TOOL_NAMES,
@@ -1510,6 +1514,7 @@ _FORK_PRIVATE_METADATA_KEYS = frozenset(
 def _required_tool_names(
     *,
     subagent_child: bool,
+    subagent_goal: bool,
     subagents: bool,
     skill_resources: bool,
     goal: bool,
@@ -1519,7 +1524,9 @@ def _required_tool_names(
 
     names: frozenset[str] = frozenset()
     if subagent_child:
-        names |= {"message_parent", "read_parent_messages"}
+        names |= SUBAGENT_CHILD_TOOL_NAMES
+        if not subagent_goal:
+            names -= {SUBAGENT_GOAL_TOOL_NAME}
     if subagents:
         names |= SUBAGENT_TOOL_NAMES
     if skill_resources:
@@ -9172,6 +9179,9 @@ class ChatService:
             profile, provider, selected_model
         )
         subagent_child = session is not None and is_subagent_session(session)
+        subagent_goal = bool(
+            subagent_child and session and session.metadata.get(SUBAGENT_GOAL_KEY)
+        )
         subagents_enabled = bool(
             request.allow_subagents
             and engagement_id
@@ -9718,6 +9728,7 @@ class ChatService:
                     subagents=subagents_enabled,
                     subagents_closed=request._subagents_closed,
                     subagent_child=child_messaging,
+                    subagent_goal=subagent_goal,
                     agent_messaging=agent_messaging_enabled,
                     work=work_enabled,
                     work_roster=work_roster_enabled,
@@ -9772,6 +9783,7 @@ class ChatService:
                         request.allowed_tool_names,
                         required=_required_tool_names(
                             subagent_child=subagent_child,
+                            subagent_goal=subagent_goal,
                             subagents=subagents_enabled,
                             skill_resources=skill_resources_selected,
                             goal=goal is not None,
@@ -10344,6 +10356,7 @@ class ChatService:
                     "browser_session_id": browser_session_id,
                     "application_model_context": model_context,
                     "allow_subagents": subagents_enabled,
+                    **({SUBAGENT_GOALS_OFFERED_KEY: True} if subagents_enabled else {}),
                     **(
                         {SUBAGENTS_CLOSED_KEY: True}
                         if request._subagents_closed
@@ -10351,6 +10364,7 @@ class ChatService:
                     ),
                     "provider_subagent": child_runtime,
                     "subagent_child": child_messaging,
+                    **({SUBAGENT_GOAL_KEY: True} if subagent_goal else {}),
                     "allow_agent_messaging": agent_messaging_enabled,
                     "work_enabled": work_enabled,
                     "work_roster_enabled": work_roster_enabled,
@@ -18269,6 +18283,7 @@ class ChatService:
                 subagents_closed=turn.request_snapshot.get(SUBAGENTS_CLOSED_KEY)
                 is True,
                 subagent_child=bool(turn.request_snapshot.get("subagent_child")),
+                subagent_goal=turn.request_snapshot.get(SUBAGENT_GOAL_KEY) is True,
                 agent_messaging=bool(
                     turn.request_snapshot.get("allow_agent_messaging")
                 ),
@@ -18308,6 +18323,8 @@ class ChatService:
                         subagent_child=bool(
                             turn.request_snapshot.get("subagent_child")
                         ),
+                        subagent_goal=turn.request_snapshot.get(SUBAGENT_GOAL_KEY)
+                        is True,
                         subagents=bool(turn.request_snapshot.get("allow_subagents")),
                         skill_resources=any(item.resources for item in skill_snapshots),
                         goal=turn.goal_id is not None,
@@ -21803,6 +21820,7 @@ class ChatService:
         subagents: bool,
         subagents_closed: bool = False,
         subagent_child: bool,
+        subagent_goal: bool = False,
         agent_messaging: bool,
         work: bool,
         work_roster: bool,
@@ -21840,7 +21858,10 @@ class ChatService:
             components = combine_tool_components(
                 components,
                 subagent_child_components(
-                    self.subagents, engagement_id=engagement_id, **place()
+                    self.subagents,
+                    engagement_id=engagement_id,
+                    goal=subagent_goal,
+                    **place(),
                 ),
             )
         if agent_messaging:

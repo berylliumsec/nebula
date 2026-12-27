@@ -107,6 +107,9 @@ EVENT_LABELS = {
     ),
     "replies": "new reply",
     "deleted": "goal deleted",
+    "subagent_met": "the subagent declared its goal met",
+    "subagent_blocked": "the subagent declared its goal blocked",
+    "subagent_not_met": "the subagent stopped before its goal was met",
 }
 ENDED_GOAL_STATUSES = {ChatGoalStatus.COMPLETED.value, ChatGoalStatus.CANCELLED.value}
 MONITOR_ACTION_NAMES = frozenset(
@@ -138,7 +141,10 @@ WAKE_INSTRUCTIONS = (
     "means a goal's bulk-tier subagent made many tool calls without a report; "
     "it keeps running. Unless the instruction says otherwise, have the goal "
     "ask that subagent to report what it has, then start the remaining work "
-    "on the deep tier."
+    "on the deep tier. A watched subagent (subagent_id in new_activity) also "
+    "reported to its main agent, which may already be acting on it: read both "
+    "before you step in, then use nebula.work.update_subagent_goal to change "
+    "its goal."
 )
 
 
@@ -261,6 +267,7 @@ def monitor_view(monitor: ButlerMonitor) -> dict[str, Any]:
         "target_kind": monitor.target_kind,
         "target_project_id": monitor.target_project_id,
         "target_goal_id": monitor.target_goal_id,
+        "target_subagent_id": monitor.target_subagent_id,
         "target_label": monitor.target_label,
         "project_label": monitor.project_label,
         "instruction": monitor.instruction,
@@ -482,6 +489,8 @@ class ButlerMonitorService:
             engagement_id=goal.engagement_id,
             limit=200,
         )
+        # A monitor on one subagent does not watch its main goal.
+        monitors = [item for item in monitors if item.target_subagent_id is None]
         holders = {
             monitor.session_id for monitor in monitors if monitor.target_goal_id == goal.id
         }
@@ -605,6 +614,7 @@ class ButlerMonitorService:
         instruction: str,
         goal: str | None = None,
         project: str | None = None,
+        subagent: str | None = None,
         until: Literal["done", "target_ends"] = "done",
         created_by: Literal["operator", "butler"] = "operator",
         request_key: str | None = None,
@@ -635,6 +645,10 @@ class ButlerMonitorService:
                 f"this thread already has {ACTIVE_LIMIT_PER_THREAD} active monitors; cancel one first"
             )
         projects = await self._projects(session)
+        watched: ChatSubagent | None = None
+        if subagent:
+            with _reads(session):
+                watched, goal = await self._watchable_subagent(subagent)
         if goal:
             with _reads(session):
                 try:
@@ -655,7 +669,11 @@ class ButlerMonitorService:
                     )
                 if target.status.value in ENDED_GOAL_STATUSES:
                     raise MonitorError(f"that goal is already {target.status.value}")
-                label = await self._goal_title(target)
+                label = (
+                    f"Subagent {watched.name}"
+                    if watched is not None
+                    else await self._goal_title(target)
+                )
             target_kind: Literal["goal", "project"] = "goal"
             target_project = target.engagement_id
         else:
@@ -673,6 +691,7 @@ class ButlerMonitorService:
             target_kind=target_kind,
             target_project_id=target_project,
             target_goal_id=goal if target_kind == "goal" else None,
+            target_subagent_id=watched.id if watched is not None else None,
             target_label=_clip(label, 500),
             project_label=_clip(projects[target_project].name, 500),
             instruction=instruction[:4_000],
@@ -687,6 +706,95 @@ class ButlerMonitorService:
         )
         async with self.store.transaction(immediate=True) as transaction:
             return await transaction.add(monitor)
+
+    async def _watchable_subagent(self, subagent_id: str) -> tuple[ChatSubagent, str]:
+        """A subagent with a goal, and the main goal it works for."""
+
+        try:
+            record = await self.store.get(ChatSubagent, subagent_id)
+        except NotFoundError as exc:
+            raise MonitorError("that subagent does not exist") from exc
+        if record.goal is None:
+            raise MonitorError(
+                "that subagent has no goal; give it one with "
+                "nebula.work.update_subagent_goal first"
+            )
+        session_id = record.parent_session_id
+        seen: set[str] = set()
+        while session_id not in seen:
+            seen.add(session_id)
+            goals = await self.store.find_entities(
+                ChatGoal, {"session_id": session_id}, limit=1
+            )
+            if goals:
+                return record, goals[0].id
+            parent = await self.store.get(ChatSession, session_id)
+            if not parent.parent_session_id:
+                break
+            session_id = parent.parent_session_id
+        raise MonitorError("that subagent does not work for a goal")
+
+    @staticmethod
+    def _subagent_mark(record: ChatSubagent) -> dict[str, Any]:
+        """What a subagent monitor compares: one outcome per finished round."""
+
+        from .chat_subagents import subagent_goal_state
+
+        state = subagent_goal_state(record)
+        # A declared outcome counts once the round that declared it has ended,
+        # when its report exists.
+        ended = record.finished_at is not None
+        return {"outcome": state if ended else None, "round": record.rounds}
+
+    async def _subagent_activity(self, monitor: ButlerMonitor) -> dict[str, Any] | None:
+        assert monitor.target_subagent_id is not None
+        try:
+            record = await self.store.get(ChatSubagent, monitor.target_subagent_id)
+        except NotFoundError:
+            return {
+                "target_ended": True,
+                "advance": True,
+                "marks": {},
+                "goals": [
+                    {
+                        "subagent_id": monitor.target_subagent_id,
+                        "goal_id": monitor.target_goal_id,
+                        "title": monitor.target_label,
+                        "status": "deleted",
+                        "events": ["subagent deleted"],
+                    }
+                ],
+            }
+        mark = self._subagent_mark(record)
+        if monitor.goal_marks.get(record.id) == mark:
+            return None
+        activity: dict[str, Any] = {
+            "target_ended": False,
+            "advance": True,
+            "marks": {record.id: mark},
+            "goals": [],
+        }
+        outcome = mark["outcome"]
+        if outcome is None or record.goal is None:
+            return activity
+        activity["target_ended"] = outcome == "met"
+        activity["goals"] = [
+            {
+                "subagent_id": record.id,
+                "goal_id": monitor.target_goal_id,
+                "project_id": record.engagement_id,
+                "chat_session_id": record.child_session_id,
+                "main_chat_session_id": record.parent_session_id,
+                "title": record.name,
+                "status": outcome,
+                "objective": _clip(record.goal.objective, 400),
+                "summary": _clip(record.goal.summary, 800),
+                "error": _clip(record.error or "", 400),
+                "latest_reply": _clip(record.result, EXCERPT_CHARACTERS),
+                "events": [EVENT_LABELS[f"subagent_{outcome}"]],
+            }
+        ]
+        return activity
 
     @staticmethod
     def _interval(minutes: int | None) -> int:
@@ -1469,6 +1577,11 @@ class ButlerMonitorService:
         """Marks for the goals a new monitor watches, so it wakes on changes only."""
 
         with _reads(session):
+            if monitor.target_subagent_id is not None:
+                record = await self.store.get(ChatSubagent, monitor.target_subagent_id)
+                # One that already ended badly is offered at the next pass.
+                mark = self._subagent_mark(record)
+                return {} if mark["outcome"] else {record.id: mark}
             if monitor.target_kind == "goal":
                 assert monitor.target_goal_id is not None
                 goal = await self.store.get(ChatGoal, monitor.target_goal_id)
@@ -1506,6 +1619,8 @@ class ButlerMonitorService:
 
         removed: set[str] = set()
         with _reads(session):
+            if monitor.target_subagent_id is not None:
+                return await self._subagent_activity(monitor)
             if monitor.target_kind == "goal":
                 assert monitor.target_goal_id is not None
                 try:
@@ -1674,7 +1789,9 @@ class ButlerMonitorService:
         return {
             watcher.target_goal_id
             for watcher in watchers
-            if watcher.target_goal_id and watcher.session_id != monitor.session_id
+            if watcher.target_goal_id
+            and watcher.target_subagent_id is None
+            and watcher.session_id != monitor.session_id
         }
 
     @staticmethod
@@ -1847,7 +1964,9 @@ class ButlerMonitorService:
             return await self.targets(await thread())
 
         async def create(arguments: dict[str, Any]) -> dict[str, Any]:
-            if not arguments.get("goal_id") and not arguments.get("project_id"):
+            if not any(
+                arguments.get(key) for key in ("goal_id", "project_id", "subagent_id")
+            ):
                 # A silent project-wide default woke every thread in the project
                 # on every goal's events when the operator meant one goal.
                 raise MonitorError(
@@ -1859,6 +1978,7 @@ class ButlerMonitorService:
                 instruction=arguments["instruction"],
                 goal=arguments.get("goal_id"),
                 project=arguments.get("project_id"),
+                subagent=arguments.get("subagent_id"),
                 until=arguments.get("until", "done"),
                 created_by="butler",
                 request_key=arguments["request_id"],
@@ -1935,11 +2055,12 @@ class ButlerMonitorService:
             ),
             (
                 "nebula.monitors.create",
-                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted), or to hold a step you committed to that must wait for that goal's event (instruction: the condition and your step; until 'done'). Give goal_id for one goal (its goal id from nebula.monitors.targets, or the goal chat's conversation id), or project_id only when the operator asked to watch every goal in a project: a project monitor wakes this thread on any goal there that no other thread monitors. One of the two is required. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
+                "Start a monitor when the operator asks you to watch or keep an eye on a goal or project over time (until a report exists, until something happens, or to keep them posted), or to hold a step you committed to that must wait for that goal's event (instruction: the condition and your step; until 'done'). Give goal_id for one goal (its goal id from nebula.monitors.targets, or the goal chat's conversation id), or project_id only when the operator asked to watch every goal in a project: a project monitor wakes this thread on any goal there that no other thread monitors. Give subagent_id to watch one subagent's goal: without that monitor its outcome goes only to its main agent; with it Core also wakes this thread when it declares its goal met or blocked, or stops before meeting it. One of the three is required. instruction is the operator's condition and action in their words. until 'done' ends it when you resolve it done; 'target_ends' keeps it until the goal ends or the operator cancels. Core then wakes this thread when a chosen event happens (wake_on).",
                 {
                     "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "goal_id": identifier,
                     "project_id": identifier,
+                    "subagent_id": identifier,
                     "until": {"type": "string", "enum": ["done", "target_ends"]},
                     "wake_on": events,
                     "reply_interval_minutes": interval,
@@ -2019,6 +2140,7 @@ class MonitorCreate(BaseModel):
     # references, and a sub-project goal would route this to another worker.
     goal: str | None = Field(default=None, max_length=200)
     project: str | None = Field(default=None, max_length=200)
+    subagent: str | None = Field(default=None, max_length=200)
     until: Literal["done", "target_ends"] = "done"
     request_key: str = Field(min_length=8, max_length=120, pattern=r"^[A-Za-z0-9_.:-]+$")
     wake_on: list[str] | None = Field(default=None, max_length=20)
@@ -2069,6 +2191,7 @@ def monitors_router(service: ButlerMonitorService) -> APIRouter:
                 instruction=body.instruction,
                 goal=body.goal,
                 project=body.project,
+                subagent=body.subagent,
                 until=body.until,
                 request_key=body.request_key,
                 wake_on=body.wake_on,

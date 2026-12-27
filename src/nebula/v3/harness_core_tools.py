@@ -11,6 +11,7 @@ from .async_utils import resolve_workspace
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -23,6 +24,8 @@ from .chat_goal_tools import (
     scheduled_check_goal,
 )
 from .chat_subagents import (
+    SUBAGENT_GOAL_KEY,
+    SUBAGENT_GOAL_TOOL_NAME,
     SubagentWaitPending,
     is_subagent_session,
     subagent_child_components,
@@ -73,6 +76,35 @@ from .tool_results import MAX_EXCERPT_BYTES, serialize_model_result
 
 
 async def core_components(
+    runtime: Any, session: Any, harness_turn: Any
+) -> RuntimeToolComponents | None:
+    components = await _core_components(runtime, session, harness_turn)
+    if components is not None and SUBAGENT_GOAL_TOOL_NAME in components.specs:
+        return components
+    if not harness_turn.chat_turn_id or runtime.provider_subagents is None:
+        return components
+    # A subagent must be able to declare its goal's outcome even where it gets
+    # no other Core tool (Butler's own children, or a harness project data may
+    # not reach). The call reads no project data.
+    turn = await runtime.store.get(ChatTurn, harness_turn.chat_turn_id)
+    chat = await runtime.store.get(ChatSession, turn.session_id)
+    if not is_subagent_session(chat) or not chat.metadata.get(SUBAGENT_GOAL_KEY):
+        return components
+    child = subagent_child_components(
+        runtime.provider_subagents,
+        engagement_id=turn.engagement_id,
+        workspace=await resolve_workspace(
+            runtime.workspace_resolver, turn.engagement_id
+        ),
+        goal=True,
+    )
+    child = replace(
+        child, specs={SUBAGENT_GOAL_TOOL_NAME: child.specs[SUBAGENT_GOAL_TOOL_NAME]}
+    )
+    return child if components is None else combine_tool_components(components, child)
+
+
+async def _core_components(
     runtime: Any, session: Any, harness_turn: Any
 ) -> RuntimeToolComponents | None:
     if not harness_turn.chat_turn_id or session.metadata.get("analysis_only"):
@@ -252,6 +284,7 @@ async def core_components(
                 engagement_id=project.id,
                 workspace=workspace,
                 scope=scope,
+                goal=bool(chat.metadata.get(SUBAGENT_GOAL_KEY)),
             ),
         )
     return components

@@ -44,7 +44,12 @@ from .chat_goals import (
 )
 from .chat_queue import ChatQueueService, QueueWrite
 from .chat_schedules import ChatScheduleService, ScheduleCreate, ScheduleWrite
-from .chat_subagents import is_subagent_session
+from .chat_subagents import (
+    SUBAGENT_TIERS,
+    is_subagent_session,
+    subagent_capabilities_schema,
+    subagent_goal_schema,
+)
 from .browser_automation import (
     BrowserAutonomyRequestModel,
     LEASE_MAX_DURATION_SECONDS,
@@ -95,6 +100,7 @@ from .harnesses import (
 )
 from .mcp import usable_mcp_tools
 from .native_hooks import discover_native_hooks
+from .providers import REASONING_EFFORTS
 from .settings_assistant_tools import model_choices
 from .database import EntityRow
 from .storage import NebulaStore, NotFoundError, readable_entities
@@ -1039,6 +1045,32 @@ SUBAGENT_TARGET_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {"subagent_id": {"type": "string", "minLength": 1, "maxLength": 200}},
     "required": ["subagent_id"],
+}
+START_SUBAGENT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "task": {"type": "string", "minLength": 1, "maxLength": 20_000},
+        "goal": subagent_goal_schema(),
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "context": {"type": "string", "maxLength": 40_000},
+        "capabilities": subagent_capabilities_schema(),
+        "reasoning_effort": {"type": "string", "enum": list(REASONING_EFFORTS)},
+        "tier": {"type": "string", "enum": list(SUBAGENT_TIERS)},
+        "request_id": {"type": "string", "minLength": 8, "maxLength": 120},
+    },
+    "required": ["session_id", "task", "goal", "request_id"],
+}
+UPDATE_SUBAGENT_GOAL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        **SUBAGENT_TARGET_SCHEMA["properties"],
+        "expected_goal_revision": {"type": "integer", "minimum": 0},
+        **subagent_goal_schema()["properties"],
+    },
+    "required": ["subagent_id", "expected_goal_revision"],
 }
 NATIVE_SUBAGENT_TARGET_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -3334,6 +3366,7 @@ class ControlAssistantWork:
             "name": record.name,
             "task": record.task[:500],
             "status": view["status"],
+            "goal": view["goal"],
             "parent_session_id": record.parent_session_id,
             "parent_title": parent.title,
             "parent_kind": _chat_kind(parent),
@@ -3549,6 +3582,55 @@ class ControlAssistantWork:
             {},
         )
         return await self.native_subagent_detail(project_id, arguments)
+
+    async def _subagent_goal_request(
+        self, path: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Post a subagent goal change and pass on why Core refused it.
+
+        Core checks these before it writes, so a refusal changed nothing.
+        """
+
+        from .tools import GuidedToolError
+
+        class SubagentGoalRefused(GuidedToolError, ValueError):
+            pass
+
+        try:
+            return await self._request("POST", path, body)
+        except ValueError as exc:
+            status = getattr(exc, "core_status_code", None)
+            if status not in {409, 422}:
+                raise
+            raise SubagentGoalRefused(
+                str(exc),
+                code="subagent_goal_refused",
+                category="conflict" if status == 409 else "invalid_arguments",
+                problem=f"{str(exc)[:600]}. Nothing was changed.",
+                next_action="Read the subagent and its main goal again, then act on "
+                "their current state.",
+                before_execution=True,
+            ) from exc
+
+    async def start_subagent(
+        self, project_id: str, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        parent = await self._non_subagent_chat(project_id, arguments.get("session_id"))
+        started = await self._subagent_goal_request(
+            f"/api/v1/chat/sessions/{quote(parent.id, safe='')}/subagents",
+            {key: value for key, value in arguments.items() if key != "session_id"},
+        )
+        return await self.subagent_detail(project_id, started["id"])
+
+    async def update_subagent_goal(
+        self, project_id: str, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        record = await self._subagent(project_id, arguments.get("subagent_id"))
+        await self._subagent_goal_request(
+            f"/api/v1/chat/sessions/{quote(record.parent_session_id, safe='')}/subagents/{quote(record.id, safe='')}/goal",
+            {key: value for key, value in arguments.items() if key != "subagent_id"},
+        )
+        return await self.subagent_detail(project_id, record.id)
 
     async def stop_subagent(self, project_id: str, subagent_id: Any) -> dict[str, Any]:
         record = await self._subagent(project_id, subagent_id)
@@ -5300,6 +5382,18 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
         True,
     ),
     (
+        "nebula.work.start_subagent",
+        "Give one listed main chat a new subagent with its own goal, when the operator asks or your mandate covers it. The main goal must be running. It is the main agent's subagent: it spends that goal's budget, follows its subagent runtime and limits, and reports to the main agent, which Core tells about it. It has the main agent's tools; capabilities selects tools, MCP servers, skills, knowledge or the command runtime when its goal needs only some of them. Pass request_id unchanged when retrying.",
+        START_SUBAGENT_SCHEMA,
+        False,
+    ),
+    (
+        "nebula.work.update_subagent_goal",
+        "Change the objective or completion criteria of one subagent's goal, or give it a goal when it has none. Read subagent first and pass its goal's revision (0 when it has no goal); omitted fields stay unchanged. The goal opens again: a working subagent hears it before its next step, a finished one starts another round. Core tells its main agent.",
+        UPDATE_SUBAGENT_GOAL_SCHEMA,
+        False,
+    ),
+    (
         "nebula.work.stop_subagent",
         "Stop one exact running subagent after explicit operator instruction. Read subagent first and verify the returned status.",
         SUBAGENT_TARGET_SCHEMA,
@@ -5698,6 +5792,10 @@ async def dispatch_work_tool(
         return await work.subagents_overview(project_id, arguments)
     if name == "nebula.work.subagent":
         return await work.subagent_detail(project_id, arguments.get("subagent_id"))
+    if name == "nebula.work.start_subagent":
+        return await work.start_subagent(project_id, arguments)
+    if name == "nebula.work.update_subagent_goal":
+        return await work.update_subagent_goal(project_id, arguments)
     if name == "nebula.work.stop_subagent":
         return await work.stop_subagent(project_id, arguments.get("subagent_id"))
     if name == "nebula.work.stop_subagents":

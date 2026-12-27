@@ -248,6 +248,16 @@ def _call(call_id: str, tool: str, **arguments) -> ModelResponse:
     return _response(calls=[ToolCall(id=call_id, name=tool, arguments=arguments)])
 
 
+def _met(call_id: str) -> ModelResponse:
+    return _call(
+        call_id,
+        "report_goal_outcome",
+        outcome="met",
+        summary="Done.",
+        evidence=["Listed in the report"],
+    )
+
+
 def _finish(call_id: str) -> ModelResponse:
     return _call(call_id, "finish_response")
 
@@ -2830,6 +2840,10 @@ async def test_running_goal_waits_for_its_subagents_instead_of_polling_them(
                                 "task": "Review the auth module.",
                                 "name": "Auth",
                                 "context": None,
+                                "goal": {
+                                    "objective": "Review it",
+                                    "completion_criteria": ["Findings listed"],
+                                },
                             },
                         ),
                         ToolCall(
@@ -2839,6 +2853,10 @@ async def test_running_goal_waits_for_its_subagents_instead_of_polling_them(
                                 "task": "Review the session module.",
                                 "name": "Sessions",
                                 "context": None,
+                                "goal": {
+                                    "objective": "Review it",
+                                    "completion_criteria": ["Findings listed"],
+                                },
                             },
                         ),
                     ]
@@ -2849,11 +2867,19 @@ async def test_running_goal_waits_for_its_subagents_instead_of_polling_them(
                 _response(text="Folded both reviews into the goal."),
             ],
             child=[
+                _met("c1"),
+                _met("c2"),
                 _response(text="Cookies lack SameSite."),
                 _response(text="Sessions never expire."),
             ],
         )
-        store, project, _, chat = await _setup(tmp_path, provider)
+        store, project, profile, chat = await _setup(tmp_path, provider)
+        # Room for the whole exchange, so no compaction adds a request.
+        await store.update(
+            ProviderProfile,
+            profile.id,
+            {"metadata": {"options": {"context_window": 65536}}},
+        )
         chat.artifact_store = ArtifactStore(tmp_path / "artifacts")
         first = await chat.prepare_async(_request(project, content="Hello."))
         await _drain(chat, await chat.start_provider_turn(first))

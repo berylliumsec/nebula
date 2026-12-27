@@ -235,6 +235,8 @@ from .chat_assistant_config import (
 from .butler_sessions import ButlerSessionReservation, reserve_butler_session
 from .chat_subagents import (
     REQUESTED_STOP_NOTE,
+    SupervisorSubagentGoal,
+    SupervisorSubagentStart,
     core_resumes_interrupted_turn,
     is_subagent_session,
 )
@@ -677,6 +679,7 @@ from .terminal_history import (
     TerminalRecordingToolsUpdate,
 )
 from .runtime_platform import RuntimePlatform, RuntimePlatformError
+from .tools import ToolBrokerError
 from .turn_timing import TurnTiming
 from .turn_timing_reads import chat_turn_timing, message_turn, recent_turn_timings
 from .tool_results import (
@@ -12441,6 +12444,40 @@ def create_execution_kernel(
             else content_etag("subagents", listing),
         )
         return unchanged or listing
+
+    @app.post(
+        f"{API_PREFIX}/chat/sessions/{{session_id}}/subagents",
+        tags=["chat"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def start_chat_subagent(
+        session_id: str, body: SupervisorSubagentStart
+    ) -> dict[str, Any]:
+        subagents = chat_service().subagents
+        try:
+            record = await subagents.start_for_supervisor(
+                session_id, **body.model_dump()
+            )
+        except ToolBrokerError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return await subagents.view(record)
+
+    @app.post(
+        f"{API_PREFIX}/chat/sessions/{{session_id}}/subagents/{{subagent_id}}/goal",
+        tags=["chat"],
+        dependencies=[Depends(require_auth)],
+    )
+    async def edit_chat_subagent_goal(
+        session_id: str, subagent_id: str, body: SupervisorSubagentGoal
+    ) -> dict[str, Any]:
+        subagents = chat_service().subagents
+        try:
+            record = await subagents.edit_goal(
+                session_id, subagent_id, **body.model_dump()
+            )
+        except (ToolBrokerError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return await subagents.view(record)
 
     @app.post(
         f"{API_PREFIX}/chat/sessions/{{session_id}}/subagents/{{subagent_id}}/stop",

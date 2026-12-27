@@ -234,7 +234,46 @@ API: `GET /chat/sessions/{id}/subagents`,
 `POST /chat/sessions/{id}/subagents/{subagent_id}/stop`,
 `POST /chat/sessions/{id}/subagents/stop`.
 
+## Goals
+
+When the turn that starts a subagent works on a goal (its own, or its
+supervisor's), the start needs `goal: {objective, completion_criteria}`. One
+without it is refused before anything runs (`subagents.goal_required`), and the
+refusal says how to repeat the call. Outside a goal, `goal` is optional. The
+subagent's tools come from the main agent as before; `capabilities` narrows
+them.
+
+- **Where it lives.** On the `ChatSubagent` record, not as a `ChatGoal`. So
+  Butler's board, goal counts and goal events only ever cover the main agent's
+  goal.
+- **Outcome.** The child gets one extra tool, `report_goal_outcome`: `met`, with
+  one evidence item per criterion, or `blocked`, with what is needed. It keeps
+  this tool even when `capabilities` gives it no others.
+- **Continuing.** A round that completes without an outcome is followed by
+  another round Core starts, while the main goal runs. After five in a row
+  (`SUBAGENT_GOAL_CONTINUATIONS`) Core stops and reports the goal `not_met`; the
+  main agent decides, and a message from it starts the count again.
+- **Report.** The report the main agent gets opens with the outcome and the
+  evidence. Blocked, not met and failed go to the main agent only, unless a
+  Butler thread watches that subagent (see `butler-monitors.md`).
+- **Butler.** `nebula.work.start_subagent` gives a main chat a subagent with a
+  goal; `nebula.work.update_subagent_goal` changes a goal or gives one to a
+  subagent that has none. Both act through the API routes
+  `POST /chat/sessions/{id}/subagents` and `.../subagents/{sid}/goal`, and Core
+  tells the main agent about each. An edit names the goal's own `revision`,
+  because the record's revision changes as the child works.
+
+**Upgrading.** Nothing is migrated. A subagent from before goals has
+`goal: null` and ends after its round as it always did. Messages to it do not
+add a goal; Butler can, with `update_subagent_goal`. A turn an older Core
+prepared may hold a start tool without `goal`, so only turns prepared by this
+version (`subagent_goals_offered` in the request snapshot) are refused. The
+harness instructions are unchanged, so harness chats keep their vendor session.
+
 ## UI (implemented, #459)
+
+An opened subagent shows its goal, criteria, state and what it declared.
+
 
 Composer strip `ChatSubagentRail`, docked `ChatSubagentPane` (sheet at ≤1100 px
 and inside Terminal/Browser side panels), inline `ChatSubagentResultCard`, and a

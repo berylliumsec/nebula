@@ -174,12 +174,15 @@ from .chat_subagents import (
     HARNESS_WAIT_DEFAULT_SECONDS,
     HARNESS_WAIT_MAX_SECONDS,
     SUBAGENT_EFFORT_DESCRIPTION,
+    SUBAGENT_GOAL_TOOL_NAME,
+    SUBAGENT_GOALS_OFFERED_KEY,
     SUBAGENT_TIER_DESCRIPTION,
     SUBAGENT_TIERS,
     SUBAGENTS_CLOSED_KEY,
     SubagentService,
     harness_subagent_instructions,
     subagent_capabilities_schema,
+    subagent_goal_schema,
     subagent_limit,
     subagent_specs,
 )
@@ -1007,6 +1010,7 @@ def _gateway_subagent_tools(
                         "enum": list(SUBAGENT_TIERS),
                         "description": SUBAGENT_TIER_DESCRIPTION,
                     },
+                    "goal": subagent_goal_schema(),
                     "capabilities": subagent_capabilities_schema(),
                 },
                 "required": ["task"],
@@ -14841,6 +14845,7 @@ class HarnessRuntimeService:
                 ],
                 "butler_recovery_case_id": butler_recovery_case_id,
                 "allow_subagents": bool(subagent_setting),
+                **({SUBAGENT_GOALS_OFFERED_KEY: True} if subagent_setting else {}),
                 "harness_profile_id": profile_id,
                 "harness_session_id": session.id,
                 "context_management": "runtime_managed",
@@ -20299,6 +20304,7 @@ class HarnessRuntimeService:
                     "tool_catalog.call",
                     "message_parent",
                     "read_parent_messages",
+                    SUBAGENT_GOAL_TOOL_NAME,
                     "plan.submit",
                     "skill.read_resource",
                 }
@@ -20445,6 +20451,7 @@ class HarnessRuntimeService:
                     "tool_catalog.call",
                     "message_parent",
                     "read_parent_messages",
+                    SUBAGENT_GOAL_TOOL_NAME,
                     "plan.submit",
                     "skill.read_resource",
                 }
@@ -21373,6 +21380,7 @@ class HarnessRuntimeService:
                     reasoning_effort=arguments.get("reasoning_effort"),
                     capabilities=arguments.get("capabilities"),
                     tier=arguments.get("tier"),
+                    goal=arguments.get("goal"),
                 )
                 result = service.start_output(record, harness=True)
             elif name == "subagent.wait":

@@ -198,11 +198,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-subagents",
     label: "Butler subagents",
-    description: "Let Butler hand longer or independent work to subagents on a provider model or a harness and reply right away; set how many run at once",
+    description: "Let Butler hand longer or independent work to subagents on a provider model or a harness and reply right away; set how many run at once. Under a goal every subagent has its own goal, which Butler can start, change or watch",
     category: "Models",
     scope: "Project",
     target: "butler-settings",
-    keywords: ["butler", "subagents", "delegate", "delegation", "parallel", "multithreaded", "concurrent", "background", "busy", "queue", "one at a time", "running at once", "limit", "subagent runtime", "harness subagents", "codex subagents", "claude subagents"],
+    keywords: ["butler", "subagents", "delegate", "delegation", "parallel", "multithreaded", "concurrent", "background", "busy", "queue", "one at a time", "running at once", "limit", "subagent runtime", "harness subagents", "codex subagents", "claude subagents", "subagent goal", "subagent goals", "completion criteria", "watch subagent", "start subagent", "edit subagent goal"],
   },
   {
     id: "settings.usage",
