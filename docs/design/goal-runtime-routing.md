@@ -182,7 +182,8 @@ new runtime, the reason and the actor.
   running subagent or a follow-up the operator queued), automatic routing records
   `deferred` and the next boundary applies it. An explicit route on a busy goal
   saves the existing waiting-for-idle pending switch, which Core applies when
-  the goal goes idle or at its next boundary.
+  the goal goes idle or at its next boundary. Running subagents hold back an
+  explicit route only when it changes the harness profile or provider.
 - **Verified harness only.** Core refuses a route to a harness profile that is
   disabled, does not advertise the model, or has no verified Check/Test turn
   (`capabilities.turn_state` is `verified` and sign-in has not failed). A

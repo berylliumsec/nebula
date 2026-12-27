@@ -76,8 +76,15 @@ class RuntimeSwitchService:
             task.add_done_callback(finished)
 
     @staticmethod
-    async def busy_reason(database, session: ChatSession) -> str | None:
-        """Read under the caller's transaction; a blocked goal alone is idle."""
+    async def busy_reason(
+        database, session: ChatSession, binding: dict | None = None
+    ) -> str | None:
+        """Read under the caller's transaction; a blocked goal alone is idle.
+
+        ``binding`` is the runtime about to be selected. Running subagents do
+        not hold one on the chat's own harness profile: each keeps the session,
+        model and tools it started with, and reports to the conversation.
+        """
         if any(
             header.status and RuntimeSwitchService._pending_header(header)
             for header in await session_turn_headers(database, session.id)
@@ -90,8 +97,13 @@ class RuntimeSwitchService:
         )
         if any(payload.get("execution_claim_id") for payload in goal_payloads):
             return "Waiting for the current goal turn to release its claim."
+        same_account = (
+            binding is not None
+            and session.backend == binding["backend"] == ChatBackend.HARNESS
+            and session.harness_profile_id == binding["harness_profile_id"]
+        )
         try:
-            if await has_running_subagent_descendant(
+            if not same_account and await has_running_subagent_descendant(
                 database, session.engagement_id, session.id
             ):
                 return "Waiting for this conversation’s subagents to finish."
@@ -137,9 +149,11 @@ class RuntimeSwitchService:
 
         return ChatService._header_is_pending(header)
 
-    async def reason(self, session: ChatSession) -> str | None:
+    async def reason(
+        self, session: ChatSession, binding: dict | None = None
+    ) -> str | None:
         async with self.store.database.session() as database:
-            return await self.busy_reason(database, session)
+            return await self.busy_reason(database, session, binding)
 
     @staticmethod
     def binding(settings: dict) -> dict:
@@ -414,7 +428,7 @@ class RuntimeSwitchService:
                     "Conversation changed; reload its runtime settings."
                 )
             current = decode_stored(ChatSession, row.payload)
-            reason = await self.busy_reason(transaction.session, current)
+            reason = await self.busy_reason(transaction.session, current, binding)
             # Provider turn snapshots already protect an in-flight response from
             # same-provider model/effort changes, retaining that existing behavior.
             same_provider = (
@@ -576,9 +590,9 @@ class RuntimeSwitchService:
             return session
         if pending.get("status") == "needs_review":
             return None
-        if await self.reason(session):
-            return None
         binding = pending["binding"]
+        if await self.reason(session, binding):
+            return None
         # A queued harness selection was validated by the shared settings writer;
         # its advertised profile/model must still be available at activation.
         try:

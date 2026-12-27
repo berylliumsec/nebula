@@ -513,8 +513,8 @@ class ChatQueueService:
     async def _apply_waiting_settings(self, session_id: str) -> None:
         """Apply settings that waited for this conversation to become idle.
 
-        A switch that must still wait (for subagents, the operator's own
-        follow-ups or a review) stays saved and does not hold the message.
+        A switch that must still wait (for subagents when it changes account,
+        the operator's own follow-ups or a review) stays saved and does not hold the message.
         """
 
         switcher = self.store.runtime_switch_service
@@ -526,7 +526,7 @@ class ChatQueueService:
             if (
                 not isinstance(pending, dict)
                 or pending.get("status") != "waiting_for_idle"
-                or await switcher.reason(session)
+                or await switcher.reason(session, pending["binding"])
             ):
                 return
             # None here means another write won the revision; read it again.
