@@ -47,10 +47,12 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from .async_utils import cancel_and_join
+from .butler_check_summary import TERMINAL_STATUSES
 from .chat import core_resumes_turn
 from .chat_goals import ChatGoalService, saved_goal_dispatch
 from .diagnostics import create_diagnostic_task, record_caught_exception
 from .domain import (
+    ButlerRecoveryCase,
     ChatBackend,
     ChatGoal,
     ChatGoalStatus,
@@ -393,6 +395,7 @@ class ProjectHoldService:
         ):
             return hold
         try:
+            await self._require_open_check(goal)
             interrupted = await self._resumed_by_core(goal)
             if interrupted is None or interrupted.goal_id != goal.id:
                 resumed = await self.goals.write_latest(goal.session_id, "resume")
@@ -804,6 +807,7 @@ class ProjectHoldService:
                 restored.append(ProjectHoldRestore(goal_id=goal.id, outcome=outcome))
                 continue
             try:
+                await self._require_open_check(goal)
                 interrupted = await self._resumed_by_core(goal)
                 if interrupted is not None and interrupted.goal_id == goal.id:
                     # Recovery resumes the goal together with its own response.
@@ -831,6 +835,21 @@ class ProjectHoldService:
                 await self._clear_mark(goal.id, hold.id)
             restored.append(ProjectHoldRestore(goal_id=goal.id, outcome=outcome))
         return restored
+
+    async def _require_open_check(self, goal: ChatGoal) -> None:
+        """Refuse to resume a Butler check's goal once that check has closed.
+
+        A hold that stops a scheduled check closes its case while the goal is
+        paused. Only the case continues its goal, so a resumed one would never
+        run again, yet still count as a running check and block every later one.
+        """
+
+        case_id = goal.metadata.get("butler_check_case_id")
+        if not isinstance(case_id, str):
+            return
+        case = await self.store.find_entity(ButlerRecoveryCase, "id", case_id)
+        if case is not None and case.status in TERMINAL_STATUSES:
+            raise ConflictError("its scheduled Butler check already ended")
 
     async def _resumed_by_core(self, goal: ChatGoal) -> ChatTurn | None:
         """The interrupted response of the goal's chat that recovery resumes.
