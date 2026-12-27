@@ -7,7 +7,9 @@ from datetime import timedelta
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import (
+    String,
     bindparam,
+    column,
     delete,
     func,
     insert,
@@ -16,10 +18,12 @@ from sqlalchemy import (
     text,
     union_all,
     update,
+    values,
 )
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, with_loader_criteria
 
 from nebula.v3.api_crud import _register_crud_routes
 from nebula.v3.api_validation import ApiEntityValidator
@@ -30,6 +34,7 @@ from nebula.v3.database import (
     ResourceRelationRow,
     ProjectOwnershipRow,
     ProviderTurnQueueRow,
+    RunEventRow,
     SearchDocumentRow,
 )
 from nebula.v3.database_pool import PoolSettings
@@ -592,6 +597,58 @@ async def test_select_criteria_reuse_requires_the_same_project_scope(
     assert build_criteria.call_count == constructed
 
 
+def _read_shapes():
+    turns, entity = aliased(EntityRow), EntityRow
+    named = select(turns.id).where(turns.kind == "chat_turns")
+    listed = named.cte("listed")
+    derived = named.subquery()
+    return {
+        "entity": select(entity).where(entity.id == "a"),
+        "alias": named,
+        "locked": select(entity.id).with_for_update(of=entity),
+        "locked_alias": select(entity.id)
+        .join(turns, turns.id == entity.id)
+        .with_for_update(of=turns, skip_locked=True),
+        "count": select(func.count()).select_from(entity),
+        "owner": select(RunEventRow).order_by(RunEventRow.sequence),
+        "join": select(entity.id).join(
+            SearchDocumentRow, SearchDocumentRow.id == entity.id
+        ),
+        "alias_join": select(entity.id).join(turns, turns.id == entity.id),
+        "where_only": select(literal(1)).where(turns.id == "a"),
+        "exists": select(entity.id).where(
+            select(RunEventRow.run_id).where(RunEventRow.run_id == entity.id).exists()
+        ),
+        "scalar": select(select(func.max(turns.revision)).scalar_subquery()),
+        "in": select(SearchDocumentRow.id).where(SearchDocumentRow.id.in_(named)),
+        "cte": select(listed.c.id),
+        "derived": select(derived.c.id),
+        "derived_alias": select(aliased(entity, select(entity).subquery())),
+        "union": select(union_all(named, select(entity.id)).subquery().c.id),
+        "unscoped": select(ProjectOwnershipRow.project_id),
+    }
+
+
+@pytest.mark.parametrize("parent", [None, "parent"])
+@pytest.mark.parametrize("shape", list(_read_shapes()))
+def test_read_carries_only_its_tables_criteria_and_the_same_sql(shape, parent):
+    from nebula.v3.execution_scope import ExecutionSQLScope
+
+    scope = ExecutionSQLScope("execution")
+    statement = _read_shapes()[shape]
+    criteria = scope._read_criteria(("mine",), parent)
+    trimmed = scope._scoped_read(statement, ("mine",), parent)
+    every = statement.options(*(option for option, _ in criteria.values()))
+
+    assert len(trimmed._with_options) <= 2 < len(criteria)
+    for dialect in (postgresql.dialect(), sqlite.dialect()):
+        expected, actual = (
+            query.compile(dialect=dialect) for query in (every, trimmed)
+        )
+        assert str(actual) == str(expected)
+        assert actual.params == expected.params
+
+
 @pytest.mark.parametrize(
     "kind",
     ["table", "text", "driver", "compound", "mixed", "unmapped", "alias", "subquery"],
@@ -622,6 +679,37 @@ async def test_unscoped_query_forms_fail_closed(execution, kind):
                 await connection.execute(select(select(EntityRow.__table__).subquery()))
             else:
                 await connection.exec_driver_sql("SELECT * FROM entities")
+
+
+def _opaque_read_shapes():
+    owner = ProjectOwnershipRow
+    nested = select(EntityRow.id).scalar_subquery()
+    row = values(column("x", String), name="v").data([(nested,)])
+    write = insert(owner).values([{"project_id": nested}]).cte("w")
+    return {
+        "values": select(row.c.x),
+        "prefix": select(owner.project_id).prefix_with(nested),
+        "suffix": select(owner.project_id).suffix_with(nested),
+        "option": select(owner.project_id).options(
+            with_loader_criteria(owner, owner.project_id.in_(select(EntityRow.id)))
+        ),
+        "added_cte": select(owner.project_id).add_cte(write),
+        "replaced_columns": select(select(EntityRow.id).subquery().c.id)
+        .join(owner, literal(True))
+        .with_only_columns(owner.project_id),
+    }
+
+
+@pytest.mark.parametrize("shape", list(_opaque_read_shapes()))
+def test_read_with_uncertain_tables_keeps_every_criteria(shape):
+    from nebula.v3.execution_scope import ExecutionSQLScope
+
+    scope = ExecutionSQLScope("execution")
+    statement = _opaque_read_shapes()[shape]
+    criteria = scope._read_criteria(("mine",))
+    scoped = scope._scoped_read(statement, ("mine",))
+    added = len(scoped._with_options) - len(statement._with_options)
+    assert added == len(criteria)
 
 
 @pytest.mark.parametrize("kind", ["multi", "from_select", "upsert"])
