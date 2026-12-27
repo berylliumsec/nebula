@@ -20,6 +20,9 @@ from .storage import ConflictError, NotFoundError, has_running_subagent_descenda
 if TYPE_CHECKING:
     from .harnesses import HarnessRuntimeService
 
+# Marks a queued message that takes the chat's settings when it is sent.
+FOLLOWS_CHAT_SETTINGS = "follows_chat_settings"
+
 
 class RuntimeSwitchService:
     def __init__(self, chat) -> None:
@@ -101,6 +104,12 @@ class RuntimeSwitchService:
         )
         if any(
             item.get("status") not in {"complete", "cancelled"}
+            # Butler's waiting message takes the chat's settings when it is
+            # sent, so it goes after the switch instead of holding it.
+            and not (
+                item.get(FOLLOWS_CHAT_SETTINGS)
+                and item.get("status") in {"queued", "needs_review"}
+            )
             for queue in queues
             for item in queue.get("items", [])
         ):

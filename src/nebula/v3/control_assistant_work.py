@@ -30,6 +30,7 @@ from .chat import (
 from .chat_assistant_config import (
     ChatAssistantConfigPatch,
     chat_assistant_config,
+    chat_request_settings,
     update_chat_assistant_config,
 )
 from .chat_goal_addenda import PRUNED_NOTES_KEY
@@ -4661,72 +4662,18 @@ class ControlAssistantWork:
                 }
         if delivery not in {"next", "immediate"}:
             raise ValueError("choose next, steer, or immediate delivery")
-        next_settings = await chat_assistant_config(self.store, session)
-        next_backend = ChatBackend(next_settings["backend"])
-        next_profile = next_settings["profile_id"]
-        sharing_allowed = (
-            (
-                await self.store.get(ProviderProfile, next_profile)
-            ).privacy.auto_share_tool_results
-            if next_backend == ChatBackend.PROVIDER
-            else (
-                await self.store.get(HarnessProfile, next_profile)
-            ).privacy.auto_share_tool_results
-        )
+        settings = await chat_request_settings(self.store, session)
         request = ChatCompletionRequest(
-            backend=next_backend,
             engagement_id=project_id,
             session_id=session.id,
-            provider_id=next_profile if next_backend == ChatBackend.PROVIDER else None,
-            harness_profile_id=next_profile
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            model=next_settings["model"],
             messages=[ChatRequestMessage(role=ChatRole.USER, content=text)],
-            tools_enabled=bool(next_settings["tools_enabled"]),
-            planning_enabled=bool(next_settings["planning_enabled"]),
-            mcp_server_ids=next_settings["mcp_server_ids"],
-            mcp_context_mode=next_settings["mcp_context_mode"],
-            hook_ids=next_settings["hook_ids"]
-            if next_backend == ChatBackend.PROVIDER
-            else [],
-            include_knowledge=next_settings["include_knowledge"],
-            allow_cloud_knowledge=next_settings["allow_cloud_knowledge"],
-            allow_cloud_tool_results=sharing_allowed,
-            reasoning_effort=next_settings["reasoning_effort"]
-            if next_backend == ChatBackend.PROVIDER
-            else None,
-            harness_reasoning_effort=next_settings["harness_reasoning_effort"]
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            harness_service_tier=next_settings["harness_service_tier"]
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            harness_mode=next_settings["harness_mode"]
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            harness_cyber_access_program=next_settings["harness_cyber_access_program"]
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            allow_subagents=next_settings["allow_subagents"],
-            allow_agent_messaging=next_settings["allow_agent_messaging"],
-            max_active_subagents=next_settings["max_active_subagents"],
-            subagent_provider_id=next_settings["subagent_provider_id"]
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            subagent_harness_profile_id=next_settings["subagent_harness_profile_id"]
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            subagent_model=next_settings["subagent_model"]
-            if next_backend == ChatBackend.HARNESS
-            else None,
-            subagent_reasoning_effort=next_settings["subagent_reasoning_effort"],
             stream=True,
+            **settings,
         )
         if delivery == "immediate":
             # This path deliberately bypasses the follow-up queue. Paused legacy
             # queue entries stay visible for the operator to review.
-            if next_backend == ChatBackend.PROVIDER:
+            if request.backend == ChatBackend.PROVIDER:
                 prepared = await self.chat.prepare_async(request)
                 if prepared.turn is None:
                     raise RuntimeError("Core did not prepare a durable chat turn")
@@ -4738,8 +4685,8 @@ class ControlAssistantWork:
                 }
             _, turn, harness_turn = await self.harness.prepare_chat(
                 engagement_id=project_id,
-                profile_id=next_profile,
-                model=next_settings["model"],
+                profile_id=request.harness_profile_id,
+                model=request.model,
                 prompt=text,
                 chat_session_id=session.id,
                 harness_session_id=session.harness_session_id,
@@ -4776,6 +4723,7 @@ class ControlAssistantWork:
                 idempotency_key=key,
                 request=request,
             ),
+            follows_chat_settings=True,
         )
         item = next(item for item in saved.items if item.get("key") == key)
         return {
@@ -5467,7 +5415,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.set_chat_settings",
-        "Change one listed chat's next-turn Assistant settings. Read chat_settings first and pass its revision. To switch the main harness, save its profile, model, advisory planning preference, MCP servers, and subagent together, then send a new message in the same chat. To change only the main model on the same harness, leave the subagent fields out unless the operator named the subagents: a goal's subagents keep the bulk tier its Work stage sets, and a cheaper subagent tier is usually why it was chosen. For a harness-to-provider switch, open the saved chat's Assistant settings and choose Provider after its response and subagents finish, its goal is paused or settled, and its queue is clear. This tool saves a choice but does not rebind a harness chat to a provider; read the Core chat binding and next turn before reporting a switch. Running and queued turns keep their submitted settings.",
+        "Change one listed chat's next-turn Assistant settings. Read chat_settings first and pass its revision. To switch the main harness, save its profile, model, advisory planning preference, MCP servers, and subagent together, then send a new message in the same chat. To change only the main model on the same harness, leave the subagent fields out unless the operator named the subagents: a goal's subagents keep the bulk tier its Work stage sets, and a cheaper subagent tier is usually why it was chosen. For a harness-to-provider switch, open the saved chat's Assistant settings and choose Provider after its response and subagents finish, its goal is paused or settled, and its queue is clear. This tool saves a choice but does not rebind a harness chat to a provider; read the Core chat binding and next turn before reporting a switch. A running turn and the operator's own queued messages keep their submitted settings; a message you queue with message_chat runs on the settings the chat has when it is sent. A runtime change saved during a turn (pending_runtime_switch) applies before that message, unless the chat's subagents are still running or an operator message is queued: then the message runs on the old settings, so do not promise the new ones for its turn.",
         SET_CHAT_SETTINGS_SCHEMA,
         False,
     ),

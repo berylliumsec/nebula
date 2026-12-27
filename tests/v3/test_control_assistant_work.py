@@ -3460,9 +3460,9 @@ async def test_butler_can_discover_and_attach_browser_mcp_before_retrying_main_a
         {"session_id": chat.id, "text": "Use the browser tool to find the result"},
     )
     assert queued["delivery"] == "queued"
-    assert (await work.queue.get(chat.id)).items[0]["request"]["mcp_server_ids"] == [
-        security.id
-    ]
+    item = (await work.queue.get(chat.id)).items[0]
+    assert item["request"]["mcp_server_ids"] == [security.id]
+    assert item["follows_chat_settings"] is True
     pending = await work.await_chat_result(
         project.id,
         {
