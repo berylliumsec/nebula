@@ -48,10 +48,15 @@ export interface HostCommandItem {
   position: number | null;
   command: string | null; cwd: string | null; owner_kind: string | null;
   tool_call_id: string | null; chat_session_id: string | null; background: boolean;
-  reserved_bytes: number; limit_bytes: number; queued_at: string; started_at?: string | null; updated_at: string;
+  reserved_bytes: number; limit_bytes: number;
+  /** Memory in use when last sampled, and what the budget counts for it; older Core omits both. */
+  used_bytes?: number | null; held_bytes?: number;
+  queued_at: string; started_at?: string | null; updated_at: string;
 }
 export interface HostCommandSettings {revision: number; running_at_once: number}
-export interface HostCommandView {settings: HostCommandSettings; running_count: number; running: HostCommandItem[]; queued: HostCommandItem[]}
+export interface HostCommandView {settings: HostCommandSettings; running_count: number; running: HostCommandItem[]; queued: HostCommandItem[];
+  /** False when the installed memory runner cannot limit all commands together. */
+  total_limit?: boolean | null}
 export const getHostCommands = (api: ApiClient, options: {toolCallId?: string; signal?: AbortSignal} = {}) =>
   api.request<HostCommandView>(`memory-budgets/host-commands${options.toolCallId ? `?tool_call_id=${encodeURIComponent(options.toolCallId)}` : ""}`, {signal: options.signal});
 export const saveHostCommandSettings = (api: ApiClient, expectedRevision: number, runningAtOnce: number) =>
@@ -61,6 +66,11 @@ export const cancelHostCommand = (api: ApiClient, jobId: string) =>
 export function isHostCommandView(value: unknown): value is HostCommandView {
   const view = value as Partial<HostCommandView> | null;
   return !!view && Array.isArray(view.running) && Array.isArray(view.queued) && typeof view.settings?.running_at_once === "number";
+}
+/** The memory a command uses, or holds before its first sample: "12 MiB", "1.5 GiB". */
+export function hostCommandMemory(item: HostCommandItem): string {
+  const bytes = item.used_bytes || (item.held_bytes ?? item.reserved_bytes);
+  return bytes < GIB ? `${Math.max(1, Math.round(bytes / (GIB / 1024)))} MiB` : `${Number((bytes / GIB).toFixed(1))} GiB`;
 }
 /** "1st", "2nd", "3rd", "11th"… for a place in line. */
 export function ordinal(value: number): string {

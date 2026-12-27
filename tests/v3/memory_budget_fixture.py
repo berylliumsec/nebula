@@ -230,6 +230,7 @@ async def serve_fixture(root: Path, cleanup: AsyncExitStack):
             explicit_swap=True,
             pressure_threshold=True,
             live_update=True,
+            total_limit=True,
             capacity_bytes=16 * GIB,
             detail="Synthetic Host runner for the queue view.",
         )

@@ -75,8 +75,11 @@ precedence, units, scope and runner dependencies.
 
 Host commands are a host-wide Settings section under Memory budgets (catalog
 entry `settings.host-commands`, target `host-command-settings`). Commands from
-every project share one Core queue, and each running command holds its memory
-limit until it and anything it started exit. The operator sets "Running at once"
+every project share one Core queue. A running command holds the memory it uses, at
+least a small starting amount, until it and anything it started exit; processes left
+behind hold memory but not a place. If the installed memory runner cannot limit all
+commands together, each holds its full limit and the section says to update the
+runner. The operator sets "Running at once"
 (1–64); commands beyond it wait in line, and projects with fewer running commands
 go first. The section lists running, detached and queued commands with project,
 chat, elapsed or waited time and memory; each row cancels a queued command or

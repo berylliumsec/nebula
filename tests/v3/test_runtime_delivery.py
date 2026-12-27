@@ -19,7 +19,12 @@ from nebula.v3.runtime_coordination import (
     LEASE_MS,
     LeaseLost,
 )
-from nebula.v3.runtime_delivery import DurableHttpRunner, HttpIntent, RuntimeDelivery
+from nebula.v3.runtime_delivery import (
+    SSE_KEEPALIVE,
+    DurableHttpRunner,
+    HttpIntent,
+    RuntimeDelivery,
+)
 from nebula.v3.runtime_routes import command_lane, forwarding_lane
 from nebula.v3.runtime_vault import RuntimeVault
 from nebula.v3.storage import NotFoundError
@@ -99,13 +104,9 @@ async def test_lost_response_retry_and_api_replacement_preserve_one_mutation(
                 ],
             }
         )
-        await send(
-            {
-                "type": "http.response.body",
-                "body": b"data: first\n\n",
-                "more_body": True,
-            }
-        )
+        # A quiet stream's keep-alive is for a live viewer; it is not saved.
+        for body in (b"data: first\n\n", SSE_KEEPALIVE, SSE_KEEPALIVE):
+            await send({"type": "http.response.body", "body": body, "more_body": True})
         entered.set()
         await finish.wait()
         await send({"type": "http.response.body", "body": b"data: done\n\n"})

@@ -81,6 +81,9 @@ test("host commands list running and queued work, cancel before start, and save 
   await expect(running).toContainText("sleep 600; echo synthetic-running");
   await expect(queued).toContainText("make -j8 all");
   await expect(queued.getByLabel("Position 1")).toBeVisible();
+  await expect(section.getByText("1 of 8 running · 1 queued · 0.5 GiB reserved")).toBeVisible();
+  await expect(running).toContainText("512 MiB");
+  await section.screenshot({path: `/tmp/nebula-host-commands-${info.project.name}.png`});
   await queued.getByRole("button", {name: "Cancel queued command"}).click();
   await expect(queued).toBeHidden();
   const after = await view();

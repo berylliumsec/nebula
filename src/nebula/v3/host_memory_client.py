@@ -146,12 +146,12 @@ class HostMemoryRunner:
     async def capabilities(self) -> MemoryRunnerCapabilities:
         try:
             document = await self.info()
-        except MemoryEnforcementUnavailable as error:
+        except (MemoryEnforcementUnavailable, TimeoutError) as error:
             # diagnostic-expected: capabilities report unsupported instead of failing.
             return MemoryRunnerCapabilities(
                 environment="local",
                 profile_id=HOST_RUNNER_PROFILE_ID,
-                detail=str(error),
+                detail=str(error) or unavailable_detail(),
             )
         capacity = document.get("capacity_bytes")
         enforced = (
@@ -166,6 +166,7 @@ class HostMemoryRunner:
             explicit_swap=document.get("explicit_swap") is True,
             pressure_threshold=document.get("pressure_threshold") is True,
             live_update=document.get("live_update") is True,
+            total_limit=document.get("total_limit") is True,
             capacity_bytes=capacity
             if type(capacity) is int and capacity >= 16 * 1024 * 1024
             else None,
@@ -175,14 +176,20 @@ class HostMemoryRunner:
         )
 
     # -- group lifecycle ------------------------------------------------------
-    async def create(self, job_id: str, limits: MemoryLimits) -> dict[str, Any]:
+    async def create(
+        self, job_id: str, limits: MemoryLimits, *, total_bytes: int | None = None
+    ) -> dict[str, Any]:
         return await self._request(
             "create",
             job_id=job_id,
             max_bytes=limits.max_bytes,
             swap_bytes=limits.swap_bytes,
             high_bytes=limits.high_bytes,
+            **({} if total_bytes is None else {"total_bytes": total_bytes}),
         )
+
+    async def limit_total(self, total_bytes: int) -> dict[str, Any]:
+        return await self._request("limit_total", total_bytes=total_bytes)
 
     async def observe(self, job_id: str) -> dict[str, Any] | None:
         report = await self._request("observe", job_id=job_id)

@@ -208,6 +208,14 @@ async def test_terminal_turn_commit_does_not_hide_its_later_final_frame(journal)
     await follower.aclose()
 
 
+async def test_a_quiet_viewer_stream_writes_a_keepalive_each_second(journal):
+    await publish(journal, ("delta", {"delta": "saved"}))
+    stream = journal.reader.sse("turn", epoch=STREAM_EPOCH)
+    assert b"saved" in await asyncio.wait_for(anext(stream), 3)
+    assert await asyncio.wait_for(anext(stream), 3) == b": keepalive\n\n"
+    await stream.aclose()
+
+
 async def test_publication_without_exact_project_authority_is_rejected(journal):
     with pytest.raises(LeaseLost):
         await journal.writer.publish("turn", [("delta", {"delta": "unbound"})])

@@ -225,6 +225,14 @@ _INTENT_HEADERS = {
 }
 
 
+# Written to a quiet event stream so affected WebKit fetch readers release the
+# data they buffered (https://bugs.webkit.org/show_bug.cgi?id=322545). It says
+# nothing about the work: whoever serves the viewer writes it, and a worker's
+# saved response never stores it.
+SSE_KEEPALIVE = b": keepalive\n\n"
+SSE_KEEPALIVE_SECONDS = 1.0
+
+
 def _json(value) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -1330,6 +1338,9 @@ class DurableHttpRunner:
                 if not started or ended:
                     raise RuntimeIpcError("runtime response body is out of order")
                 chunk = message.get("body", b"")
+                if chunk == SSE_KEEPALIVE:
+                    # One saved frame is a fenced project write and a file.
+                    chunk = b""
                 for offset in range(0, len(chunk), MAX_FRAME_BYTES):
                     part = chunk[offset : offset + MAX_FRAME_BYTES]
                     if buffered is not None:

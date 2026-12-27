@@ -55,6 +55,9 @@ DEFAULT_SOCKET = Path("/run/nebula-memory-runner/runner.sock")
 DEFAULT_STATE = Path("/var/lib/nebula-memory-runner")
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_JOB_BYTES = 1 << 50
+# Left above the memory a lowered total cannot take back, so lowering it never
+# kills running work.
+TOTAL_HEADROOM_BYTES = 64 * 1024 * 1024
 JOB_ID = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 SIGNALS = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL, "INT": signal.SIGINT}
@@ -356,6 +359,8 @@ class Runner:
             "pressure_threshold": True,
             "live_update": True,
             "login_isolation": self.login_isolation,
+            # ``create`` accepts ``total_bytes``: one limit for all jobs together.
+            "total_limit": True,
             "capacity_bytes": total,
         }
 
@@ -400,15 +405,53 @@ class Runner:
             "current_bytes": int(_read(group / "memory.current")),
             "peak_bytes": int(_read(peak_path)) if peak_path.exists() else None,
             "oom_kill_count": events.get("oom_kill", 0),
+            # How often this group hit its own limit with nothing to reclaim.
+            # A kill without one came from the limit all jobs share.
+            "oom_count": events.get("oom", 0),
             "populated": _keyed(group / "cgroup.events").get("populated", 0) == 1,
             # How many processes a reap would kill; older runners omit it.
             "process_count": len(_read(group / "cgroup.procs").split()),
         }
 
+    def _limit_total(self, total: int) -> int:
+        """Cap all jobs together; the kernel reclaims file cache before it kills."""
+
+        limit = self.jobs / "memory.max"
+        usage = _keyed(self.jobs / "memory.stat")
+        cache = usage.get("active_file", 0) + usage.get("inactive_file", 0)
+        needed = max(0, int(_read(self.jobs / "memory.current")) - cache)
+        needed += TOTAL_HEADROOM_BYTES
+        if needed > total:
+            # Lowered no further than what runs now, and never raised for it.
+            current = _limit(_read(limit))
+            total = max(total, needed if current is None else min(needed, current))
+        # The kernel rounds a limit down to whole pages.
+        total -= total % os.sysconf("SC_PAGE_SIZE")
+        if _limit(_read(limit)) != total:
+            _write(limit, str(total))
+        applied = _limit(_read(limit))
+        if applied is None or applied > total:
+            raise RunnerError("unverified", "the total memory limit was not applied")
+        return applied
+
+    @staticmethod
+    def _total(request: dict[str, Any]) -> int:
+        total = request.get("total_bytes")
+        if type(total) is not int or not 16 * 1024 * 1024 <= total <= MAX_JOB_BYTES:
+            raise RunnerError("invalid", "total_bytes is out of range")
+        return total
+
+    def limit_total(self, request: dict[str, Any]) -> dict[str, Any]:
+        total = self._total(request)
+        with self.lock:
+            return {"total_max_bytes": self._limit_total(total)}
+
     def create(self, request: dict[str, Any]) -> dict[str, Any]:
         group = self._group(request.get("job_id"))
         maximum, swap, high = self._limits(request)
+        total = self._total(request) if "total_bytes" in request else None
         with self.lock:
+            applied_total = None if total is None else self._limit_total(total)
             try:
                 group.mkdir(mode=0o755)
             except FileExistsError as error:
@@ -428,6 +471,8 @@ class Runner:
         ):
             self._remove(group, request["job_id"])
             raise RunnerError("unverified", "kernel readback differs from the request")
+        if applied_total is not None:
+            observed["total_max_bytes"] = applied_total
         return observed
 
     def observe(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -465,7 +510,9 @@ class Runner:
                     "unverified", "group processes did not exit after cgroup.kill"
                 )
             time.sleep(0.02)
-        final["oom_kill_count"] = _keyed(group / "memory.events").get("oom_kill", 0)
+        events = _keyed(group / "memory.events")
+        final["oom_kill_count"] = events.get("oom_kill", 0)
+        final["oom_count"] = events.get("oom", 0)
         peak = group / "memory.peak"
         if peak.exists():
             final["peak_bytes"] = int(_read(peak))
@@ -722,6 +769,7 @@ class Runner:
             handler = {
                 "info": lambda _request: self.info(),
                 "create": self.create,
+                "limit_total": self.limit_total,
                 "observe": self.observe,
                 "update": self.update,
                 "remove": self.remove,

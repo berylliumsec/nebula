@@ -54,6 +54,7 @@ from nebula.v3.memory_policy import (
     GIB,
     MIB,
     MemoryAdministratorLimits,
+    MemoryBudgetError,
     MemoryBudgetUpdate,
     MemoryEnforcementUnavailable,
     MemoryLimits,
@@ -116,6 +117,8 @@ class FakeHostRunner:
         self.removed: list[str] = []
         self.fail_create = False
         self.fail_remove = False
+        self.total_limit = False
+        self.totals: list[int] = []
         self.authority = "host-runner:" + "a" * 64
 
     def memory_fingerprint(self) -> str:
@@ -136,6 +139,7 @@ class FakeHostRunner:
             explicit_swap=True,
             pressure_threshold=True,
             live_update=True,
+            total_limit=self.total_limit,
             capacity_bytes=16 * GIB,
             detail="fake",
         )
@@ -144,7 +148,9 @@ class FakeHostRunner:
         group = self.groups[job_id]
         return {"job_id": job_id, "group_id": host_group_id(job_id), **group}
 
-    async def create(self, job_id: str, limits: MemoryLimits) -> dict:
+    async def create(
+        self, job_id: str, limits: MemoryLimits, *, total_bytes: int | None = None
+    ) -> dict:
         if self.fail_create:
             # The group may exist even though the response was lost.
             self.groups[job_id] = {}
@@ -158,7 +164,14 @@ class FakeHostRunner:
             "oom_kill_count": 0,
             "populated": False,
         }
-        return self._report(job_id)
+        if total_bytes is None:
+            return self._report(job_id)
+        self.totals.append(total_bytes)
+        return {**self._report(job_id), "total_max_bytes": total_bytes}
+
+    async def limit_total(self, total_bytes: int) -> dict:
+        self.totals.append(total_bytes)
+        return {"total_max_bytes": total_bytes}
 
     async def observe(self, job_id: str):
         if job_id not in self.groups:
@@ -766,6 +779,304 @@ async def test_fair_order_admits_the_project_with_fewer_running_first(budgets):
     await busy.close()
 
 
+async def _command(controller, runner, name, project="project"):
+    return await controller.open_host_job(
+        runner,
+        job_id="command-" + name,
+        project_id=project,
+        resource_kind="host_command",
+        resource_id=name,
+        labels={},
+    )
+
+
+async def _budget(controller, aggregate_bytes):
+    current = await controller.service.status()
+    await controller.service.save(
+        MemoryBudgetUpdate(
+            expected_revision=current.revision,
+            policy=current.policy.model_copy(
+                update={"aggregate_bytes": aggregate_bytes}
+            ),
+        ),
+        actor_id="fixture",
+    )
+
+
+@pytest.mark.parametrize("total_limit", [True, False])
+async def test_commands_hold_a_small_start_only_under_a_total_limit(
+    budgets, monkeypatch, total_limit
+):
+    _store, controller = budgets
+    monkeypatch.setenv("NEBULA_HOST_COMMAND_START_MIB", "64")
+    await _budget(controller, 512 * MIB)  # two full 256 MiB limits
+    runner = FakeHostRunner()
+    runner.total_limit = total_limit
+    opened = [await _command(controller, runner, str(index)) for index in range(2)]
+    third = asyncio.create_task(_command(controller, runner, "2"))
+    if not total_limit:
+        await _queued(controller, "command-2")
+        assert runner.totals == []
+        await opened.pop().close()
+    opened.append(await asyncio.wait_for(third, timeout=5))
+    if total_limit:
+        assert runner.totals == [512 * MIB] * 3
+        assert (await controller.service.status()).reserved_bytes == 3 * 64 * MIB
+        assert runner.groups["command-2"]["max_bytes"] == 256 * MIB
+        # A command that grew counts at its use, so the next one waits.
+        for name in ("0", "1"):
+            runner.groups["command-" + name]["current_bytes"] = 224 * MIB
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if (await controller.service.status()).reserved_bytes == 512 * MIB:
+                break
+        fourth = asyncio.create_task(_command(controller, runner, "3"))
+        await _queued(controller, "command-3")
+        await opened.pop(0).close()
+        opened.append(await asyncio.wait_for(fourth, timeout=5))
+    for job in opened:
+        await job.close()
+
+
+async def test_a_command_without_a_recent_sample_counts_in_full(budgets, monkeypatch):
+    from datetime import timedelta
+
+    from nebula.v3.database import MemoryJobRow
+    from nebula.v3.domain import utc_now
+
+    store, controller = budgets
+    monkeypatch.setenv("NEBULA_HOST_COMMAND_START_MIB", "64")
+    runner = FakeHostRunner()
+    runner.total_limit = True
+    job = await _command(controller, runner, "a")
+    job.monitor.cancel()
+    assert (await controller.service.status()).reserved_bytes == 64 * MIB
+    async with store.database.session() as session:
+        row = await session.get(MemoryJobRow, "command-a")
+        old = (utc_now() - timedelta(minutes=1)).isoformat()
+        row.evidence = {**row.evidence, "observed_at": old}
+    assert (await controller.service.status()).reserved_bytes == 256 * MIB
+    # Lowering a limit is not refused for memory the command never reserved.
+    current = await controller.service.get_job("command-a")
+    pending = await controller.service.request_running_update(
+        "command-a",
+        MemoryRunningUpdate(
+            expected_revision=current.revision,
+            limits=MemoryLimits(max_bytes=128 * MIB),
+            acknowledge_possible_termination=True,
+        ),
+        await runner.capabilities(),
+        actor_id="fixture",
+    )
+    assert pending.reserved_bytes == 64 * MIB
+    await job.close()
+
+
+async def test_waiting_commands_start_together_and_one_failure_stays_its_own(budgets):
+    from nebula.v3.database import MemoryJobRow
+
+    store, controller = budgets
+    await _limit(controller, 1)
+    runner = FakeHostRunner()
+    first = await _command(controller, runner, "first")
+    waiting = {
+        name: asyncio.create_task(_command(controller, runner, name))
+        for name in ("lost", "a", "b", "c")
+    }
+    for name in waiting:
+        await _queued(controller, "command-" + name)
+    async with store.database.session() as session:
+        await session.delete(await session.get(MemoryJobRow, "command-lost"))
+    with pytest.raises(MemoryBudgetError):
+        await asyncio.wait_for(waiting.pop("lost"), timeout=5)
+    await _limit(controller, 4)
+    started = [await asyncio.wait_for(task, timeout=5) for task in waiting.values()]
+    assert (await controller.service.host_command_view()).running_count == 4
+    for job in (first, *started):
+        await job.close()
+
+
+async def test_a_command_stopped_while_it_is_admitted_holds_nothing(
+    budgets, monkeypatch
+):
+    _store, controller = budgets
+    await _limit(controller, 1)
+    runner = FakeHostRunner()
+    first = await _command(controller, runner, "first")
+    task = asyncio.create_task(_command(controller, runner, "second"))
+    await _queued(controller, "command-second")
+    service, read = controller.service, controller.service.get_job
+    admitted = asyncio.Event()
+
+    async def read_then_admit(job_id):
+        job = await read(job_id)
+        if job_id == "command-second" and not admitted.is_set():
+            admitted.set()
+            await first.close()
+            owner = (await read("command-first")).launch_owner
+            assert owner is not None
+            capability = await runner.capabilities()
+            done, _ = await service.admit_host_commands(
+                {
+                    "command-second": (
+                        owner.model_copy(update={"runner_identity": None}),
+                        capability,
+                    )
+                }
+            )
+            assert list(done) == ["command-second"]
+        return job
+
+    monkeypatch.setattr(service, "get_job", read_then_admit)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert admitted.is_set()
+    settled = await read("command-second")
+    assert settled.state == "finished" and settled.reserved_bytes == 0
+
+
+async def test_another_workers_waiting_command_keeps_its_slot_free(budgets):
+    store, controller = budgets
+    await store.create(Engagement(id="other", name="Other synthetic project"))
+    await _limit(controller, 2)
+    runner = FakeHostRunner()
+    capability = await runner.capabilities()
+    await controller.service.create_job(
+        "command-elsewhere",
+        project_id="other",
+        resource_kind="host_command",
+        resource_id="elsewhere",
+        capabilities=capability,
+    )
+    mine = await asyncio.wait_for(_command(controller, runner, "mine"), timeout=5)
+    waiting = asyncio.create_task(_command(controller, runner, "more"))
+    await _queued(controller, "command-more")
+    await asyncio.sleep(0.7)
+    assert not waiting.done()
+    elsewhere = await controller.service.reserve("command-elsewhere", capability)
+    assert elsewhere.state == "reserved"
+    await mine.close()
+    await (await asyncio.wait_for(waiting, timeout=5)).close()
+
+
+async def test_the_total_limit_leaves_out_what_containers_hold(budgets, monkeypatch):
+    from nebula.v3 import host_memory_client
+
+    _store, controller = budgets
+    await _budget(controller, 1024 * MIB)
+    runner = FakeHostRunner()
+    runner.total_limit = True
+    job = await _command(controller, runner, "a")
+    assert runner.totals == [1024 * MIB]
+    capability = await runner.capabilities()
+    await controller.service.create_job(
+        "container",
+        project_id="project",
+        resource_kind="notebook",
+        resource_id="notebook",
+        capabilities=capability.model_copy(
+            update={"profile_id": "container", "total_limit": False}
+        ),
+    )
+    container = await controller.service.reserve(
+        "container", capability.model_copy(update={"profile_id": "container"})
+    )
+    assert container.state == "reserved"
+    monkeypatch.setattr(
+        host_memory_client.HostMemoryRunner, "from_environment", lambda: runner
+    )
+    await controller.fit_host_commands()
+    assert runner.totals[-1] == 1024 * MIB - container.reserved_bytes
+    await job.close()
+
+
+async def test_a_stopped_or_failing_queue_tells_every_waiting_command(
+    budgets, monkeypatch
+):
+    from nebula.v3 import memory_runtime
+
+    _store, controller = budgets
+    monkeypatch.setattr(memory_runtime, "QUEUE_POLL_SECONDS", 0.01)
+    await _limit(controller, 1)
+    runner = FakeHostRunner()
+    first = await _command(controller, runner, "first")
+    waiting = asyncio.create_task(_command(controller, runner, "a"))
+    await _queued(controller, "command-a")
+    await asyncio.sleep(0.05)
+    controller._queue_dispatcher.cancel()
+    with pytest.raises(MemoryEnforcementUnavailable, match="run it again"):
+        await asyncio.wait_for(waiting, timeout=5)
+
+    async def unreadable(_waiting):
+        raise OSError("synthetic database loss")
+
+    waiting = asyncio.create_task(_command(controller, runner, "b"))
+    await _queued(controller, "command-b")
+    monkeypatch.setattr(controller.service, "host_command_places", unreadable)
+    with pytest.raises(OSError, match="synthetic"):
+        await asyncio.wait_for(waiting, timeout=5)
+    settled = await controller.service.get_job("command-b")
+    assert settled.state == "finished"
+    await first.close()
+
+
+async def test_a_runner_that_lost_its_total_limit_starts_nothing(budgets, monkeypatch):
+    _store, controller = budgets
+    monkeypatch.setenv("NEBULA_HOST_COMMAND_START_MIB", "64")
+    runner = FakeHostRunner()
+    runner.total_limit = True
+    create = runner.create
+
+    async def older(job_id, limits, *, total_bytes=None):
+        return await create(job_id, limits)
+
+    monkeypatch.setattr(runner, "create", older)
+    with pytest.raises(MemoryEnforcementUnavailable, match="no longer limits"):
+        await _command(controller, runner, "a")
+    settled = await controller.service.get_job("command-a")
+    assert settled.state == "finished" and runner.groups == {}
+
+
+async def test_a_kill_by_the_total_limit_says_so(budgets):
+    _store, controller = budgets
+    runner = FakeHostRunner()
+    job = await _command(controller, runner, "a")
+    runner.groups["command-a"].update(oom_kill_count=1, oom_count=0)
+    await job.close()
+    settled = await controller.service.get_job("command-a")
+    assert settled.outcome == "memory_limit_exceeded"
+    assert "within its own limit" in settled.evidence.detail
+
+
+def test_the_runner_total_never_drops_below_what_it_cannot_reclaim(tmp_path):
+    runner = Runner(
+        root=tmp_path,
+        client_uid=os.getuid(),
+        client_gid=os.getgid(),
+        socket_path=tmp_path / "runner.sock",
+        state=tmp_path / "state",
+    )
+    runner.jobs.mkdir()
+    (runner.jobs / "memory.max").write_text("max\n")
+    (runner.jobs / "memory.current").write_text(f"{900 * MIB}\n")
+    (runner.jobs / "memory.stat").write_text(
+        f"anon {500 * MIB}\nactive_file {300 * MIB}\ninactive_file {100 * MIB}\n"
+    )
+    assert runner._limit_total(800 * MIB) == 800 * MIB
+    assert runner._limit_total(256 * MIB) == 564 * MIB
+    # Use that has since reached the limit never raises it past the budget.
+    (runner.jobs / "memory.current").write_text(f"{964 * MIB}\n")
+    assert runner._limit_total(256 * MIB) == 564 * MIB
+    assert runner.limit_total({"total_bytes": 600 * MIB}) == {
+        "total_max_bytes": 600 * MIB
+    }
+    with pytest.raises(RunnerError, match="total_bytes"):
+        runner.create(
+            {"job_id": "a", "max_bytes": 64 * MIB, "swap_bytes": 0, "total_bytes": 1}
+        )
+
+
 async def test_stale_queued_rows_are_skipped_and_reaped(budgets):
     from datetime import timedelta
 
@@ -832,6 +1143,7 @@ async def test_detached_processes_keep_the_reservation_until_the_group_empties(
     host_queue, tmp_path, monkeypatch
 ):
     store, controller, runner = host_queue
+    await _limit(controller, 1)
     monkeypatch.setattr(ManagedHostRuntimeSession, "DETACHED_CHECK_SECONDS", 0.05)
     manager = _host_manager(store, controller, tmp_path)
     session = await _host_session(manager, "chat-a")
@@ -841,6 +1153,10 @@ async def test_detached_processes_keep_the_reservation_until_the_group_empties(
     await asyncio.sleep(0.2)
     job = await controller.service.get_job("command-a")
     assert job.state == "running" and job.labels["detached"] is True
+    # It keeps its memory but gives up its slot.
+    view = await controller.service.host_command_view()
+    assert view.running_count == 0 and view.running[0].held_bytes > 0
+    await asyncio.wait_for(session.admit("b", execution_id="b", labels={}), timeout=5)
     runner.groups["command-a"]["populated"] = False
     for _ in range(40):
         await asyncio.sleep(0.05)
@@ -866,7 +1182,8 @@ async def test_unreadable_group_keeps_the_reservation(
     runner.observe = unreadable
     session.settle_after_exit("a")
     await asyncio.sleep(0.2)
-    assert (await controller.service.get_job("command-a")).state == "running"
+    job = await controller.service.get_job("command-a")
+    assert job.state == "running" and not (job.labels or {}).get("detached")
     await manager.shutdown()
 
 

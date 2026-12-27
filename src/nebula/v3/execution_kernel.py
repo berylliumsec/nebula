@@ -643,6 +643,7 @@ from .storage import (
 )
 from .runtime_global_work import explicit_work_project
 from .runtime_http import mount_read_outage
+from .runtime_delivery import SSE_KEEPALIVE, SSE_KEEPALIVE_SECONDS
 from .runtime_coordination import (
     FOLLOWS_TURN_HEADER,
     LeaseLost,
@@ -15399,7 +15400,7 @@ async def _correlated_stream(
     # (https://bugs.webkit.org/show_bug.cgi?id=322545). Bound quiet-chat status
     # latency while retaining the same pending Core-owned source read.
     iterator = aiter(
-        _with_heartbeats(stream, b": keepalive\n\n", interval=1)
+        _with_heartbeats(stream, SSE_KEEPALIVE, interval=SSE_KEEPALIVE_SECONDS)
         if heartbeat
         else stream
     )

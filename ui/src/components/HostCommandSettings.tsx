@@ -2,7 +2,7 @@ import {useCallback, useEffect, useId, useRef, useState, type FormEvent} from "r
 import {Link} from "react-router-dom";
 import {Square, X} from "lucide-react";
 import {ApiError, type ApiClient} from "../api/client";
-import {HOST_COMMAND_LIMIT_MAX, MEMORY_BUDGET_CHANGED, cancelHostCommand, elapsedSince, getHostCommands, isHostCommandView, memoryAmount, saveHostCommandSettings, type HostCommandItem, type HostCommandView} from "../api/memoryBudgets";
+import {HOST_COMMAND_LIMIT_MAX, MEMORY_BUDGET_CHANGED, cancelHostCommand, elapsedSince, getHostCommands, hostCommandMemory, isHostCommandView, memoryAmount, saveHostCommandSettings, type HostCommandItem, type HostCommandView} from "../api/memoryBudgets";
 import {logCaughtDiagnostic} from "../diagnostics/logger";
 import {announceSettingsSaved} from "./SettingsSaveFeedback";
 import styles from "./HostCommandSettings.module.css";
@@ -37,7 +37,7 @@ function HostCommandRow({item, projectName, now, busy, onCancel}: {item: HostCom
     </div>
     <span className={styles.meta}>{stopping
       ? queued ? "Cancelling…" : "Stopping…"
-      : queued ? `Waiting ${elapsedSince(item.queued_at, now)}` : `${elapsedSince(item.started_at ?? item.queued_at, now)} · ${memoryAmount(item.reserved_bytes)}`}</span>
+      : queued ? `Waiting ${elapsedSince(item.queued_at, now)}` : `${elapsedSince(item.started_at ?? item.queued_at, now)} · ${hostCommandMemory(item)}`}</span>
     <button className={`icon-button subtle ${styles.action} ${queued ? "" : styles.stop}`} type="button" aria-label={label} aria-describedby={commandId} title={label} disabled={busy || stopping} onClick={() => onCancel(item)}>
       {queued ? <X size={16} aria-hidden="true" /> : <Square size={13} aria-hidden="true" fill="currentColor" />}
     </button>
@@ -137,11 +137,11 @@ export function HostCommandSettings({api, previewMode = false, projects = []}: {
 
   const reload = () => {setConflict(false); setError(undefined); setNotice(undefined); dirtyRef.current = false; revisionRef.current = undefined; setView(undefined); void load();};
   const projectName = (id: string | null) => !id ? "Core" : projects.find(project => project.id === id)?.name ?? "Unknown project";
-  const reserved = view?.running.reduce((total, item) => total + item.reserved_bytes, 0) ?? 0;
+  const reserved = view?.running.reduce((total, item) => total + (item.held_bytes ?? item.reserved_bytes), 0) ?? 0;
 
   return <section id="host-command-settings" className={styles.root} aria-labelledby="host-command-title">
     <h3 id="host-command-title">Host commands</h3>
-    <p>Commands from every project share one queue. Each running command holds its memory limit until it and anything it started exit.</p>
+    <p>Commands from every project share one queue. {view?.total_limit ? "A running command holds the memory it uses, at least a small starting amount, until it and anything it started exit. Processes left running after a command exits hold memory but not a place." : "Each running command holds its memory limit until it and anything it started exit."}</p>
     {previewMode && <p>Connect to Core to see and limit Host commands.</p>}
     {readError && <p role="alert">{readError}</p>}
     {error && <p role="alert">{error}{conflict && <> <button className="button quiet" type="button" onClick={reload}>Reload</button></>}</p>}
@@ -157,6 +157,7 @@ export function HostCommandSettings({api, previewMode = false, projects = []}: {
         <small id={`${limitId}-hint`}>Commands beyond this wait in line; projects with fewer running commands go first.</small>
       </form>
       <p className={styles.summary}>{view.running_count} of {view.settings.running_at_once} running · {view.queued.length} queued · {memoryAmount(reserved)} reserved</p>
+      {view.total_limit === false && <p>The installed memory runner cannot limit all commands together, so each command holds its full memory limit. Update the runner on the Core host to run more at once.</p>}
       {!view.running.length && !view.queued.length && <p>No Host commands are running or waiting.</p>}
       {view.running.length > 0 && <><h4>Running</h4><ul className={styles.list} aria-label="Running Host commands">{view.running.map(item => <HostCommandRow key={item.job_id} item={item} projectName={projectName(item.project_id)} now={now} busy={cancelling === item.job_id} onCancel={item => void cancel(item)} />)}</ul></>}
       {view.queued.length > 0 && <><h4>Queued</h4><ul className={styles.list} aria-label="Queued Host commands">{view.queued.map(item => <HostCommandRow key={item.job_id} item={item} projectName={projectName(item.project_id)} now={now} busy={cancelling === item.job_id} onCancel={item => void cancel(item)} />)}</ul></>}

@@ -59,6 +59,8 @@ from .runtime_delivery import (
     REQUEST_NEEDS_RECONCILIATION,
     REQUEST_PENDING,
     REQUEST_STATE_HEADER,
+    SSE_KEEPALIVE,
+    SSE_KEEPALIVE_SECONDS,
     RuntimeDelivery,
     http_intent_body_limit,
     replayed_headers,
@@ -415,6 +417,8 @@ def create_api_worker(
 
             async def body():
                 cursor = max(1, after)
+                clock = asyncio.get_running_loop().time
+                written, between = clock(), True
                 while True:
                     current = await delivery.page(
                         actor, command_id, after=cursor, limit=4
@@ -423,6 +427,9 @@ def create_api_worker(
                         cursor = frame.sequence
                         if frame.kind == "body":
                             yield frame.content
+                            written = clock()
+                            # A long event is saved as several frames.
+                            between = frame.content.endswith(b"\n\n")
                         elif frame.kind == "end":
                             return
                     if not current.frames and current.state in {
@@ -435,6 +442,13 @@ def create_api_worker(
                         ):
                             yield b'event: error\ndata: {"type":"error","detail":"The saved request needs reconciliation","retryable":false}\n\n'
                         return
+                    if (
+                        content_type.startswith("text/event-stream")
+                        and between
+                        and clock() - written >= SSE_KEEPALIVE_SECONDS
+                    ):
+                        yield SSE_KEEPALIVE
+                        written = clock()
                     await asyncio.sleep(poll_interval)
 
             response = _ViewerResponse(
