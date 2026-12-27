@@ -16,7 +16,7 @@ First, I would like to thank Almighty God, who is the source of all knowledge. W
 ## How it works
 
 1. **Create a Project** for the engagement. It holds the scope, tools, browser traffic, evidence, findings, and reports.
-2. **Give it a goal,** such as "map the authentication surface of api.example.test". Agents work toward it on the model or harness you choose, within the budgets you set.
+2. **Give it a goal.** Agents work toward it on the model or harness you choose, within the budgets you set.
 3. **Let Butler supervise.** Butler, Nebula's built-in supervisor, follows every goal across your Projects. Depending on the authority you grant, it watches, steers, or repairs stalled work, and it brings you the decisions that need you.
 4. **Deliver the result.** Evidence becomes findings, findings become a signed report, and the lessons carry into the next engagement.
 
