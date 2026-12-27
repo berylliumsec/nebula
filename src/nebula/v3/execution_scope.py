@@ -58,7 +58,7 @@ from collections.abc import Mapping
 import os
 import re
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, cast
 
 from sqlalchemy import and_, event, exists, false, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -66,9 +66,24 @@ from sqlalchemy.exc import CompileError, DBAPIError, InvalidRequestError, Statem
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import LoaderCriteriaOption, with_loader_criteria
 from sqlalchemy.sql import Delete, Insert, Select, Update
-from sqlalchemy.sql.elements import BindParameter, ClauseElement, TextClause
+from sqlalchemy.sql.elements import (
+    BindParameter,
+    ClauseElement,
+    ClauseList,
+    ColumnElement,
+    TextClause,
+)
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.schema import Column, Table
+from sqlalchemy.sql.selectable import (
+    AliasedReturnsRows,
+    CompoundSelect,
+    ForUpdateArg,
+    FromClause,
+    Join,
+    ScalarValues,
+    SelectStatementGrouping,
+)
 
 from .advisory_keys import EXECUTION_SQL_KEY
 from .database import (
@@ -364,6 +379,70 @@ def is_retried_read_only_refusal(error: BaseException | None) -> bool:
     return _read_only_refusals.get() is not None and is_read_only_refusal(error)
 
 
+def _table_of(node: Any) -> Table | None:
+    """The Nebula table a statement node names, through any alias of it."""
+    annotations = getattr(node, "_annotations", {})
+    entity = annotations.get("parentmapper") or annotations.get("parententity")
+    mapper = getattr(entity, "mapper", None)
+    if mapper is not None:
+        return mapper.local_table
+    table = node.table if isinstance(node, Column) else node
+    while isinstance(table, AliasedReturnsRows):
+        table = table.element
+    return Base.metadata.tables.get(table.key) if isinstance(table, Table) else None
+
+
+# Statement parts whose nested selects SQLAlchemy's traversal reaches.
+_WALKED = (
+    AliasedReturnsRows,
+    ClauseList,
+    ColumnElement,
+    CompoundSelect,
+    ForUpdateArg,
+    Join,
+    Select,
+    SelectStatementGrouping,
+    Table,
+    TextClause,
+)
+# Places that can hold a select which the traversal does not reach.
+_UNWALKED = (
+    "_independent_ctes",
+    "_memoized_select_entities",
+    "_prefixes",
+    "_suffixes",
+    "_with_options",
+)
+
+
+def _tables_in(statement: Any) -> set[Table] | None:
+    """Every Nebula table a statement names, nested selects included.
+
+    None when a part of it could name a table this walk would not see.
+    """
+    tables: set[Table] = set()
+    seen: dict[int, Any] = {}
+    pending = [statement]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen[id(node)] = node
+        if not isinstance(node, _WALKED) or isinstance(node, ScalarValues):
+            return None
+        if any(getattr(node, name, None) for name in _UNWALKED):
+            return None
+        table = _table_of(node)
+        if table is not None:
+            tables.add(table)
+        # A column does not list the subquery or CTE it comes from as a child.
+        source = getattr(node, "table", None)
+        if isinstance(source, FromClause):
+            pending.append(source)
+        pending.extend(node.get_children())
+    return tables
+
+
 class ExecutionSQLScope:
     def __init__(self, runtime_id: str, performance: Any = None):
         self.runtime_id = runtime_id
@@ -371,7 +450,11 @@ class ExecutionSQLScope:
         # the runtime's writer key, by the code that opened it.
         self.performance = performance
         self._last_read_scope: (
-            tuple[tuple[str, ...], tuple[LoaderCriteriaOption, ...]] | None
+            tuple[
+                tuple[str, ...],
+                dict[Table, tuple[LoaderCriteriaOption, set[Table] | None]],
+            ]
+            | None
         ) = None
 
     def install(self, engine) -> None:
@@ -557,13 +640,15 @@ class ExecutionSQLScope:
 
     def _read_criteria(
         self, projects: tuple[str, ...], work_stage_parent: str | None = None
-    ) -> tuple[LoaderCriteriaOption, ...]:
+    ) -> dict[Table, tuple[LoaderCriteriaOption, set[Table] | None]]:
+        """Each scoped table's criteria, with the tables its predicate reads."""
         cached = self._last_read_scope
         if work_stage_parent is None and cached is not None and cached[0] == projects:
             return cached[1]
-        criteria = []
+        criteria: dict[Table, tuple[LoaderCriteriaOption, set[Table] | None]] = {}
         for mapper in Base.registry.mappers:
-            predicate = self._predicate(mapper.local_table, projects)
+            table = cast(Table, mapper.local_table)
+            predicate = self._predicate(table, projects)
             if predicate is None:
                 continue
             if mapper.class_ is EntityRow and work_stage_parent is not None:
@@ -574,14 +659,42 @@ class ExecutionSQLScope:
                         EntityRow.id == work_stage_parent,
                     ),
                 )
-            criteria.append(
-                with_loader_criteria(mapper.class_, predicate, include_aliases=True)
+            criteria[table] = (
+                with_loader_criteria(mapper.class_, predicate, include_aliases=True),
+                _tables_in(predicate),
             )
-        compiled = tuple(criteria)
         # Cache only the ordinary scope. The extra parent is local to one read.
         if work_stage_parent is None:
-            self._last_read_scope = (projects, compiled)
-        return compiled
+            self._last_read_scope = (projects, criteria)
+        return criteria
+
+    def _scoped_read(
+        self,
+        statement: Select,
+        projects: tuple[str, ...],
+        work_stage_parent: str | None = None,
+    ) -> Select:
+        """Add the project criteria of the tables this statement reads.
+
+        SQLAlchemy walks every attached criteria on each execution to find the
+        compiled statement, so criteria for the other tables would cost most of
+        a small read's time without changing its SQL. A statement whose tables
+        are not certain keeps every criteria, so none can go missing.
+        """
+        criteria = self._read_criteria(projects, work_stage_parent)
+        tables = _tables_in(statement)
+        # A predicate can select from another scoped table, which then keeps
+        # that table's own criteria as well.
+        for table in tuple(tables or ()):
+            nested = criteria[table][1] if table in criteria else set()
+            tables = None if tables is None or nested is None else tables | nested
+        return statement.options(
+            *(
+                option
+                for table, (option, _) in criteria.items()
+                if tables is None or table in tables
+            )
+        )
 
     def _execute(self, connection, statement, multiparams, params, options):
         if connection.info.get("execution_checking"):
@@ -701,9 +814,7 @@ class ExecutionSQLScope:
                     if connection.info.get("execution_read_only")
                     else None
                 )
-                statement = statement.options(
-                    *self._read_criteria(projects, work_stage_parent)
-                )
+                statement = self._scoped_read(statement, projects, work_stage_parent)
         elif isinstance(statement, (Insert, Update, Delete)):
             table = statement.table
             if table.name == "runtime_chat_bindings" and not isinstance(
