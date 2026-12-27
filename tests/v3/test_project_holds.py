@@ -19,6 +19,7 @@ from nebula.v3.chat import ChatCompletionRequest, ChatService, ProjectHeld
 from nebula.v3.chat_goals import ChatGoalService, GoalWrite
 from nebula.v3.chat_queue import ChatQueueService
 from nebula.v3.domain import (
+    ButlerRecoveryCase,
     ChatGoal,
     ChatGoalStatus,
     ChatQueue,
@@ -268,6 +269,54 @@ async def test_release_leaves_an_unresumable_goal_paused_without_the_mark(tmp_pa
     # Its operator can resume it again once they raise the budget.
     assert HOLD_MARKER not in goal.metadata
     assert released.restored_goals[0].outcome.startswith("left paused:")
+
+
+@pytest.mark.parametrize(
+    ("case_status", "goal_status"),
+    [
+        ("uncertain", ChatGoalStatus.PAUSED),
+        ("investigating", ChatGoalStatus.RUNNING),
+    ],
+)
+async def test_release_resumes_a_check_goal_only_while_its_check_is_open(
+    tmp_path, case_status, goal_status
+):
+    store, goals, service, recorder = await _setup(tmp_path)
+    case = await store.create(
+        ButlerRecoveryCase(
+            engagement_id="project",
+            trigger="periodic",
+            signal="butler.global_periodic_check",
+            source_event_id="event",
+            source_event_sequence=1,
+            authority_revision=1,
+            status="investigating",
+            summary="Scheduled check",
+        )
+    )
+    await _goal(store, metadata={"butler_check_case_id": case.id})
+    hold = await service.place("project", HoldPlace(reason="Core deployment"))
+    if case_status != case.status:
+        await store.update(
+            ButlerRecoveryCase,
+            case.id,
+            {"status": case_status, "finished_at": utc_now()},
+            expected_revision=case.revision,
+        )
+
+    released = await service.release("project", hold.id, HoldRelease())
+
+    goal = await goals.get("session")
+    assert goal.status == goal_status
+    assert HOLD_MARKER not in goal.metadata
+    # A goal left running after its check closed would block every later check.
+    closed = goal_status == ChatGoalStatus.PAUSED
+    assert released.restored_goals[0].outcome == (
+        "left paused: its scheduled Butler check already ended"
+        if closed
+        else "resumed"
+    )
+    assert recorder.dispatched == ([] if closed else ["session"])
 
 
 async def test_due_schedule_waits_out_the_hold_instead_of_skipping(tmp_path):
