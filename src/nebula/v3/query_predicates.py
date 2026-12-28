@@ -136,3 +136,17 @@ def tool_call_chat_turn(row, turn_id: Any):
         row.kind == literal("tool_calls", literal_execute=True),
         payload_key_text(row.payload, TOOL_CALL_CHAT_TURN_KEY) == turn_id,
     )
+
+
+# Updates of one work item, or written by one chat, newest first (see
+# 0068_work_update_lookups).
+WORK_UPDATE_KEYS = frozenset({"item_id", "source_session_id"})
+
+
+def work_update_lookup(row, key: str, value: Any):
+    """Work updates whose ``key`` is ``value``, as their partial index states it."""
+
+    return and_(
+        row.kind == literal("work_updates", literal_execute=True),
+        payload_key_text(row.payload, key) == value,
+    )

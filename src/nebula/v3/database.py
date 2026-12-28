@@ -1589,6 +1589,9 @@ class Database:
         self._read_only_task: ContextVar[asyncio.Task | None] = ContextVar(
             "nebula_database_read_only", default=None
         )
+        self._purge_task: ContextVar[asyncio.Task | None] = ContextVar(
+            "nebula_database_purge", default=None
+        )
         self.budget: ConnectionBudget | None = None
         self.pool_size = (
             1
@@ -1900,6 +1903,20 @@ class Database:
         finally:
             self._read_only_task.reset(token)
 
+    @contextmanager
+    def purging_history(self) -> Iterator[None]:
+        """Open this task's new sessions for deleting orphaned event history.
+
+        In an execution worker such a transaction does not hold its runtime's
+        exclusive key, and may delete only event rows (see
+        ``execution_scope``). Elsewhere it changes nothing.
+        """
+        token = self._purge_task.set(asyncio.current_task())
+        try:
+            yield
+        finally:
+            self._purge_task.reset(token)
+
     def end_read_only(self) -> None:
         """Put the rest of this task's ``read_only()`` block on the writer path.
 
@@ -1935,6 +1952,19 @@ class Database:
         self.performance.record("db.read_only.writer_retry", 0.0)
         return await call()
 
+    def _keyless_options(self) -> dict[str, Any] | None:
+        """Options of a session that takes no runtime key, or None for a writer."""
+        purge = self._purge_task.get()
+        if (
+            self.execution_runtime_id is not None
+            and purge is not None
+            and purge is asyncio.current_task()
+        ):
+            from .execution_scope import PURGE_OPTION
+
+            return {PURGE_OPTION: True}
+        return self._reading_only()
+
     def _reading_only(self) -> dict[str, Any] | None:
         task = self._read_only_task.get()
         if (
@@ -1953,8 +1983,8 @@ class Database:
         """Wait for a writer slot; return its release, or None when uncapped.
 
         The wait has no timeout of its own: a writer holding a slot waits for
-        the runtime key anyway, and that wait is unbounded. Read-only
-        transactions never take a slot.
+        the runtime key anyway, and that wait is unbounded. Read-only and
+        history-purge transactions never take a slot.
         """
         slots = self.writer_slots
         if slots is None or options is not None:
@@ -1972,7 +2002,7 @@ class Database:
     async def connect(self) -> AsyncConnection:
         """Acquire a ledger connection with the same bounded runtime budget."""
         await self.initialize()
-        options = self._reading_only()
+        options = self._keyless_options()
         release = await self._writer_slot(options)
         self.pool_state["waiters"] += 1
         started = time.perf_counter()
@@ -2054,7 +2084,7 @@ class Database:
             yield current[1]
             return
         await self.initialize()
-        options = self._reading_only()
+        options = self._keyless_options()
         release = await self._writer_slot(options)
         try:
             async with self._unit_of_work(options) as session:

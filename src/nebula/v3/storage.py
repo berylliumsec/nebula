@@ -12,7 +12,9 @@ from .query_predicates import (
     open_claim_row,
     payload_key_text,
     TOOL_CALL_CHAT_TURN_KEY,
+    WORK_UPDATE_KEYS,
     tool_call_chat_turn,
+    work_update_lookup,
     visible_harness_chat_title,
 )
 from .turn_incarnation import stamp_creating_incarnation
@@ -131,6 +133,7 @@ from .domain import (
     RunEvent,
     ScopePolicy,
     WorkItem,
+    WorkUpdate,
     entity_engagement_id,
     message_is_replaced,
     utc_now,
@@ -2370,6 +2373,13 @@ class NebulaStore:
                 # kind, so a prepared plan can match it.
                 statement = statement.where(tool_call_chat_turn(EntityRow, value))
                 continue
+            if (
+                model.entity_kind == WorkUpdate.entity_kind
+                and field in WORK_UPDATE_KEYS
+                and isinstance(value, str)
+            ):
+                statement = statement.where(work_update_lookup(EntityRow, field, value))
+                continue
             projected = {
                 (
                     Artifact.entity_kind,
@@ -2386,6 +2396,17 @@ class NebulaStore:
                     ToolCall.entity_kind,
                     "metadata.harness_turn_id",
                 ): EntityRow.tool_call_harness_turn_id,
+                # A conversation's records. Every write sets this column from
+                # the payload field (``_chat_lookup_fields``; migration 0016
+                # backfilled these kinds), and it leads
+                # ``ix_entities_kind_chat_session_created``.
+                (
+                    HarnessTurn.entity_kind,
+                    "chat_session_id",
+                ): EntityRow.chat_session_id,
+                (ToolCall.entity_kind, "chat_session_id"): EntityRow.chat_session_id,
+                (ChatTurn.entity_kind, "session_id"): EntityRow.chat_session_id,
+                (ChatGoal.entity_kind, "session_id"): EntityRow.chat_session_id,
                 # Every write keeps this column equal to the payload field
                 # (``_entity_lookup_fields``; migration 0028 backfilled it), and
                 # it leads ``ix_entities_kind_harness_session_created``. Matching
