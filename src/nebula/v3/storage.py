@@ -13,6 +13,7 @@ from .query_predicates import (
     payload_key_text,
     TOOL_CALL_CHAT_TURN_KEY,
     WORK_UPDATE_KEYS,
+    payload_lookup,
     tool_call_chat_turn,
     work_update_lookup,
     visible_harness_chat_title,
@@ -67,6 +68,7 @@ from sqlalchemy import (
     tuple_,
     type_coerce,
     update,
+    true,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
@@ -97,6 +99,11 @@ from .stored_entities import (
     dump_with_unknown,
     validate_update,
 )
+from .chat_deletion import (
+    CHAT_RECORD_BATCH,
+    DEFERRED_CHAT_KINDS,
+    SETTLED_TOOL_CALLS,
+)
 from .event_history import (
     EVENT_OWNER_ENTITY_KINDS,
     RUN_EVENT_OWNER_KINDS,
@@ -108,6 +115,7 @@ from .domain import (
     Approval,
     Artifact,
     ButlerRecoveryCase,
+    ChatDeletion,
     ChatGoal,
     ChatMessage,
     ChatQueue,
@@ -3735,8 +3743,9 @@ class NebulaStore:
             subagents = (
                 await session.scalars(
                     select(EntityRow.payload).where(
-                        EntityRow.kind == "chat_subagents",
-                        EntityRow.payload["parent_session_id"].as_string().in_(level),
+                        payload_lookup(
+                            EntityRow, "chat_subagents", "parent_session_id", level
+                        )
                     )
                 )
             ).all()
@@ -3932,6 +3941,8 @@ class NebulaStore:
     ) -> None:
         """Atomically remove one conversation and its private derived records.
 
+        A long one leaves its finished tool calls and hook runs to be cleared
+        in short transactions afterwards (see ``chat_deletion``).
         Its turns' event history follows in the background. A goal started
         under one of its goals, in a conversation of its own, stays and becomes
         a main goal.
@@ -3956,13 +3967,42 @@ class NebulaStore:
             if goal_ids:
                 surviving = await session.execute(
                     select(EntityRow.id, EntityRow.chat_session_id).where(
-                        EntityRow.kind == ChatGoal.entity_kind,
-                        EntityRow.payload["parent_goal_id"].as_string().in_(goal_ids),
+                        payload_lookup(
+                            EntityRow, ChatGoal.entity_kind, "parent_goal_id", goal_ids
+                        ),
                         EntityRow.chat_session_id.not_in(session_ids),
                     )
                 )
                 for goal_id, child_session_id in surviving.all():
                     await self._free_child_goal(transaction, goal_id, child_session_id)
+            finished = and_(
+                EntityRow.kind.in_(DEFERRED_CHAT_KINDS),
+                EntityRow.chat_session_id.in_(session_ids),
+                or_(
+                    EntityRow.kind != ToolCall.entity_kind,
+                    EntityRow.tool_call_status.in_(SETTLED_TOOL_CALLS),
+                ),
+            )
+            defer = (
+                row.engagement_id is not None
+                and len(
+                    (
+                        await session.scalars(
+                            select(EntityRow.id)
+                            .where(finished)
+                            .limit(CHAT_RECORD_BATCH + 1)
+                        )
+                    ).all()
+                )
+                > CHAT_RECORD_BATCH
+            )
+            if defer:
+                assert row.engagement_id is not None
+                await transaction.add(
+                    ChatDeletion(
+                        engagement_id=row.engagement_id, session_ids=session_ids
+                    )
+                )
             owned_predicates = [
                 and_(
                     EntityRow.kind.in_(
@@ -3993,8 +4033,20 @@ class NebulaStore:
                     EntityRow.payload["owner_id"].as_string().in_(session_ids),
                 ),
                 and_(
-                    EntityRow.kind.in_(("tool_calls", "approvals")),
+                    EntityRow.kind == "approvals",
                     EntityRow.chat_session_id.in_(session_ids),
+                ),
+                and_(
+                    EntityRow.kind == ToolCall.entity_kind,
+                    EntityRow.chat_session_id.in_(session_ids),
+                    # One without a result goes now, even from a long
+                    # conversation, so no recovery finds it.
+                    or_(
+                        EntityRow.tool_call_status.is_(None),
+                        EntityRow.tool_call_status.not_in(SETTLED_TOOL_CALLS),
+                    )
+                    if defer
+                    else true(),
                 ),
                 and_(
                     EntityRow.kind.in_(("harness_turns", "harness_interactions")),
@@ -4005,28 +4057,34 @@ class NebulaStore:
                 # keep an otherwise empty project from being deleted.
                 and_(
                     EntityRow.kind.in_(
-                        ("native_checkpoints", "native_hook_executions")
+                        ("native_checkpoints",)
+                        if defer
+                        else ("native_checkpoints", "native_hook_executions")
                     ),
                     EntityRow.chat_session_id.in_(session_ids),
                 ),
-                and_(
-                    EntityRow.kind.in_(("chat_subagents", "chat_subagent_messages")),
-                    EntityRow.payload["parent_session_id"].as_string().in_(session_ids),
+                payload_lookup(
+                    EntityRow, "chat_subagents", "parent_session_id", session_ids
+                ),
+                payload_lookup(
+                    EntityRow,
+                    "chat_subagent_messages",
+                    "parent_session_id",
+                    session_ids,
                 ),
                 # What children charged to a goal deleted here. A surviving
                 # goal keeps its charges, or a child would be debited twice.
-                and_(
-                    EntityRow.kind == "chat_goal_usage_charges",
-                    EntityRow.payload["goal_id"].as_string().in_(goal_ids),
+                payload_lookup(
+                    EntityRow, "chat_goal_usage_charges", "goal_id", goal_ids
                 ),
                 # Incoming peer-message records are private to the recipient
                 # transcript. Outgoing records survive sender deletion so the
                 # recipient keeps durable attribution to the deleted session ID.
-                and_(
-                    EntityRow.kind == "chat_agent_messages",
-                    EntityRow.payload["recipient_session_id"]
-                    .as_string()
-                    .in_(session_ids),
+                payload_lookup(
+                    EntityRow,
+                    "chat_agent_messages",
+                    "recipient_session_id",
+                    session_ids,
                 ),
                 and_(
                     EntityRow.kind == "chat_sessions",
@@ -4094,6 +4152,8 @@ class NebulaStore:
             if result.rowcount != 1:
                 raise ConflictError("conversation changed while it was being deleted")
         self.event_history.submit(event_owner_ids)
+        if defer:
+            self.event_history.clear_chats()
 
     @staticmethod
     async def _deletable_run(

@@ -833,6 +833,8 @@ CUSTOM_RESOURCES = {
     "butler_harness_quotas",
     "harness_quota_observations",
     "chat_goal_usage_charges",
+    # Core's own list of deleted conversations it is still clearing.
+    "chat_deletions",
     "chat_subagents",
     "chat_schedules",
     "native_checkpoints",

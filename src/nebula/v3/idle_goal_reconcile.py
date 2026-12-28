@@ -215,4 +215,8 @@ async def run_idle_goal_reconcile(
                     stage="goal-recovery",
                     operation_failed=True,
                 )
+        history = provider_chat.store.event_history
+        if history.chats_unfinished and not provider_chat.shutting_down:
+            # Conversations deleted before a restart, or whose clearing failed.
+            history.clear_chats()
         await reconcile_idle_goals(provider_chat, harness_runtime, claims)
