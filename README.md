@@ -44,7 +44,7 @@ It suits web and API assessments, bug bounty programs, and vulnerability researc
 ### Any agent, one control layer
 
 - **Your choice of engine.** Use Codex, Claude, and Grok harnesses with several accounts each, or more than 20 provider types, including OpenAI, Anthropic, Gemini, Bedrock, OpenRouter, Ollama, and vLLM. **Local only** keeps a Project on local models.
-- **The right model for each stage.** Run recon on one model and validation on another. When Codex or Claude hits a usage limit, the chat can continue on another Claude account. [Routing](docs/design/goal-runtime-routing.md) · [Failover](docs/design/harness-failover.md)
+- **The right model for each stage.** Run recon on one model and validation on another. With stage routing on, a goal whose account runs out moves to the same model on another listed account, then to the fallback you chose. Other Codex and Claude chats can continue on another Claude account. [Routing](docs/design/goal-runtime-routing.md) · [Failover](docs/design/harness-failover.md)
 - **Parallel subagents.** Limit each one to the tools, MCP servers, and skills it needs. [Subagents](docs/design/native-subagents.md)
 - **Built for long runs.** Context is compacted while full tool output stays searchable. Goals continue after a crash, and Nebula doesn't replay actions whose outcome is uncertain.
 - **Extensible.** Bring `AGENTS.md`, `SKILL.md` skills, hooks, and [MCP servers](docs/MCP-SERVERS.md) from Claude Desktop, Cursor, or VS Code.
