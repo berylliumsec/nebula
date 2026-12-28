@@ -150,3 +150,15 @@ def work_update_lookup(row, key: str, value: Any):
         row.kind == literal("work_updates", literal_execute=True),
         payload_key_text(row.payload, key) == value,
     )
+
+
+def payload_lookup(row, kind: str, key: str, values: Any):
+    """Records of ``kind`` whose ``key`` is in ``values``.
+
+    The form the partial indexes of 0069_chat_delete_lookups state.
+    """
+
+    return and_(
+        row.kind == literal(kind, literal_execute=True),
+        payload_key_text(row.payload, key).in_(values),
+    )

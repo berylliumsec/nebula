@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, insert
+from sqlalchemy import create_engine, insert, select
 from sqlalchemy.dialects import postgresql, sqlite
 
 from nebula.v3.database import Database, EntityRow
@@ -23,6 +23,7 @@ from nebula.v3.domain import (
     WorkUpdate,
     utc_now,
 )
+from nebula.v3.query_predicates import payload_lookup
 from nebula.v3.storage import NebulaStore
 from tests.v3.test_runtime_coordination import location as location
 
@@ -148,6 +149,67 @@ async def test_newest_first_lookups_use_their_index(store, location):
         engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("kind", "key", "index"),
+    [
+        ("chat_subagents", "parent_session_id", "ix_entities_subagent_parent"),
+        (
+            "chat_subagent_messages",
+            "parent_session_id",
+            "ix_entities_subagent_message_parent",
+        ),
+        (
+            "chat_agent_messages",
+            "recipient_session_id",
+            "ix_entities_agent_message_recipient",
+        ),
+        ("chat_goal_usage_charges", "goal_id", "ix_entities_goal_charge_goal"),
+        ("chat_goals", "parent_goal_id", "ix_entities_goal_parent"),
+    ],
+)
+async def test_a_chat_delete_finds_linked_records_by_index(
+    store, location, kind, key, index
+):
+    stamp = utc_now()
+    engine = create_engine(Database._normalize_sync_url(location))
+    is_sqlite = engine.dialect.name == "sqlite"
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                insert(EntityRow),
+                [
+                    {
+                        "id": f"row-{number}",
+                        "kind": kind,
+                        "engagement_id": "project",
+                        "revision": 1,
+                        "payload": {key: f"owner-{number % 200}"},
+                        "created_at": stamp,
+                        "updated_at": stamp,
+                    }
+                    for number in range(1000)
+                ],
+            )
+        statement = select(EntityRow.id).where(
+            payload_lookup(EntityRow, kind, key, ["owner-7", "owner-8"])
+        )
+        with engine.connect() as connection:
+            connection.exec_driver_sql("ANALYZE entities")
+            assert len(connection.scalars(statement).all()) == 10
+            compiled = statement.compile(
+                dialect=engine.dialect, compile_kwargs={"literal_binds": True}
+            )
+            plan = "\n".join(
+                str(row[-1])
+                for row in connection.exec_driver_sql(
+                    ("EXPLAIN QUERY PLAN " if is_sqlite else "EXPLAIN ") + str(compiled)
+                )
+            )
+        assert index in plan, plan
+    finally:
+        engine.dispose()
+
+
 async def test_work_update_indexes_are_built_over_saved_updates(location):
     """Core's bootstrap builds them on a database that already holds rows."""
     engine = create_engine(Database._normalize_sync_url(location))
@@ -200,6 +262,11 @@ async def test_work_update_indexes_are_built_over_saved_updates(location):
         assert {
             "ix_entities_work_update_item",
             "ix_entities_work_update_source",
+            "ix_entities_subagent_parent",
+            "ix_entities_subagent_message_parent",
+            "ix_entities_agent_message_recipient",
+            "ix_entities_goal_charge_goal",
+            "ix_entities_goal_parent",
         } <= names
     finally:
         engine.dispose()

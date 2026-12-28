@@ -387,6 +387,54 @@ class EventHistoryPurger:
         self._idle = asyncio.Event()
         self._idle.set()
         self._stop = threading.Event()
+        # Conversations are cleared by a task of their own: an event backlog
+        # can take hours, and their records should not wait for it.
+        self._chat_worker: asyncio.Task[None] | None = None
+        self._chat_requested = False
+        self._chat_idle = asyncio.Event()
+        self._chat_idle.set()
+        # True until a pass finished: an earlier process may have left some.
+        self.chats_unfinished = True
+
+    def clear_chats(self) -> None:
+        """Clear the records deleted conversations left, in the background."""
+
+        self._chat_requested = True
+        self._chat_idle.clear()
+        self._stop.clear()
+        if self._chat_worker is None or self._chat_worker.done():
+            from .diagnostics import create_diagnostic_task
+
+            self._chat_worker = create_diagnostic_task(
+                self._run_chats(),
+                feature="storage",
+                event_code="storage.chat_deletion.worker",
+                failure_message="Clearing deleted conversations stopped.",
+                name="nebula-chat-deletion",
+            )
+
+    async def _run_chats(self) -> None:
+        from .chat_deletion import clear_deleted_chats
+
+        try:
+            while self._chat_requested and not self._stop.is_set():
+                self._chat_requested = False
+                self.chats_unfinished = True
+                try:
+                    await clear_deleted_chats(
+                        self.database, pause=pause_between_batches, stop=self._stop
+                    )
+                    self.chats_unfinished = self._stop.is_set()
+                except Exception as exc:
+                    record_caught_exception(
+                        "storage",
+                        "storage.chat_deletion.failed",
+                        "Clearing a deleted conversation's records failed; Core retries.",
+                        exc,
+                        stage="chat-deletion",
+                    )
+        finally:
+            self._chat_idle.set()
 
     def submit(
         self, owner_ids: Iterable[str] = (), project_ids: Iterable[str] = ()
@@ -434,7 +482,9 @@ class EventHistoryPurger:
 
     async def wait_idle(self, timeout: float | None = None) -> bool:
         try:
-            await asyncio.wait_for(self._idle.wait(), timeout)
+            await asyncio.wait_for(
+                asyncio.gather(self._idle.wait(), self._chat_idle.wait()), timeout
+            )
             return True
         except TimeoutError:  # diagnostic-expected: bounded idle observation reports false, without cancelling the worker.
             return False
@@ -442,14 +492,18 @@ class EventHistoryPurger:
     async def close(self, timeout: float = 10) -> None:
         """Finish the current batch before the shared engine is disposed."""
         self._stop.set()
-        if self._worker is not None and not self._worker.cancelled():
-            try:
-                await asyncio.wait_for(asyncio.shield(self._worker), timeout)
-            except TimeoutError:
-                self._worker.cancel()
-                try:
-                    await self._worker
-                except asyncio.CancelledError:
-                    # diagnostic-expected: cancellation joins the timed-out worker's transaction cleanup before engine disposal.
-                    pass
-                raise
+        workers = [
+            worker
+            for worker in (self._worker, self._chat_worker)
+            if worker is not None and not worker.done()
+        ]
+        if not workers:
+            return
+        _done, late = await asyncio.wait(workers, timeout=timeout)
+        for worker in late:
+            worker.cancel()
+        if late:
+            # Joins each timed-out worker's transaction cleanup before engine
+            # disposal.
+            await asyncio.wait(late)
+            raise TimeoutError

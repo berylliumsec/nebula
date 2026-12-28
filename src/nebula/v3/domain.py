@@ -3872,6 +3872,19 @@ class ChatWorkingNotes(Entity):
         return value
 
 
+class ChatDeletion(Entity):
+    """Records of a deleted conversation that still wait to be removed.
+
+    Written by the transaction that deletes the conversation and removed with
+    its last record, so an interrupted cleanup resumes from it.
+    """
+
+    entity_kind: ClassVar[str] = "chat_deletions"
+    engagement_id: str
+    # The conversation and the subagent conversations deleted with it.
+    session_ids: list[str] = Field(min_length=1)
+
+
 class ChatSession(Entity):
     """A durable engagement-scoped analyst conversation."""
 
@@ -6514,6 +6527,7 @@ ENTITY_MODELS: tuple[type[Entity], ...] = (
     ChatGoalUsageCharge,
     ChatBookmark,
     ChatWorkingNotes,
+    ChatDeletion,
     ChatQueue,
     ChatDecision,
     ChatReadCursor,
