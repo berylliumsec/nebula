@@ -48,6 +48,14 @@ reserves the writer for writable transactions. PostgreSQL also enforces read
 only at the database level. ``_execute`` refuses INSERT, UPDATE, DELETE and
 row-locking SELECT on both dialects before they reach the database. A reader's
 next transaction after its project moves is fenced as before.
+
+Event-history purges are the other exception. ``Database.purging_history()``
+opens a transaction that may only delete ``run_events`` and
+``operation_events`` rows. On PostgreSQL it holds only ``EXECUTION_SQL_KEY``
+shared: no per-runtime key and no ownership row lock, so removing millions of
+events never makes the project wait. It needs neither. The database triggers
+refuse a row whose owner still exists, so even a stale worker can only remove
+history that has already lost its owner. SQLite keeps ``BEGIN IMMEDIATE``.
 """
 
 from __future__ import annotations
@@ -321,6 +329,11 @@ _BEGIN_READ_ONLY = (
 # Execution option ``Database.read_only()`` sets on a new session's connection.
 READ_ONLY_OPTION = "nebula_execution_read_only"
 
+# Execution option ``Database.purging_history()`` sets the same way.
+PURGE_OPTION = "nebula_execution_purge"
+_BEGIN_PURGE = f"SELECT pg_advisory_xact_lock_shared({EXECUTION_SQL_KEY})"
+_PURGED_TABLES = {"run_events", "operation_events"}
+
 
 class ReadOnlyExecutionWrite(CoordinationConflict):
     """A write or row lock was attempted in a read-only execution transaction.
@@ -477,6 +490,8 @@ class ExecutionSQLScope:
         # a flag left from an earlier checkout must never reach a writer.
         read_only = bool(connection.get_execution_options().get(READ_ONLY_OPTION))
         connection.info["execution_read_only"] = read_only
+        purge = bool(connection.get_execution_options().get(PURGE_OPTION))
+        connection.info["execution_purge"] = purge
         # A pooled connection reset without a rollback event keeps the last
         # transaction's entry; it never describes this one.
         connection.info.pop(_KEY_HELD, None)
@@ -496,6 +511,8 @@ class ExecutionSQLScope:
                     # reads one state in which this runtime owned the project.
                     for statement in _BEGIN_READ_ONLY:
                         cursor.execute(statement)
+                elif purge:
+                    cursor.execute(_BEGIN_PURGE)
                 else:
                     waited = time.perf_counter()
                     cursor.execute(_BEGIN_LOCKS, (self.runtime_id,))
@@ -520,7 +537,7 @@ class ExecutionSQLScope:
                 + " ORDER BY project_id"
                 + (
                     " FOR KEY SHARE"
-                    if dialect == "postgresql" and not read_only
+                    if dialect == "postgresql" and not (read_only or purge)
                     else ""
                 ),
                 (self.runtime_id,),
@@ -729,6 +746,8 @@ class ExecutionSQLScope:
             raise ReadOnlyExecutionWrite(
                 "a read-only execution transaction cannot write or lock rows"
             )
+        if connection.info.get("execution_purge"):
+            return self._purge_statement(statement, projects), multiparams, params
         observing = _observer_reads.get()
         if (
             observing
@@ -952,6 +971,22 @@ class ExecutionSQLScope:
                 "execution SQL statement requires an explicit scope adapter"
             )
         return statement, multiparams, params
+
+    def _purge_statement(self, statement, projects):
+        """Admit only the event deletes a keyless purge transaction may run.
+
+        A run event names no project, and its owner is already deleted, so no
+        predicate can tie it to one; the owner trigger is its guard.
+        """
+        if not isinstance(statement, Delete) or (
+            statement.table.name not in _PURGED_TABLES
+        ):
+            raise CoordinationConflict(
+                "a history purge transaction may only delete event rows"
+            )
+        if statement.table.name == "run_events":
+            return statement
+        return statement.where(self._predicate(statement.table, projects))
 
     def _projection_statement(self, descriptor, projects, dialect):
         from datetime import datetime

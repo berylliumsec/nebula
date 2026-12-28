@@ -185,7 +185,7 @@ def test_compatibility_reviews_the_storage_open_row_indexes():
     # same stored payloads.
     compatibility = runtime_bundle.load_compatibility()
 
-    assert compatibility["migration_head"] == "0067_open_project_jobs"
+    assert compatibility["migration_head"] == "0068_work_update_lookups"
     assert compatibility["schema_family"] == 5
     assert compatibility["schema_min"] == 5
     assert compatibility["schema_max"] == 5

@@ -10,7 +10,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from nebula.v3.database import Database, EntityRow, ProjectHandoffRow
@@ -23,6 +23,7 @@ from nebula.v3.domain import (
     ProviderProfile,
     utc_now,
 )
+from nebula.v3.event_history import purge_event_history
 from nebula.v3.execution_scope import ReadOnlyExecutionWrite, execution_context
 from nebula.v3.provider_scheduler import ProviderScheduler
 from nebula.v3.runtime_coordination import (
@@ -1182,3 +1183,57 @@ async def read_after_reuse(database):
     assert (
         operations["db.runtime_key.hold.lock_fixture.py:read_after_reuse"]["count"] == 1
     )
+
+
+async def test_an_event_history_purge_does_not_wait_for_or_hold_the_runtime_key(
+    fleet,
+):
+    """Deleting a chat's events takes minutes; the project keeps working."""
+    control, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    await control.create(
+        ChatTurn(
+            id="live-turn",
+            engagement_id="alpha",
+            session_id="chat",
+            provider_profile_id="shared-a",
+            model="inert",
+            status=ChatTurnStatus.COMPLETE,
+        )
+    )
+    for owner in ("gone-turn", "live-turn"):
+        await control.append_event(owner, "tool.proposed")
+    for project in ("alpha", "beta"):
+        await control.append_operation_event(
+            "gone-" + project, "harness_turn", project, "harness.completed"
+        )
+
+    async def purge(*owners):
+        with execution_context(leases["alpha"]):
+            return await purge_event_history(alpha.database, owner_ids=owners)
+
+    async with _held(alpha, leases["alpha"], _rename("alpha", "open")):
+        # The runtime's own open write neither blocks the purge nor is needed.
+        report = await asyncio.wait_for(
+            purge("gone-turn", "gone-alpha", "gone-beta"), SETTLE
+        )
+    assert (report.run_events, report.operation_events) == (1, 1)
+    # Another project's history, and history that still has its owner, stay.
+    assert len(await control.replay_operation_events("gone-beta")) == 1
+    assert (await purge("live-turn")).run_events == 0
+    async with control.database.session() as session:
+        assert (await session.scalar(text("SELECT count(*) FROM run_events"))) == 1
+
+
+async def test_a_purge_transaction_may_only_delete_events(fleet):
+    _, _, runtimes, leases = fleet
+    alpha = runtimes["alpha"]
+    with execution_context(leases["alpha"]), alpha.database.purging_history():
+        for statement in (
+            delete(EntityRow).where(EntityRow.id == "alpha"),
+            update(EntityRow).values(revision=9),
+            select(EntityRow.id),
+        ):
+            with pytest.raises(CoordinationConflict):
+                async with alpha.database.session() as session:
+                    await session.execute(statement)

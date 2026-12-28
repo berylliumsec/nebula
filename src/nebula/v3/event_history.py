@@ -173,18 +173,19 @@ async def _drain(
         deleted = 0
         while not (stop is not None and stop.is_set()):
             try:
-                async with database.session() as session:
-                    batch = select(row.id).where(predicate).limit(batch_size)
-                    count = int(
-                        (
-                            await session.execute(
-                                delete(row)
-                                .where(row.id.in_(batch))
-                                .execution_options(synchronize_session=False)
-                            )
-                        ).rowcount
-                        or 0
-                    )
+                with database.purging_history():
+                    async with database.session() as session:
+                        batch = select(row.id).where(predicate).limit(batch_size)
+                        count = int(
+                            (
+                                await session.execute(
+                                    delete(row)
+                                    .where(row.id.in_(batch))
+                                    .execution_options(synchronize_session=False)
+                                )
+                            ).rowcount
+                            or 0
+                        )
             except DBAPIError as exc:
                 # A trigger refused the batch because the owner exists, or the
                 # database stayed busy. That history is kept; the next prune
