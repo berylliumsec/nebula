@@ -1183,7 +1183,10 @@ def _goal_view(goal: ChatGoal) -> dict[str, Any]:
     if isinstance(handoffs, list):
         view["metadata"][STAGE_HANDOFFS_KEY] = [
             {
-                **{key: item.get(key) for key in ("item_id", "stage", "at", "session_id")},
+                **{
+                    key: item.get(key)
+                    for key in ("item_id", "stage", "at", "session_id")
+                },
                 "verdict": (item.get("review") or {}).get("verdict"),
                 "unproven_reason": item.get("unproven_reason"),
             }
@@ -5351,7 +5354,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.add_goal_note",
-        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. A note is one-off by default and is archived once the turn that heard it completes; set standing for a rule every later turn must follow. A note that stops or gates work (stop, halt, wait for the operator, make no tool calls) needs a release_condition. delivery says when the agent hears it: next_step (a running provider turn, before its next tool call), running_turn (a steered harness turn) or next_turn.",
+        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. A note is one-off by default and is archived once the turn that heard it completes; set standing for a rule every later turn must follow. A note that stops or gates work (stop, halt, wait for the operator, make no tool calls) needs a release_condition. delivery says when the agent hears it: next_step (a running provider turn, before its next tool call), running_turn (a harness turn, whose current step and running Nebula command it interrupts, so put related guidance in one note) or next_turn.",
         ADD_GOAL_NOTE_SCHEMA,
         False,
     ),

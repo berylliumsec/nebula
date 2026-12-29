@@ -40,7 +40,7 @@ All of these are reached through Butler's existing gateway
 | `nebula.supervisor.must_do_resolve` | Closes one review must-do with a verified artifact: a commit `git cat-file` confirms, or a file under the evidence roots. It never waives. |
 | `nebula.supervisor.must_do_waive` | Listed only with `NEBULA_BUTLER_MUST_DO_WAIVERS=1`. Waives named open must-dos, or all of them, with a reason Core records as `butler:<project>`. |
 | `nebula.supervisor.recover_stuck_turn` | Lists goal turns with no progress past the threshold, and cancels then resumes one as a single action. |
-| `nebula.supervisor.post_goal_note` | Posts a supervisor note with a release condition, optionally restarting the goal's turn so the note takes effect at once. |
+| `nebula.supervisor.post_goal_note` | Posts a supervisor note with a release condition, interrupting the current step of a running Claude or Codex turn so the agent reads it now. `restart_turn` replaces the whole turn instead. |
 | `nebula.supervisor.probe` | Runs one fixed, read-only probe on an allowlisted host, or `verify_blocker` to test a goal's claimed blocker. For `lsof_port` and `listening_ports`, `listening: null` means unknown, not closed; a listener with no `pid` belongs to another user. |
 | `nebula.supervisor.tmp_cleanup` | Finds idle full-repository exports under the cleanup roots; deletes only after a dry run. |
 | `nebula.supervisor.log_writer_status` | Reads the health of Core's file log writer. |

@@ -1085,6 +1085,7 @@ class QueueingCli(claude_agent_sdk.Transport):
                 await self._out.put(echo)
                 echo = None
             text = str(batch[0]["message"]["content"])
+            produced = False
             for step in self.scripts.get(text, [_result("")]):
                 if (
                     echo is not None
@@ -1124,6 +1125,7 @@ class QueueingCli(claude_agent_sdk.Transport):
                         await self._out.put(self._replay([message]))
                 else:
                     await self._out.put(step)
+                    produced = True
                 if self._interrupted.is_set():
                     if echo is not None:
                         await self._out.put(echo)
@@ -1132,6 +1134,9 @@ class QueueingCli(claude_agent_sdk.Transport):
                             None,
                             "error_during_execution",
                             terminal_reason="aborted_streaming",
+                            # Claude Code 2.1.328: an error only when the turn
+                            # was cut off before any output.
+                            is_error=not produced,
                         )
                     )
                     break
@@ -1159,6 +1164,9 @@ class QueueingCli(claude_agent_sdk.Transport):
         if message.get("type") == "user":
             self.prompts.append(str(message["message"]["content"]))
             self._inbound.append(message)
+            if message.get("priority") == "now" and self._busy:
+                # The CLI aborts its running turn and takes this message next.
+                self._interrupted.set()
             self._wake.set()
 
     async def read_messages(self) -> Any:
@@ -1290,6 +1298,55 @@ async def test_claude_guidance_absorbed_at_a_tool_boundary_ends_with_that_turn(
         assert steered[-1].message == "The notes list two hosts."
         # The turn ends with its own result instead of waiting for another.
         assert elapsed < 2.0
+        assert following[-1].message == "Answer to the next question."
+        await connection.close()
+
+    (await scenario())
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["mid-answer", "no-output"])
+async def test_claude_steer_now_cuts_the_step_short_and_the_turn_goes_on(
+    tmp_path: Path, streaming: bool
+):
+    async def scenario() -> None:
+        cli = QueueingCli(
+            {
+                "Fuzz the parser": _answer("Fuzzing.", pause=30)
+                if streaming
+                else [("SLEEP", 30)],
+                "Use host two": [("SLEEP", 30)],
+                "Save the logs": _answer("On host two, logs saved."),
+                "Next question": _answer("Answer to the next question."),
+            },
+        )
+        connection = await _claude(cli, tmp_path, acknowledges_user_messages=True)
+        events: list[HarnessEvent] = []
+
+        async def consume() -> None:
+            async for event in connection.run_turn("Fuzz the parser", model="m"):
+                events.append(event)
+
+        consumer = asyncio.ensure_future(consume())
+        await _until(
+            lambda: (
+                any(event.type == "message_delta" for event in events)
+                if streaming
+                else cli._busy
+            )
+        )
+        await connection.steer_now("Use host two")
+        await _until(lambda: cli._busy and not cli._interrupted.is_set())
+        # A second note interrupts the turn the first one started.
+        await connection.steer_now("Save the logs")
+        await asyncio.wait_for(consumer, DEADLINE_SECONDS)
+
+        assert events[-1].type == "completed"
+        assert str(events[-1].message).endswith("On host two, logs saved.")
+        assert not connection._unacknowledged_steers
+        following = await asyncio.wait_for(
+            _collect(connection.run_turn("Next question", model="m")),
+            DEADLINE_SECONDS,
+        )
         assert following[-1].message == "Answer to the next question."
         await connection.close()
 

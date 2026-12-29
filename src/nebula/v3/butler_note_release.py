@@ -801,8 +801,10 @@ class ButlerNoteRelease:
                         "a rule every later turn must follow. A note that stops "
                         "or gates work (stop, halt, wait for the operator, make "
                         "no tool calls) is refused without a "
-                        "release_condition. restart_turn cancels and resumes the "
-                        "goal's running turn so the note applies now."
+                        "release_condition. The note interrupts the step a Claude or "
+                        "Codex goal is running, including its command, so put "
+                        "related guidance in one note. restart_turn cancels and "
+                        "resumes the goal's whole turn; a note does not need it."
                     ),
                     input_schema=_POST_INPUT,
                     output_schema={"type": "object", "additionalProperties": True},

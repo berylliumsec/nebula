@@ -20,6 +20,7 @@ from nebula.v3.chat_goal_addenda import (
     ADDENDUM_HEADING,
     NOTE_RELEASES_KEY,
     PRUNED_NOTES_KEY,
+    STEP_INTERRUPTED,
     active_supervisor_notes,
     delivered_notes,
     guidance_addendum,
@@ -59,6 +60,7 @@ from nebula.v3.domain import (
     ChatTurn,
     ChatTurnStatus,
     Engagement,
+    HarnessSession,
     HarnessTurn,
     HarnessTurnOrigin,
     ProviderProfile,
@@ -589,6 +591,68 @@ async def test_harness_runtime_reports_a_harness_that_cannot_be_steered(tmp_path
     assert calls[0]["title"] == "Supervisor addendum"
     assert await runtime.steer_goal_addendum("session", "change") is False
     assert await runtime.steer_goal_addendum("other-session", "change") is False
+
+
+async def test_only_a_butler_note_interrupts_the_running_step(tmp_path):
+    store = await _setup(tmp_path, backend=ChatBackend.HARNESS)
+    turn = await store.create(
+        HarnessTurn(
+            engagement_id="project",
+            harness_session_id="harness-session",
+            origin=HarnessTurnOrigin.CHAT,
+            chat_session_id="session",
+            chat_turn_id="chat-turn",
+            prompt="Work",
+        )
+    )
+    heard: list[tuple[str, str]] = []
+
+    class Connection:
+        async def steer(self, text: str) -> None:
+            heard.append(("steer", text))
+
+        async def steer_now(self, text: str) -> None:
+            heard.append(("now", text))
+
+    active = SimpleNamespace(turn_id=turn.id, connection=Connection(), interruptions=0)
+    runtime = HarnessRuntimeService.__new__(HarnessRuntimeService)
+    runtime.store = store
+    runtime.agent_messages = None
+    runtime._active = {"harness-session": active}  # type: ignore[dict-item]
+    command = asyncio.create_task(asyncio.sleep(60))
+    runtime._gateway_work = {turn.id: {command}}
+
+    async def persisted(*_args):
+        return None
+
+    runtime._persist_activity = persisted  # type: ignore[method-assign]
+    get = store.get
+
+    async def get_or_session(model, entity_id):
+        if model is HarnessSession:
+            return SimpleNamespace(id=entity_id)
+        return await get(model, entity_id)
+
+    store.get = get_or_session  # type: ignore[method-assign]
+    goals = ChatGoalService(store, runtime)
+    await _running(goals)
+
+    await goals.add_note("session", GoalNoteCreate(text="Mine."))
+    await asyncio.sleep(0)
+    assert heard[-1][0] == "steer"
+    assert STEP_INTERRUPTED not in heard[-1][1]
+    assert active.interruptions == 0 and not command.cancelled()
+
+    result = await goals.add_note(
+        "session", GoalNoteCreate(text="Use host two.", author="butler")
+    )
+    await asyncio.sleep(0)
+    assert result.delivery == "running_turn"
+    assert heard[-1][0] == "now"
+    assert "Use host two." in heard[-1][1]
+    assert heard[-1][1].endswith(STEP_INTERRUPTED)
+    # The command it cut off no longer holds the session's one-at-a-time gateway.
+    assert active.interruptions == 1 and command.cancelled()
 
 
 def test_note_routes_travel_on_control_capacity():

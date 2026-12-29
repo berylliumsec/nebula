@@ -17,7 +17,15 @@ from .async_utils import MaybeAsync, call_async
 
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
-from typing import Any, Awaitable, Callable, Collection, Literal, Sequence, TYPE_CHECKING
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Collection,
+    Literal,
+    Sequence,
+    TYPE_CHECKING,
+)
 
 if TYPE_CHECKING:
     from .harnesses import HarnessRuntimeService
@@ -41,6 +49,7 @@ from .diagnostics import record_caught_exception
 from .chat_goal_addenda import (
     NOTE_ADDED,
     NOTE_EDITED,
+    STEP_INTERRUPTED,
     active_supervisor_notes,
     addendum_text,
     describe_guidance_change,
@@ -1877,9 +1886,12 @@ class ChatGoalService:
         return updated
 
     async def deliver_guidance(
-        self, goal: ChatGoal, summary: str
+        self, goal: ChatGoal, summary: str, *, interrupt: bool = False
     ) -> GoalGuidanceDelivery:
         """Bring a guidance change to the goal's running turn, if any.
+
+        ``interrupt`` ends a running harness turn's current step so that it
+        hears the change now; the turn, its goal and its subagents go on.
 
         A provider turn hears it before its next routing call
         (``GoalAddenda``), from the goal's guidance revision. A running
@@ -1896,9 +1908,13 @@ class ChatGoalService:
         if session.backend == ChatBackend.HARNESS:
             if self.harness_runtime is None:
                 return "next_turn"
-            steered = await self.harness_runtime.steer_goal_addendum(
-                session.id,
-                addendum_text([GoalAddendum("guidance", summary, {})]),
+            text = addendum_text([GoalAddendum("guidance", summary, {})])
+            steered = await (
+                self.harness_runtime.steer_goal_addendum(
+                    session.id, f"{text}\n\n{STEP_INTERRUPTED}", interrupt=True
+                )
+                if interrupt
+                else self.harness_runtime.steer_goal_addendum(session.id, text)
             )
             return "running_turn" if steered else "next_turn"
         return "next_step" if goal.execution_claim_id is not None else "next_turn"
@@ -1965,6 +1981,8 @@ class ChatGoalService:
                 f"{NOTE_ADDED if added else NOTE_EDITED}\n{written.text}"
                 if fresh and written is not None
                 else summary,
+                # Butler's word applies now, not when a long step ends.
+                interrupt=fresh and author == "butler",
             )
             claim = updated.execution_claim_id
             if (

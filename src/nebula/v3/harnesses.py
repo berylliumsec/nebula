@@ -2233,6 +2233,15 @@ class HarnessConnection(ABC):
     @abstractmethod
     async def steer(self, text: str) -> None: ...
 
+    async def steer_now(self, text: str) -> None:
+        """Add guidance and end the step in progress so the model reads it now.
+
+        The turn itself continues. An adapter whose harness cannot cut a step
+        short adds the guidance at the next step, as ``steer`` does.
+        """
+
+        await self.steer(text)
+
     @abstractmethod
     async def interrupt(self) -> None: ...
 
@@ -6229,6 +6238,10 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         # arrives after the last tool call is queued and answered in a CLI turn
         # of its own once the running one's result is out.
         self._unacknowledged_steers: list[str] = []
+        # Those of them sent by steer_now(), oldest first. They end the step in
+        # progress, and the CLI then reports a turn cut off before its first
+        # output as an error.
+        self._interrupting_steers: list[str] = []
         # Whether this CLI echoes stdin messages as a turn takes them
         # (--replay-user-messages), which tells absorbed guidance from queued.
         # The echo of a prompt only comes with the turn's first message.
@@ -6355,6 +6368,9 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         turn_cost: float | None = 0.0
         session_cost: float | None = None
         guidance_deadline: float | None = None
+        # The error of a CLI turn steer_now() cut off, until the CLI takes the
+        # guidance that did it.
+        interrupted_failure: HarnessTurnFailedError | None = None
         loop = asyncio.get_running_loop()
 
         def calls_so_far() -> HarnessDetailedUsage:
@@ -6399,10 +6415,13 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             max(0.0, guidance_deadline - loop.time()),
                         )
                     except asyncio.TimeoutError:  # diagnostic-expected: the CLI took the guidance into the finished turn without echoing it
-                        self._unacknowledged_steers.clear()
+                        self._forget_steers()
                         self._vendor_turn_open = False
+                        if interrupted_failure is not None:
+                            raise interrupted_failure
                         break
                     guidance_deadline = None
+                    interrupted_failure = None
                 if self.external_session_id is None:
                     # Known from the first message, not only the result: a
                     # turn that dies midway can still resume its transcript.
@@ -6884,6 +6903,13 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         model_usage=self._model_usage_growth,
                     )
                     is_error = bool(getattr(message, "is_error", False))
+                    interrupted = (
+                        is_error
+                        and guidance_pending
+                        and bool(self._interrupting_steers)
+                        and getattr(message, "subtype", None)
+                        == "error_during_execution"
+                    )
                     counted = _claude_calls_usage(call_usage)
                     call_usage.clear()
                     if is_error and counted.total_tokens > detailed_usage.total_tokens:
@@ -6908,7 +6934,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     denials = getattr(message, "permission_denials", None)
                     errors = getattr(message, "errors", None)
                     deferred = getattr(message, "deferred_tool_use", None)
-                    if denials or errors or is_error:
+                    if (denials or errors or is_error) and not interrupted:
                         yield HarnessEvent(
                             type="notice",
                             vendor=HarnessKind.CLAUDE_AGENT_SDK,
@@ -6938,7 +6964,9 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                                 deferred_values, limit=MAX_TOOL_ARGUMENT_TEXT
                             ),
                         )
-                    if is_error:
+                    if interrupted:
+                        interrupted_failure = _claude_turn_failure(message)
+                    elif is_error:
                         yield HarnessEvent(
                             type="usage",
                             vendor=HarnessKind.CLAUDE_AGENT_SDK,
@@ -6951,7 +6979,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     if isinstance(raw_result, str) and raw_result.strip():
                         result_text = raw_result
                     if not guidance_pending:
-                        self._unacknowledged_steers.clear()
+                        self._forget_steers()
                         break
                     if not parts and fallback_parts:
                         parts.append("".join(fallback_parts))
@@ -7026,11 +7054,49 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         await self.client.query(text)
         self._unacknowledged_steers.append(text)
 
+    async def steer_now(self, text: str) -> None:
+        if not self.active:
+            raise HarnessStateError("Claude session has no active turn to steer")
+
+        async def message() -> AsyncIterator[dict[str, Any]]:
+            # "now" aborts the CLI's running step, which it then follows with a
+            # CLI turn on this message; the default waits for the step to end.
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": text},
+                "parent_tool_use_id": None,
+                "priority": "now",
+            }
+
+        # Recorded first: the aborted step's result can arrive before query()
+        # returns, and must be read as interrupted rather than as the turn's end.
+        self._unacknowledged_steers.append(text)
+        self._interrupting_steers.append(text)
+        try:
+            await self.client.query(message())
+        except BaseException:
+            for pending in (self._unacknowledged_steers, self._interrupting_steers):
+                if text in pending:
+                    pending.remove(text)
+            raise
+
     def _acknowledge_steers(self, replayed: str) -> None:
         # The CLI takes queued guidance together, joined with newlines.
+        taken = [text for text in self._unacknowledged_steers if text in replayed]
+        for index in reversed(range(len(self._interrupting_steers))):
+            if self._interrupting_steers[index] in replayed:
+                # A note that interrupts the turn an earlier one started leaves
+                # that one in the conversation but never echoed.
+                taken += self._interrupting_steers[: index + 1]
+                del self._interrupting_steers[: index + 1]
+                break
         self._unacknowledged_steers = [
-            text for text in self._unacknowledged_steers if text not in replayed
+            text for text in self._unacknowledged_steers if text not in taken
         ]
+
+    def _forget_steers(self) -> None:
+        self._unacknowledged_steers.clear()
+        self._interrupting_steers.clear()
 
     async def interrupt(self) -> None:
         async with self._settle_lock:
@@ -7177,7 +7243,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                 # settled it (its generator was closed or its stop failed).
                 await self._settle_open_turn()
             # Guidance steers only the turn it was sent to.
-            self._unacknowledged_steers.clear()
+            self._forget_steers()
             return await self._drain_injected_turns()
 
     async def _settle_open_turn(self) -> None:
@@ -7216,7 +7282,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     if self._unacknowledged_steers and self._cli_acknowledges:
                         # Queued guidance survives an interrupt and runs as a
                         # turn of its own next; that turn is stopped as well.
-                        self._unacknowledged_steers.clear()
+                        self._forget_steers()
                         guidance_turn = True
                         continue
                     self._vendor_turn_open = False
@@ -10612,6 +10678,8 @@ class _ActiveTurn:
     connection: HarnessConnection
     task: asyncio.Task[Any] | None = None
     work: OpenHarnessWork = field(default_factory=OpenHarnessWork)
+    # How often guidance cut a step short; a subagent wait in progress ends.
+    interruptions: int = 0
 
 
 # Activity items whose latest value the session status rail shows.
@@ -10919,8 +10987,12 @@ class HarnessRuntimeService:
         *,
         title: str = "Supervisor addendum",
         summary: str = "Nebula added the supervisor's goal change to the turn.",
+        interrupt: bool = False,
     ) -> bool:
         """Add a supervisor's goal change to the chat's running harness turn.
+
+        ``interrupt`` ends the step in progress so that the turn hears the
+        change now instead of when that step ends.
 
         Returns False when no turn of that chat is running here or the
         harness cannot take input mid-turn (Grok); the turn then reads the
@@ -10941,6 +11013,7 @@ class HarnessRuntimeService:
                     actor_id="nebula-goal-supervisor",
                     title=title,
                     summary=summary,
+                    interrupt=interrupt,
                 )
             except HarnessStateError:  # diagnostic-expected: the harness cannot be steered now; the change reaches its next turn
                 return False
@@ -18394,6 +18467,7 @@ class HarnessRuntimeService:
         actor_id: str,
         title: str = "Operator guidance",
         summary: str = "The operator added guidance to the active harness turn.",
+        interrupt: bool = False,
     ) -> HarnessTurn:
         turn = await self.store.get(HarnessTurn, turn_id)
         active = self._active.get(turn.harness_session_id)
@@ -18405,8 +18479,13 @@ class HarnessRuntimeService:
             raise HarnessConfigurationError("steering text cannot be blank")
         # The live connection is authoritative. Persisted capability reports can
         # predate steering support and must not disable an upgraded active adapter.
+        # Only what runs now is cut off, not a call the model makes on reading it.
+        running = list(self._gateway_work.get(turn.id, ())) if interrupt else []
         try:
-            await active.connection.steer(clean)
+            if interrupt:
+                await active.connection.steer_now(clean)
+            else:
+                await active.connection.steer(clean)
         except HarnessTransportError as exc:
             current = self._active.get(turn.harness_session_id)
             if current is not None and current.turn_id == turn.id:
@@ -18414,6 +18493,12 @@ class HarnessRuntimeService:
             # The turn ended while the input was on its way: report the same
             # state as a steer that arrives after the turn, not a failure.
             raise HarnessStateError("harness turn is not active") from exc
+        if interrupt:
+            # The session's gateway answers one call at a time: a command or a
+            # subagent wait left running would hold the model's next tool call.
+            active.interruptions += 1
+            for task in running:
+                task.cancel()
         if (
             self.agent_messages is not None
             and turn.chat_session_id
@@ -21398,10 +21483,16 @@ class HarnessRuntimeService:
             elif name == "subagent.wait":
                 raw_ids = arguments.get("subagent_ids")
                 active_turn_id = turn.id
+                waiting = self._active.get(session.id)
+                interruptions = waiting.interruptions if waiting is not None else 0
 
                 def still_waiting() -> bool:
                     active = self._active.get(session.id)
-                    return active is not None and active.turn_id == active_turn_id
+                    return (
+                        active is not None
+                        and active.turn_id == active_turn_id
+                        and active.interruptions == interruptions
+                    )
 
                 result = await service.wait_for(
                     parent_session_id,

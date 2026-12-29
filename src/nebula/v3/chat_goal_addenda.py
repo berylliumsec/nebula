@@ -10,7 +10,8 @@ the guidance revision it was prepared with; before each routing call Core
 compares it with the goal and delivers what changed as the result of a
 ``goal.read`` step it adds (``GoalAddenda.routing_delivery``). A running
 harness turn is steered with the same text instead; a harness that cannot be
-steered (Grok) reads the edited goal at its next turn.
+steered (Grok) reads the edited goal at its next turn. A note from Butler also
+ends the harness turn's current step, so a long command does not delay it.
 
 Delivery is built from *sources*. Each source looks at the goal, the turn and
 what the turn has already been told (``seen``), and returns an addendum with
@@ -76,6 +77,13 @@ READ_PAGE_CHARACTERS = 6_000
 PROGRESS_NOTES_CHARACTERS = 12_000
 
 ADDENDUM_HEADING = "Supervisor addendum since your last tool call"
+# Ends an addendum that cut the turn's current step short.
+STEP_INTERRUPTED = (
+    "Core interrupted your current step to deliver this. A Nebula command or "
+    "tool call that was running was told to stop and may have partly run: check "
+    "what it did before you run it again. Your subagents are still working. "
+    "Apply this guidance, then continue the goal."
+)
 
 
 def _clip(text: str, limit: int) -> str:
