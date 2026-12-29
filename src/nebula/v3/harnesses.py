@@ -6415,6 +6415,11 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         parts: list[str] = []
         fallback_parts: list[str] = []
         streamed_text = False
+        # The end of the answer text already sent, which no tool use withdraws,
+        # and whether the next text starts a new paragraph after it.
+        sent_tail = ""
+        text_moved = False
+        fallback_message_id: str | None = None
         commentary_sequence = 0
         result_text: str | None = None
         tool_identities: dict[str, tuple[str | None, str, Any, str | None]] = {}
@@ -6459,6 +6464,15 @@ class ClaudeAgentSdkConnection(HarnessConnection):
             return _claude_combined_usage(earlier_usage, running).model_copy(
                 update={"cost_usd": earlier_usage.cost_usd}
             )
+
+        def answer_separator(text: str) -> str:
+            """The break owed before ``text``, which is about to be sent."""
+
+            nonlocal sent_tail, text_moved
+            separator = _claude_paragraph_break(sent_tail, text) if text_moved else ""
+            text_moved = False
+            sent_tail = (sent_tail + separator + text)[-2:]
+            return separator
 
         def close_narration() -> list[HarnessEvent]:
             nonlocal commentary_sequence
@@ -6522,6 +6536,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             call_usage, stream_message_ids.get(None), event["usage"]
                         )
                     if event_type == "message_start":
+                        text_moved = text_moved or parent is None
                         stream_messages += 1
                         started = event.get("message")
                         stream_message_ids[parent] = str(
@@ -6543,6 +6558,10 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         if not isinstance(block, dict):
                             continue
                         block_type = str(block.get("type") or "")
+                        # Adjacent text blocks of one message can split a
+                        # sentence (citations), so only other blocks end one.
+                        if parent is None and block_type != "text":
+                            text_moved = True
                         item_id = str(block.get("id") or default_id)
                         stream_blocks[block_key] = {
                             "id": item_id,
@@ -6625,12 +6644,13 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             # A subagent's text is its own work, not this answer.
                             if text and parent is None:
                                 streamed_text = True
-                                parts.append(text)
+                                separator = answer_separator(text)
+                                parts.append(separator + text if parts else text)
                                 yield HarnessEvent(
                                     type="message_delta",
                                     vendor=HarnessKind.CLAUDE_AGENT_SDK,
                                     item_id=item_id,
-                                    delta=text,
+                                    delta=separator + text,
                                 )
                         elif delta_type in {"thinking_delta", "signature_delta"}:
                             if not block.get("reasoning"):
@@ -6818,6 +6838,18 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         ):
                             text = str(getattr(block, "text", ""))
                             if text and parent is None:
+                                message_id = getattr(message, "message_id", None)
+                                if fallback_parts and (
+                                    message_id is None
+                                    or message_id != fallback_message_id
+                                ):
+                                    text = (
+                                        _claude_paragraph_break(
+                                            fallback_parts[-1], text
+                                        )
+                                        + text
+                                    )
+                                fallback_message_id = message_id
                                 fallback_parts.append(text)
                         elif block_name == "ThinkingBlock":
                             raw_thinking = getattr(block, "thinking", "")
@@ -7060,14 +7092,16 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         break
                     if not parts and fallback_parts:
                         parts.append("".join(fallback_parts))
+                        text_moved = True
                         yield HarnessEvent(
                             type="message_delta",
                             vendor=HarnessKind.CLAUDE_AGENT_SDK,
-                            delta=parts[-1],
+                            delta=answer_separator(parts[-1]) + parts[-1],
                         )
                     answer = result_text or "".join(parts)
                     if answer:
                         answers.append(answer)
+                        sent_tail = "\n\n"
                         yield HarnessEvent(
                             type="message_delta",
                             vendor=HarnessKind.CLAUDE_AGENT_SDK,
@@ -7095,10 +7129,11 @@ class ClaudeAgentSdkConnection(HarnessConnection):
             if not parts and fallback_parts:
                 fallback = "".join(fallback_parts)
                 parts.append(fallback)
+                text_moved = True
                 yield HarnessEvent(
                     type="message_delta",
                     vendor=HarnessKind.CLAUDE_AGENT_SDK,
-                    delta=fallback,
+                    delta=answer_separator(fallback) + fallback,
                 )
             yield HarnessEvent(
                 type="usage",
@@ -7532,6 +7567,14 @@ def _claude_task_event(message: Any, class_name: str) -> HarnessEvent:
             limit=MAX_TOOL_RESULT_TEXT,
         ),
     )
+
+
+def _claude_paragraph_break(before: str, after: str) -> str:
+    """The blank line between two answer texts, unless one already has it."""
+
+    if not before or before.endswith("\n\n") or after.startswith("\n\n"):
+        return ""
+    return "\n\n"
 
 
 def _claude_commentary_events(text: str, sequence: int) -> list[HarnessEvent]:
