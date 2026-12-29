@@ -2,10 +2,10 @@
   "notes": "Nebula desktop update",
   "platforms": {
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRWTVLd1o4bWFYVERIUW9abzJOT0J0RS90QW1kaFQ2dmtoUEFEMzZsWlhOOENpbC9HT2NMcUFoa0Z0TVZCaVN6eVFXeVJSa1BxeFNNWnFqbHFtdjgzdWl3T3JsMzExMUFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDY3OTE3CWZpbGU6TmVidWxhXzMuMC45MF9hbWQ2NC5BcHBJbWFnZQpWT2I4ODNkSWNXQkNNNzRiK0xjTDhkclVFRit6OGJ6U0hXR0dkdEltd1BFZGpIZWlqbjFkUWVvSUlRTCt5ZDNFaktlRjFvd0c2b1JBeVJScWY0SVJEZz09Cg==",
-      "url": "https://github.com/berylliumsec/nebula/releases/download/nebula-v3.0.90/Nebula-3.0.90-linux-x86_64.AppImage"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRWTVLd1o4bWFYVEpycVNTRW9JM2M1NTJ5L2MwMXRRRnUrdFljaDIxVmRxNHlrNDF2SVY4ZlQzeUlkekJhSVZHZkhEcUVGQUpvMTJsTVhnWWtqSVZMRnh6VGZyUEdjaGc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTU0MzE0CWZpbGU6TmVidWxhXzMuMC45MV9hbWQ2NC5BcHBJbWFnZQpXbzdFemRkajNQUXBLNldpZlF6NlJsYnc2VTl4RXEwdGswbnA0Ykl1Zk5hQVlCOCsrZWs2cUl0dlY3NlRMZlFoUnNxbUxYTUlCeFUrTC9kcVpHbkZCZz09Cg==",
+      "url": "https://github.com/berylliumsec/nebula/releases/download/nebula-v3.0.91/Nebula-3.0.91-linux-x86_64.AppImage"
     }
   },
-  "pub_date": "2026-12-28T14:51:33Z",
-  "version": "3.0.90"
+  "pub_date": "2026-12-29T14:55:52Z",
+  "version": "3.0.91"
 }
