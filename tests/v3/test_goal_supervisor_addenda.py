@@ -73,6 +73,27 @@ from nebula.v3.tool_results import model_result_bytes
 from tests.v3.test_chat import FakeProvider, _admitted_stream
 
 
+# Room for every step: a full context folds delivered steps away.
+WIDE_MODEL = {
+    "model_descriptors": [
+        {
+            "id": "model",
+            "context_window": 100_000,
+            "route_limits_verified": True,
+            "route_limits": [
+                {
+                    "provider_name": "wide",
+                    "context_window": 100_000,
+                    "max_input_tokens": 90_000,
+                    "max_output_tokens": 2_000,
+                    "supported_parameters": ["tools", "tool_choice"],
+                }
+            ],
+        }
+    ]
+}
+
+
 async def _setup(tmp_path, *, backend: ChatBackend = ChatBackend.PROVIDER):
     store = NebulaStore(tmp_path / "goals.db")
     await store.create(Engagement(id="project", name="Project"))
@@ -455,26 +476,7 @@ async def test_running_provider_turn_hears_a_note_once_before_its_next_step(
                 "capability_verifications": {
                     "model": {"model": "model", "status": "verified"}
                 },
-                # Room for every step: a full context folds delivered steps away.
-                "metadata": {
-                    **profile.metadata,
-                    "model_descriptors": [
-                        {
-                            "id": "model",
-                            "context_window": 100_000,
-                            "route_limits_verified": True,
-                            "route_limits": [
-                                {
-                                    "provider_name": "wide",
-                                    "context_window": 100_000,
-                                    "max_input_tokens": 90_000,
-                                    "max_output_tokens": 2_000,
-                                    "supported_parameters": ["tools", "tool_choice"],
-                                }
-                            ],
-                        }
-                    ],
-                },
+                "metadata": {**profile.metadata, **WIDE_MODEL},
             },
         )
         provider = SupervisedProvider("provider", local=True)
@@ -517,6 +519,138 @@ async def test_running_provider_turn_hears_a_note_once_before_its_next_step(
 
     await scenario()
     await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("step", ["model", "tool", "parallel"])
+async def test_a_butler_note_interrupts_a_provider_turns_step(
+    tmp_path, monkeypatch, step
+):
+    store = await _setup(tmp_path)
+    (tmp_path / "workspace").mkdir()
+    started, stopped = asyncio.Event(), []
+
+    async def hang(what: str) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            stopped.append(what)
+
+    def two_calls() -> ModelResponse:
+        return ModelResponse(
+            provider_id="provider",
+            model="model",
+            tool_calls=[
+                {
+                    "id": f"list-{index}",
+                    "name": "credentials.list",
+                    "arguments": {},
+                }
+                for index in range(2)
+            ],
+            finish_reason="tool_calls",
+        )
+
+    class Provider(FakeProvider):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.metadata.get("operation"):
+                return await super().complete(request)
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                if step != "model":
+                    return two_calls()
+                await hang("model")
+            return ModelResponse(
+                provider_id="provider",
+                model="model",
+                text="On host two now.",
+                finish_reason="stop",
+            )
+
+    profile = await store.get(ProviderProfile, "provider")
+    await store.update(
+        ProviderProfile,
+        profile.id,
+        {
+            "capabilities": {
+                **profile.capabilities.model_dump(mode="python"),
+                "tool_calling": True,
+            },
+            "capability_verifications": {
+                "model": {"model": "model", "status": "verified"}
+            },
+            "metadata": {**profile.metadata, **WIDE_MODEL},
+        },
+    )
+    provider = Provider("provider", local=True)
+    provider.config.default_model = "model"
+    provider.config.model_allowlist = ["model"]
+    provider.config.capabilities.tools = True
+    provider.config.capabilities.strict_tools = True
+    monkeypatch.setattr(chat_module, "provider_from_profile", lambda _: provider)
+    chat = ChatService(store, workspace_resolver=lambda _: tmp_path / "workspace")
+    goals = ChatGoalService(store, interrupt_provider_step=chat.interrupt_goal_step)
+    running = await _running(goals)
+    prepared = await chat.prepare_async(
+        ChatCompletionRequest(
+            provider_id="provider",
+            engagement_id="project",
+            session_id="session",
+            goal_id=running.id,
+            messages=[{"role": "user", "content": "Keep auditing"}],
+            include_knowledge=False,
+            stream=True,
+        )
+    )
+
+    async def slow_tool(*_args, **_kwargs):
+        await hang("tool")
+
+    monkeypatch.setattr(chat, "_invoke_tool_broker", slow_tool)
+    monkeypatch.setattr(
+        chat,
+        "_parallel_safe_wave",
+        lambda batch, *_: list(batch) if step == "parallel" else [],
+    )
+    chat._active_provider_turns[prepared.turn.id] = chat_module._ActiveProviderTurn()
+
+    async def consume() -> None:
+        async for _ in _admitted_stream(chat, prepared):
+            pass
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), 20)
+    # The operator's own note waits for the step to end.
+    await goals.add_note("session", GoalNoteCreate(text="Mine."))
+    await asyncio.sleep(0.05)
+    assert not stopped
+    result = await goals.add_note(
+        "session", GoalNoteCreate(text="Use host two.", author="butler")
+    )
+    assert result.delivery == "next_step"
+    await asyncio.wait_for(consumer, 20)
+
+    assert stopped == {"model": ["model"], "tool": ["tool"]}.get(step, ["tool"] * 2)
+    # The same turn went on, and its next request carried both notes.
+    routed = [item for item in provider.requests if not item.metadata.get("operation")]
+    assert len(routed) == 2
+    sent = json.dumps(routed[1].model_dump(mode="json"))
+    assert "Use host two." in sent and "Mine." in sent
+    turn = await store.get(ChatTurn, prepared.turn.id)
+    assert turn.status == ChatTurnStatus.COMPLETE
+    assert (await goals.get("session")).status == ChatGoalStatus.RUNNING
+    cut = [
+        entry
+        for entry in await chat.turn_ledger.history(turn)
+        if entry["name"] == "credentials.list"
+    ]
+    # One at a time, the call queued behind the interrupted one never ran.
+    assert len(cut) == {"model": 0, "tool": 1}.get(step, 2)
+    for entry in cut:
+        assert entry["status"] == "failed"
+        assert "supervisor note interrupted" in entry["provider_result"]
+    assert not chat._step_interrupts and not chat._step_tasks
+    await chat.shutdown()
 
 
 async def test_running_harness_turn_is_steered_and_grok_falls_back(tmp_path):

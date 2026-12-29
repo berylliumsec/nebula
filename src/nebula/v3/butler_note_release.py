@@ -801,8 +801,8 @@ class ButlerNoteRelease:
                         "a rule every later turn must follow. A note that stops "
                         "or gates work (stop, halt, wait for the operator, make "
                         "no tool calls) is refused without a "
-                        "release_condition. The note interrupts the step a Claude or "
-                        "Codex goal is running, including its command, so put "
+                        "release_condition. The note interrupts the step the "
+                        "goal is running, including its command, so put "
                         "related guidance in one note. restart_turn cancels and "
                         "resumes the goal's whole turn; a note does not need it."
                     ),

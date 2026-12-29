@@ -3361,6 +3361,11 @@ class CodexAppServerConnection(HarnessConnection):
         self.active_turn_id: str | None = None
         self.last_turn_id: str | None = None
         self._awaiting_goal_turn = False
+        # Guidance from steer_now() whose Codex turn is being interrupted. The
+        # running Nebula turn goes on with it in a new Codex turn.
+        self._interrupting_guidance: list[str] = []
+        # That new Codex turn is starting, so there is no turn to interrupt.
+        self._restarting_with_guidance = False
         # Native shell (unified exec) can leave background terminals running in
         # the app-server between turns, where Core cannot see them.
         self.native_shell = True
@@ -3695,6 +3700,8 @@ class CodexAppServerConnection(HarnessConnection):
     ) -> AsyncIterator[HarnessEvent]:
         declined_requests = await self._answer_requests_left_between_turns()
         self._awaiting_goal_turn = False
+        self._interrupting_guidance.clear()
+        self._restarting_with_guidance = False
         # A stopped turn's id must not stand for the turn about to start.
         self.active_turn_id = None
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -4627,6 +4634,52 @@ class CodexAppServerConnection(HarnessConnection):
                 status = str(completed.get("status") or "failed")
                 self.last_turn_id = self.active_turn_id
                 self.active_turn_id = None
+                if self._interrupting_guidance and status in {
+                    "interrupted",
+                    "cancelled",
+                    "completed",
+                }:
+                    # steer_now() ended this Codex turn, or it ended just before
+                    # the interrupt: the Nebula turn goes on with the guidance.
+                    said = authoritative_message or "".join(message_parts)
+                    if said:
+                        earlier_messages.append(said)
+                    self._restarting_with_guidance = True
+                    try:
+                        guidance = "\n\n".join(self._interrupting_guidance)
+                        self._interrupting_guidance.clear()
+                        result = await self._await_turn_start(
+                            {
+                                **turn_params,
+                                "input": [{"type": "text", "text": guidance}],
+                            }
+                        )
+                        self._turn_start = None
+                        turn = result.get("turn") if isinstance(result, dict) else None
+                        if not isinstance(turn, dict) or not isinstance(
+                            turn.get("id"), str
+                        ):
+                            raise HarnessTransportError(
+                                "Codex turn/start omitted the turn id"
+                            )
+                        self.active_turn_id = turn["id"]
+                    finally:
+                        self._restarting_with_guidance = False
+                    if self._interrupting_guidance:
+                        # More guidance came while the turn was starting.
+                        await self._interrupt_turn(turn["id"])
+                    message_parts = []
+                    authoritative_message = None
+                    final_phase = False
+                    worked_after_message = False
+                    plan_texts = {}
+                    streamed_item_id = None
+                    yield HarnessEvent(
+                        type="started",
+                        external_session_id=self.external_session_id,
+                        external_turn_id=self.active_turn_id,
+                    )
+                    continue
                 if status in {"interrupted", "cancelled"}:
                     # Keep what this run already answered, including earlier
                     # goal turns, so Core can save it with the stopped turn.
@@ -4840,7 +4893,31 @@ class CodexAppServerConnection(HarnessConnection):
                 "Codex finished the turn before the input arrived"
             ) from exc
 
+    async def steer_now(self, text: str) -> None:
+        turn_id = self.active_turn_id
+        if turn_id is None and not self._restarting_with_guidance:
+            raise HarnessStateError("Codex session has no active turn to steer")
+        # Recorded first: turn/completed can arrive before the interrupt's reply.
+        self._interrupting_guidance.append(text)
+        if turn_id is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._interrupt_turn(turn_id), timeout=CODEX_STEER_TIMEOUT_SECONDS
+            )
+        except BaseException as exc:
+            if text in self._interrupting_guidance:
+                self._interrupting_guidance.remove(text)
+            if isinstance(exc, TimeoutError):
+                raise HarnessTransportError(
+                    "Codex did not acknowledge the interrupt within "
+                    f"{CODEX_STEER_TIMEOUT_SECONDS:g} s"
+                ) from exc
+            raise
+
     async def interrupt(self) -> None:
+        # Stop ends the Nebula turn, so nothing goes on with the guidance.
+        self._interrupting_guidance.clear()
         starting = self._turn_start
         if starting is not None:
             try:
@@ -8517,6 +8594,15 @@ async def _run_harness_command(
     yield HarnessEvent(type="completed", vendor=vendor, message=reply)
 
 
+def _acp_prompt_ended(request: asyncio.Task[Any]) -> bool:
+    """Whether a finished ACP prompt was answered, and not with a refusal."""
+
+    if request.cancelled() or request.exception() is not None:
+        return False
+    result = request.result()
+    return not (isinstance(result, dict) and result.get("stopReason") == "refusal")
+
+
 class GrokAcpConnection(HarnessConnection):
     adapter_version = ADAPTER_CONTRACT_VERSION + "/grok-acp-v1"
 
@@ -8551,6 +8637,9 @@ class GrokAcpConnection(HarnessConnection):
         self._prompt: asyncio.Task[Any] | None = None
         # The prompt whose turn Nebula stopped; its consumer is gone.
         self._stopped_prompt: asyncio.Task[Any] | None = None
+        # Guidance from steer_now() whose prompt is being cancelled. The running
+        # Nebula turn goes on with it as Grok's next prompt.
+        self._interrupting_guidance: list[str] = []
         # session/request_permission ids that still need exactly one answer.
         self._open_permissions: set[str | int] = set()
         # Cumulative ACP session cost already reported; None when unknown (a
@@ -8685,6 +8774,7 @@ class GrokAcpConnection(HarnessConnection):
             )
         # A rejected mode raised above with nothing in flight; only now does the
         # ``finally`` below own clearing ``active``.
+        self._interrupting_guidance.clear()
         self.active = True
         # diagnostic-expected: this task is awaited by this turn, or by the next turn's boundary, or cancelled by close().
         request = asyncio.create_task(
@@ -8722,7 +8812,31 @@ class GrokAcpConnection(HarnessConnection):
             while True:
                 if request.done():
                     if self.rpc.events.empty():
-                        break
+                        if not self._interrupting_guidance or not _acp_prompt_ended(
+                            request
+                        ):
+                            break
+                        # steer_now() cancelled this prompt, or it ended just
+                        # before: the Nebula turn goes on with the guidance.
+                        guidance = "\n\n".join(self._interrupting_guidance)
+                        self._interrupting_guidance.clear()
+                        if sends_instructions:
+                            # A cancelled prompt does not prove they were kept.
+                            guidance = f"{self.developer_instructions}\n\n{guidance}"
+                        if pending_messages:
+                            pending_messages[-1].parts.append("\n\n")
+                        # diagnostic-expected: owned like the turn's first prompt.
+                        request = asyncio.create_task(
+                            self.rpc.request(
+                                "session/prompt",
+                                {
+                                    "sessionId": self.external_session_id,
+                                    "prompt": [{"type": "text", "text": guidance}],
+                                },
+                            )
+                        )
+                        self._prompt = request
+                        continue
                     raw = self.rpc.events.get_nowait()
                 else:
                     # Completion and the last queued update can become ready together.
@@ -9193,7 +9307,28 @@ class GrokAcpConnection(HarnessConnection):
         del text
         raise HarnessStateError("Grok ACP does not advertise turn steering")
 
+    async def steer_now(self, text: str) -> None:
+        # ACP cannot add input to a running prompt, but it can cancel the prompt
+        # and send another in the same session.
+        prompt = self._prompt
+        if not self.active or prompt is None or self._turn_stopped():
+            raise HarnessStateError("Grok session has no active turn to steer")
+        self._interrupting_guidance.append(text)
+        try:
+            for request_id in list(self._open_permissions):
+                await self._answer_permission_cancelled(request_id)
+            if not prompt.done():
+                await self.rpc.notify(
+                    "session/cancel", {"sessionId": self.external_session_id}
+                )
+        except BaseException:
+            if text in self._interrupting_guidance:
+                self._interrupting_guidance.remove(text)
+            raise
+
     async def interrupt(self) -> None:
+        # Stop ends the Nebula turn, so nothing goes on with the guidance.
+        self._interrupting_guidance.clear()
         # ACP: a client cancelling a turn MUST answer every pending permission
         # request with the cancelled outcome.
         for request_id in list(self._open_permissions):

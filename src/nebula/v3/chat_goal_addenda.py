@@ -11,7 +11,9 @@ compares it with the goal and delivers what changed as the result of a
 ``goal.read`` step it adds (``GoalAddenda.routing_delivery``). A running
 harness turn is steered with the same text instead; a harness that cannot be
 steered (Grok) reads the edited goal at its next turn. A note from Butler also
-ends the harness turn's current step, so a long command does not delay it.
+ends the running turn's current step, on every runtime, so that a long command
+or model request does not delay it (``HarnessConnection.steer_now``,
+``ChatService.interrupt_goal_step``).
 
 Delivery is built from *sources*. Each source looks at the goal, the turn and
 what the turn has already been told (``seen``), and returns an addendum with

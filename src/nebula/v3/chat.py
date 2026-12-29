@@ -4159,6 +4159,46 @@ _AUTOMATIC_RESUME_PROMISES = (
 )
 
 
+class StepInterrupted(ChatError):
+    """A supervisor note ended the goal turn's current step; the turn goes on."""
+
+
+SUPERVISOR_NOTE_WAIT_NOTE = (
+    "Core ended this wait so that you hear new supervisor guidance now. The "
+    "subagents keep working; wait for them again after applying the guidance."
+)
+
+
+def _interrupted_step_result(
+    spec: ToolSpec, arguments: dict[str, Any], exc: StepInterrupted, call_id: str
+) -> dict[str, Any]:
+    """The tool-history fields of a call a supervisor note ended."""
+
+    unstarted = bool(getattr(exc, "_nebula_before_execution", False))
+    failure = tool_failure(
+        spec,
+        arguments,
+        exc,
+        phase="before_execution" if unstarted else "after_execution",
+        call_id=call_id,
+    )
+    failure["problem"] = (
+        "A supervisor note interrupted this call before it started."
+        if unstarted
+        else "A supervisor note interrupted this call. It was told to stop and may "
+        "have partly run."
+    )
+    failure["next_action"] = (
+        "Read the supervisor guidance that follows and apply it."
+        + ("" if unstarted else " Check what this call did before you run it again.")
+    )
+    return {
+        "status": "failed",
+        "provider_result": serialize_model_result(failure),
+        "result_summary": failure["problem"],
+    }
+
+
 class ChatService:
     """Resolve profiles, isolate retrieval, and persist completed exchanges."""
 
@@ -4236,6 +4276,10 @@ class ChatService:
             self.provider_scheduler.config.global_tool_limit
         )
         self._active_provider_turns: dict[str, _ActiveProviderTurn] = {}
+        # Goal turns whose current step a supervisor note interrupts, until the
+        # note is delivered, and the interruptible work each turn is running.
+        self._step_interrupts: set[str] = set()
+        self._step_tasks: dict[str, set[asyncio.Future[Any]]] = {}
         # One resume at a time per turn: an approval decision, the open chat's
         # own resume request and the recovery pass can all ask for it.
         self._turn_resume_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -5285,8 +5329,77 @@ class ChatService:
             and wake.get("tool_call_id") == entry.get("tool_call_id")
         )
 
-    async def end_subagent_wait_for_follow_up(self, turn: ChatTurn) -> bool:
+    async def interrupt_goal_step(self, goal: ChatGoal) -> bool:
+        """End what the goal's running provider turn is doing, for new guidance.
+
+        A model request, a command or other tool that holds capacity, and a
+        subagent wait end now, and the turn routes again with the guidance
+        (``GoalAddenda``). Core's own quick tools finish first. A turn waiting
+        for an approval or for a background command's results keeps waiting,
+        and one writing its final answer ends as usual. Returns whether
+        anything was interrupted here.
+        """
+
+        interrupted = False
+        for turn in await self.store.find_entities(
+            ChatTurn,
+            {"status": ChatTurnStatus.WAITING_CALLBACK.value},
+            session_id=goal.session_id,
+        ):
+            if turn.goal_id == goal.id:
+                interrupted |= await self.end_subagent_wait_for_follow_up(
+                    turn, supervisor_note=True
+                )
+        for turn_id in tuple(self._active_provider_turns):
+            if not self.has_active_provider_turn(turn_id):
+                continue
+            turn = await self.store.get(ChatTurn, turn_id)
+            # An approved command runs while its turn still reads as waiting.
+            if turn.goal_id == goal.id and turn.status in {
+                ChatTurnStatus.ROUTING,
+                ChatTurnStatus.WAITING_APPROVAL,
+            }:
+                self._step_interrupts.add(turn.id)
+                for task in tuple(self._step_tasks.get(turn.id, ())):
+                    task.cancel()
+                interrupted = True
+        return interrupted
+
+    async def _interruptible(self, turn: ChatTurn, work: Awaitable[Any]) -> Any:
+        """Await ``work``; raise ``StepInterrupted`` if a note ends it first."""
+
+        if turn.goal_id is None:
+            return await work
+        # diagnostic-expected: this owned task is joined below.
+        task = asyncio.ensure_future(work)
+        tasks = self._step_tasks.setdefault(turn.id, set())
+        tasks.add(task)
+        if turn.id in self._step_interrupts:
+            # The note came just before this step.
+            task.cancel()
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            # diagnostic-expected: Stop or shutdown ends the step with its turn.
+            task.cancel()
+            await asyncio.wait({task})
+            if not task.cancelled():
+                task.exception()
+            raise
+        finally:
+            tasks.discard(task)
+            if not tasks:
+                self._step_tasks.pop(turn.id, None)
+        if task.cancelled() and turn.id in self._step_interrupts:
+            raise StepInterrupted("a supervisor note interrupted this step")
+        return task.result()
+
+    async def end_subagent_wait_for_follow_up(
+        self, turn: ChatTurn, *, supervisor_note: bool = False
+    ) -> bool:
         """End a provider turn's parked subagent wait so a follow-up can follow.
+
+        ``supervisor_note`` ends it for guidance the turn hears next instead.
 
         A follow-up queued for the conversation is dispatched only once its
         latest response ends, and a subagent wait can last as long as the
@@ -5326,6 +5439,7 @@ class ChatService:
                                 "step": entry.get("step"),
                                 "tool_call_id": entry.get("tool_call_id"),
                                 "woken_at": utc_now().isoformat(),
+                                "supervisor_note": supervisor_note,
                             },
                         }
                     },
@@ -6601,6 +6715,7 @@ class ChatService:
         claim_id = prepared.execution_claim_id
         if turn is None or claim_id is None:
             return
+        self._step_interrupts.discard(turn.id)
         # The goal's subagents and compaction keep charging usage to it while
         # the turn settles. A release that loses to such a write reads the
         # turn and goal again and releases on their newest revisions, so the
@@ -12512,6 +12627,10 @@ class ChatService:
                 turn.status != ChatTurnStatus.FINALIZING
                 and (await self._accepted_goal_completion(turn)) is None
             ):
+                if turn.id in self._step_interrupts:
+                    # Calls queued before a supervisor note never ran; the model
+                    # chooses again once it has read the note.
+                    batched_calls = []
                 session = await self.store.get(ChatSession, turn.session_id)
                 if await self.plans.required(turn, session):
                     plan = await self.plans.ensure(turn, session)
@@ -12630,6 +12749,8 @@ class ChatService:
                     # What the goal's supervisor changed since the turn was
                     # prepared or last told, as a goal.read result. The step
                     # records what it delivered, so it arrives once.
+                    # A note that lands from here on interrupts the next request.
+                    self._step_interrupts.discard(turn.id)
                     addendum = await self.goal_addenda.routing_delivery(
                         turn, available_names
                     )
@@ -12751,7 +12872,14 @@ class ChatService:
                         prepared.estimate_calibration,
                     )
                     requested_at = utc_now()
-                    response = await self._complete_routing_step(prepared, routing)
+                    try:
+                        response = await self._interruptible(
+                            turn, self._complete_routing_step(prepared, routing)
+                        )
+                    except StepInterrupted:
+                        # diagnostic-expected: route again with the note that ended this request.
+                        turn = await self._assert_execution_owner(prepared)
+                        continue
                     responded_at = utc_now()
                     prepared.seen_tool_calls = (prepared.seen_tool_calls or set()) | {
                         result.call_id for result in routing.tool_results
@@ -13205,9 +13333,13 @@ class ChatService:
                             async with aclosing(
                                 self._admit_tool_step(admission, turn, entry, spec)
                             ) as admitted:
-                                async for admission_event in admitted:
+                                while (
+                                    admission_event := await self._before_execution(
+                                        turn, anext(admitted, None)
+                                    )
+                                ) is not None:
                                     yield admission_event
-                        result = await self._invoke_tool_broker(
+                        execution = self._invoke_tool_broker(
                             components.broker,
                             invocation,
                             components.scope,
@@ -13217,6 +13349,11 @@ class ChatService:
                             frozen_profiles=prepared.tool_source_profiles,
                             spec=spec,
                             admission=admission,
+                        )
+                        result = await (
+                            self._interruptible(turn, execution)
+                            if spec.uses_execution_capacity
+                            else execution
                         )
                     finally:
                         if admission is not None:
@@ -13302,6 +13439,12 @@ class ChatService:
                             "provider_result": provider_result,
                             "result_summary": failure["problem"],
                         }
+                    )
+                except StepInterrupted as exc:  # diagnostic-expected: a supervisor note ended this call; the model reads that as its result
+                    entry.update(
+                        _interrupted_step_result(
+                            spec, call.arguments, exc, durable_call_id
+                        )
                     )
                 except Exception as exc:
                     record_caught_exception(
@@ -15891,6 +16034,16 @@ class ChatService:
             host_slot=host_slot,
         )
 
+    async def _before_execution(self, turn: ChatTurn, wait: Awaitable[Any]) -> Any:
+        """Await a capacity wait; an interruption there ran nothing."""
+
+        try:
+            return await self._interruptible(turn, wait)
+        except StepInterrupted as exc:
+            # diagnostic-expected: the tool step records it as not started.
+            setattr(exc, "_nebula_before_execution", True)
+            raise
+
     async def _admit_tool_step(
         self,
         admission: ToolCapacityAdmission,
@@ -16139,7 +16292,7 @@ class ChatService:
             )
 
         async def execute(invocation: ToolInvocation, spec: ToolSpec) -> Any:
-            return await self._invoke_tool_broker(
+            execution = self._invoke_tool_broker(
                 components.broker,
                 invocation,
                 components.scope,
@@ -16148,13 +16301,22 @@ class ChatService:
                 frozen_profiles=prepared.tool_source_profiles,
                 spec=spec,
             )
+            if not spec.uses_execution_capacity:
+                return await execution
+            return await self._interruptible(turn, execution)
 
         results = await asyncio.gather(
             *(execute(invocation, spec) for _, spec, _, invocation in work),
             return_exceptions=True,
         )
         for (call, spec, entry, invocation), result in zip(work, results, strict=True):
-            if isinstance(result, BaseException):
+            if isinstance(result, StepInterrupted):
+                entry.update(
+                    _interrupted_step_result(
+                        spec, call.arguments, result, str(entry["tool_call_id"])
+                    )
+                )
+            elif isinstance(result, BaseException):
                 failure = tool_failure(
                     spec,
                     call.arguments,
@@ -17256,14 +17418,28 @@ class ChatService:
             requested_by="chat-assistant",
         )
         try:
-            result = await self._invoke_tool_broker(
-                components.broker,
-                invocation,
-                components.scope,
-                approval=approval,
-                specs=components.specs if prepared.tool_manifest is not None else None,
-                frozen_profiles=prepared.tool_source_profiles,
-                spec=components.specs.get(invocation.tool_name),
+            result = await self._interruptible(
+                turn,
+                self._invoke_tool_broker(
+                    components.broker,
+                    invocation,
+                    components.scope,
+                    approval=approval,
+                    specs=components.specs
+                    if prepared.tool_manifest is not None
+                    else None,
+                    frozen_profiles=prepared.tool_source_profiles,
+                    spec=components.specs.get(invocation.tool_name),
+                ),
+            )
+        except StepInterrupted as exc:  # diagnostic-expected: a supervisor note ended this call; the model reads that as its result
+            entry.update(
+                _interrupted_step_result(
+                    components.specs[invocation.tool_name],
+                    invocation.arguments,
+                    exc,
+                    str(entry["tool_call_id"]),
+                )
             )
         except PolicyDenied as exc:
             record_caught_exception(
@@ -17816,7 +17992,12 @@ class ChatService:
                 "note"
             ]
             summary += "; wait ended after no progress"
-        if follow_up_due:
+        if follow_up_due and turn.request_snapshot[TURN_FOLLOW_UP_WAKE].get(
+            "supervisor_note"
+        ):
+            output["wait_ended_by_core"] = SUPERVISOR_NOTE_WAIT_NOTE
+            summary += "; wait ended for a supervisor note"
+        elif follow_up_due:
             output["follow_up_waiting"] = FOLLOW_UP_WAITING_NOTE
             summary += "; wait ended for a queued follow-up"
         entry.update(

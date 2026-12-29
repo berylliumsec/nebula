@@ -12733,6 +12733,7 @@ def create_execution_kernel(
             schedule_provider_goal=provider_chat.schedule_goal_dispatch,
             skill_snapshot_resolver=resolve_goal_skill_snapshots,
             harness_runtime=harness_runtime,
+            interrupt_provider_step=provider_chat.interrupt_goal_step,
         ),
         prefix=API_PREFIX,
         dependencies=[Depends(require_auth)],

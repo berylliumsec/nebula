@@ -512,10 +512,16 @@ def active_time_changes(goal: ChatGoal, *, working: bool, now: datetime) -> dict
 
 class ChatGoalService:
     def __init__(
-        self, store: NebulaStore, harness_runtime: HarnessRuntimeService | None = None
+        self,
+        store: NebulaStore,
+        harness_runtime: HarnessRuntimeService | None = None,
+        *,
+        interrupt_provider_step: Callable[[ChatGoal], Awaitable[bool]] | None = None,
     ):
         self.store = store
         self.harness_runtime = harness_runtime
+        # ChatService.interrupt_goal_step, where a provider turn may run.
+        self.interrupt_provider_step = interrupt_provider_step
 
     async def _validate_token_budget(
         self, session: ChatSession, budget: int | None
@@ -1890,8 +1896,8 @@ class ChatGoalService:
     ) -> GoalGuidanceDelivery:
         """Bring a guidance change to the goal's running turn, if any.
 
-        ``interrupt`` ends a running harness turn's current step so that it
-        hears the change now; the turn, its goal and its subagents go on.
+        ``interrupt`` ends the running turn's current step so that it hears
+        the change now; the turn, its goal and its subagents go on.
 
         A provider turn hears it before its next routing call
         (``GoalAddenda``), from the goal's guidance revision. A running
@@ -1917,6 +1923,12 @@ class ChatGoalService:
                 else self.harness_runtime.steer_goal_addendum(session.id, text)
             )
             return "running_turn" if steered else "next_turn"
+        if (
+            interrupt
+            and self.interrupt_provider_step is not None
+            and await self.interrupt_provider_step(goal)
+        ):
+            return "next_step"
         return "next_step" if goal.execution_claim_id is not None else "next_turn"
 
     async def _revise_notes(
@@ -2607,6 +2619,7 @@ def goals_router(
     goal_dispatcher: Callable[[str, str], Awaitable[str | None]] | None = None,
     schedule_provider_goal: Callable[[ChatGoal], None] | None = None,
     harness_runtime: HarnessRuntimeService | None = None,
+    interrupt_provider_step: Callable[[ChatGoal], Awaitable[bool]] | None = None,
     skill_snapshot_resolver: (
         MaybeAsync[
             [str, list[SkillSelection], list[SkillSnapshot]], list[SkillSnapshot]
@@ -2615,7 +2628,9 @@ def goals_router(
     ) = None,
 ) -> APIRouter:
     router = APIRouter(tags=["chat"])
-    service = ChatGoalService(store, harness_runtime)
+    service = ChatGoalService(
+        store, harness_runtime, interrupt_provider_step=interrupt_provider_step
+    )
 
     @router.post(
         "/chat/goal-conversations",
