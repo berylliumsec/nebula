@@ -682,6 +682,93 @@ async def test_claude_answer_excludes_pre_tool_narration(
     (await scenario())
 
 
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_claude_live_answer_breaks_between_messages(
+    tmp_path: Path, streamed: bool
+) -> None:
+    def said(message_id: str, *texts: str) -> list[dict[str, Any]]:
+        frames = [message_start(message_id)] if streamed else []
+        for index, text in enumerate(texts):
+            if streamed:
+                frames += stream_text(text, index=index)
+            frames.append(
+                assistant([{"type": "text", "text": text}], message_id=message_id)
+            )
+        return frames
+
+    cli = ScriptedCli(
+        [
+            [
+                *said("m1", "Switch saved."),
+                *tool_round("t1"),
+                # Adjacent blocks of one message are one sentence.
+                *said("m2", "Works: the solve ", "is bound."),
+                *said("m3", "All done."),
+                result(text=None),
+            ]
+        ]
+    )
+    connection = await _connection(cli, tmp_path)
+
+    events = await _turn(connection, "switch")
+
+    answer_text = "Works: the solve is bound.\n\nAll done."
+    live = "".join(e.delta or "" for e in events if e.type == "message_delta")
+    # Text the CLI did not stream is sent only once it is known to be the answer.
+    assert live == ("Switch saved.\n\n" if streamed else "") + answer_text
+    assert events[-1].message == answer_text
+    commentary = [e.delta or "" for e in events if e.stream == "commentary"]
+    assert "".join(commentary) == "Switch saved."
+    await connection.close()
+
+
+async def test_claude_stopped_answer_keeps_breaks_between_messages(
+    tmp_path: Path,
+) -> None:
+    cli = ScriptedCli(
+        [
+            [
+                message_start("m1"),
+                *stream_text("Switch saved."),
+                *tool_round("t1"),
+                message_start("m2"),
+                *stream_text("Works: bound."),
+                WAIT,
+            ]
+        ],
+        on_interrupt=[
+            result(
+                "error_during_execution",
+                is_error=False,
+                text=None,
+                terminal_reason="aborted_streaming",
+            )
+        ],
+    )
+    chat = await Chat.create(tmp_path, lambda: cli)
+    _owner, turn = await chat.prepare("switch")
+    task = await chat.service.start_chat_turn(turn.id)
+
+    async def second_message_streamed() -> bool:
+        return any(
+            event.type == "message_delta" and "Works" in (event.delta or "")
+            for event in (await chat.service.activity_events(turn.id)).events
+        )
+
+    await _until(second_message_streamed)
+    await chat.service.cancel_turn(turn.id, reason="Operator stop")
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    saved = [
+        message.content
+        for message in await chat.store.list_entities(ChatMessage)
+        if message.metadata.get("interrupted")
+    ]
+    assert saved == ["Switch saved.\n\nWorks: bound."]
+    await chat.service.shutdown()
+
+
 @pytest.mark.parametrize("final_result", ["Final: all good.", None])
 async def test_claude_answer_excludes_subagent_text(
     tmp_path: Path, final_result: str | None
