@@ -2233,6 +2233,15 @@ class HarnessConnection(ABC):
     @abstractmethod
     async def steer(self, text: str) -> None: ...
 
+    async def steer_now(self, text: str) -> None:
+        """Add guidance and end the step in progress so the model reads it now.
+
+        The turn itself continues. An adapter whose harness cannot cut a step
+        short adds the guidance at the next step, as ``steer`` does.
+        """
+
+        await self.steer(text)
+
     @abstractmethod
     async def interrupt(self) -> None: ...
 
@@ -3352,6 +3361,11 @@ class CodexAppServerConnection(HarnessConnection):
         self.active_turn_id: str | None = None
         self.last_turn_id: str | None = None
         self._awaiting_goal_turn = False
+        # Guidance from steer_now() whose Codex turn is being interrupted. The
+        # running Nebula turn goes on with it in a new Codex turn.
+        self._interrupting_guidance: list[str] = []
+        # That new Codex turn is starting, so there is no turn to interrupt.
+        self._restarting_with_guidance = False
         # Native shell (unified exec) can leave background terminals running in
         # the app-server between turns, where Core cannot see them.
         self.native_shell = True
@@ -3686,6 +3700,8 @@ class CodexAppServerConnection(HarnessConnection):
     ) -> AsyncIterator[HarnessEvent]:
         declined_requests = await self._answer_requests_left_between_turns()
         self._awaiting_goal_turn = False
+        self._interrupting_guidance.clear()
+        self._restarting_with_guidance = False
         # A stopped turn's id must not stand for the turn about to start.
         self.active_turn_id = None
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -4618,6 +4634,52 @@ class CodexAppServerConnection(HarnessConnection):
                 status = str(completed.get("status") or "failed")
                 self.last_turn_id = self.active_turn_id
                 self.active_turn_id = None
+                if self._interrupting_guidance and status in {
+                    "interrupted",
+                    "cancelled",
+                    "completed",
+                }:
+                    # steer_now() ended this Codex turn, or it ended just before
+                    # the interrupt: the Nebula turn goes on with the guidance.
+                    said = authoritative_message or "".join(message_parts)
+                    if said:
+                        earlier_messages.append(said)
+                    self._restarting_with_guidance = True
+                    try:
+                        guidance = "\n\n".join(self._interrupting_guidance)
+                        self._interrupting_guidance.clear()
+                        result = await self._await_turn_start(
+                            {
+                                **turn_params,
+                                "input": [{"type": "text", "text": guidance}],
+                            }
+                        )
+                        self._turn_start = None
+                        turn = result.get("turn") if isinstance(result, dict) else None
+                        if not isinstance(turn, dict) or not isinstance(
+                            turn.get("id"), str
+                        ):
+                            raise HarnessTransportError(
+                                "Codex turn/start omitted the turn id"
+                            )
+                        self.active_turn_id = turn["id"]
+                    finally:
+                        self._restarting_with_guidance = False
+                    if self._interrupting_guidance:
+                        # More guidance came while the turn was starting.
+                        await self._interrupt_turn(turn["id"])
+                    message_parts = []
+                    authoritative_message = None
+                    final_phase = False
+                    worked_after_message = False
+                    plan_texts = {}
+                    streamed_item_id = None
+                    yield HarnessEvent(
+                        type="started",
+                        external_session_id=self.external_session_id,
+                        external_turn_id=self.active_turn_id,
+                    )
+                    continue
                 if status in {"interrupted", "cancelled"}:
                     # Keep what this run already answered, including earlier
                     # goal turns, so Core can save it with the stopped turn.
@@ -4831,7 +4893,31 @@ class CodexAppServerConnection(HarnessConnection):
                 "Codex finished the turn before the input arrived"
             ) from exc
 
+    async def steer_now(self, text: str) -> None:
+        turn_id = self.active_turn_id
+        if turn_id is None and not self._restarting_with_guidance:
+            raise HarnessStateError("Codex session has no active turn to steer")
+        # Recorded first: turn/completed can arrive before the interrupt's reply.
+        self._interrupting_guidance.append(text)
+        if turn_id is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._interrupt_turn(turn_id), timeout=CODEX_STEER_TIMEOUT_SECONDS
+            )
+        except BaseException as exc:
+            if text in self._interrupting_guidance:
+                self._interrupting_guidance.remove(text)
+            if isinstance(exc, TimeoutError):
+                raise HarnessTransportError(
+                    "Codex did not acknowledge the interrupt within "
+                    f"{CODEX_STEER_TIMEOUT_SECONDS:g} s"
+                ) from exc
+            raise
+
     async def interrupt(self) -> None:
+        # Stop ends the Nebula turn, so nothing goes on with the guidance.
+        self._interrupting_guidance.clear()
         starting = self._turn_start
         if starting is not None:
             try:
@@ -6229,6 +6315,10 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         # arrives after the last tool call is queued and answered in a CLI turn
         # of its own once the running one's result is out.
         self._unacknowledged_steers: list[str] = []
+        # Those of them sent by steer_now(), oldest first. They end the step in
+        # progress, and the CLI then reports a turn cut off before its first
+        # output as an error.
+        self._interrupting_steers: list[str] = []
         # Whether this CLI echoes stdin messages as a turn takes them
         # (--replay-user-messages), which tells absorbed guidance from queued.
         # The echo of a prompt only comes with the turn's first message.
@@ -6355,6 +6445,9 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         turn_cost: float | None = 0.0
         session_cost: float | None = None
         guidance_deadline: float | None = None
+        # The error of a CLI turn steer_now() cut off, until the CLI takes the
+        # guidance that did it.
+        interrupted_failure: HarnessTurnFailedError | None = None
         loop = asyncio.get_running_loop()
 
         def calls_so_far() -> HarnessDetailedUsage:
@@ -6399,10 +6492,13 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                             max(0.0, guidance_deadline - loop.time()),
                         )
                     except asyncio.TimeoutError:  # diagnostic-expected: the CLI took the guidance into the finished turn without echoing it
-                        self._unacknowledged_steers.clear()
+                        self._forget_steers()
                         self._vendor_turn_open = False
+                        if interrupted_failure is not None:
+                            raise interrupted_failure
                         break
                     guidance_deadline = None
+                    interrupted_failure = None
                 if self.external_session_id is None:
                     # Known from the first message, not only the result: a
                     # turn that dies midway can still resume its transcript.
@@ -6884,6 +6980,13 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                         model_usage=self._model_usage_growth,
                     )
                     is_error = bool(getattr(message, "is_error", False))
+                    interrupted = (
+                        is_error
+                        and guidance_pending
+                        and bool(self._interrupting_steers)
+                        and getattr(message, "subtype", None)
+                        == "error_during_execution"
+                    )
                     counted = _claude_calls_usage(call_usage)
                     call_usage.clear()
                     if is_error and counted.total_tokens > detailed_usage.total_tokens:
@@ -6908,7 +7011,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     denials = getattr(message, "permission_denials", None)
                     errors = getattr(message, "errors", None)
                     deferred = getattr(message, "deferred_tool_use", None)
-                    if denials or errors or is_error:
+                    if (denials or errors or is_error) and not interrupted:
                         yield HarnessEvent(
                             type="notice",
                             vendor=HarnessKind.CLAUDE_AGENT_SDK,
@@ -6938,7 +7041,9 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                                 deferred_values, limit=MAX_TOOL_ARGUMENT_TEXT
                             ),
                         )
-                    if is_error:
+                    if interrupted:
+                        interrupted_failure = _claude_turn_failure(message)
+                    elif is_error:
                         yield HarnessEvent(
                             type="usage",
                             vendor=HarnessKind.CLAUDE_AGENT_SDK,
@@ -6951,7 +7056,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     if isinstance(raw_result, str) and raw_result.strip():
                         result_text = raw_result
                     if not guidance_pending:
-                        self._unacknowledged_steers.clear()
+                        self._forget_steers()
                         break
                     if not parts and fallback_parts:
                         parts.append("".join(fallback_parts))
@@ -7026,11 +7131,49 @@ class ClaudeAgentSdkConnection(HarnessConnection):
         await self.client.query(text)
         self._unacknowledged_steers.append(text)
 
+    async def steer_now(self, text: str) -> None:
+        if not self.active:
+            raise HarnessStateError("Claude session has no active turn to steer")
+
+        async def message() -> AsyncIterator[dict[str, Any]]:
+            # "now" aborts the CLI's running step, which it then follows with a
+            # CLI turn on this message; the default waits for the step to end.
+            yield {
+                "type": "user",
+                "message": {"role": "user", "content": text},
+                "parent_tool_use_id": None,
+                "priority": "now",
+            }
+
+        # Recorded first: the aborted step's result can arrive before query()
+        # returns, and must be read as interrupted rather than as the turn's end.
+        self._unacknowledged_steers.append(text)
+        self._interrupting_steers.append(text)
+        try:
+            await self.client.query(message())
+        except BaseException:
+            for pending in (self._unacknowledged_steers, self._interrupting_steers):
+                if text in pending:
+                    pending.remove(text)
+            raise
+
     def _acknowledge_steers(self, replayed: str) -> None:
         # The CLI takes queued guidance together, joined with newlines.
+        taken = [text for text in self._unacknowledged_steers if text in replayed]
+        for index in reversed(range(len(self._interrupting_steers))):
+            if self._interrupting_steers[index] in replayed:
+                # A note that interrupts the turn an earlier one started leaves
+                # that one in the conversation but never echoed.
+                taken += self._interrupting_steers[: index + 1]
+                del self._interrupting_steers[: index + 1]
+                break
         self._unacknowledged_steers = [
-            text for text in self._unacknowledged_steers if text not in replayed
+            text for text in self._unacknowledged_steers if text not in taken
         ]
+
+    def _forget_steers(self) -> None:
+        self._unacknowledged_steers.clear()
+        self._interrupting_steers.clear()
 
     async def interrupt(self) -> None:
         async with self._settle_lock:
@@ -7177,7 +7320,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                 # settled it (its generator was closed or its stop failed).
                 await self._settle_open_turn()
             # Guidance steers only the turn it was sent to.
-            self._unacknowledged_steers.clear()
+            self._forget_steers()
             return await self._drain_injected_turns()
 
     async def _settle_open_turn(self) -> None:
@@ -7216,7 +7359,7 @@ class ClaudeAgentSdkConnection(HarnessConnection):
                     if self._unacknowledged_steers and self._cli_acknowledges:
                         # Queued guidance survives an interrupt and runs as a
                         # turn of its own next; that turn is stopped as well.
-                        self._unacknowledged_steers.clear()
+                        self._forget_steers()
                         guidance_turn = True
                         continue
                     self._vendor_turn_open = False
@@ -8451,6 +8594,15 @@ async def _run_harness_command(
     yield HarnessEvent(type="completed", vendor=vendor, message=reply)
 
 
+def _acp_prompt_ended(request: asyncio.Task[Any]) -> bool:
+    """Whether a finished ACP prompt was answered, and not with a refusal."""
+
+    if request.cancelled() or request.exception() is not None:
+        return False
+    result = request.result()
+    return not (isinstance(result, dict) and result.get("stopReason") == "refusal")
+
+
 class GrokAcpConnection(HarnessConnection):
     adapter_version = ADAPTER_CONTRACT_VERSION + "/grok-acp-v1"
 
@@ -8485,6 +8637,9 @@ class GrokAcpConnection(HarnessConnection):
         self._prompt: asyncio.Task[Any] | None = None
         # The prompt whose turn Nebula stopped; its consumer is gone.
         self._stopped_prompt: asyncio.Task[Any] | None = None
+        # Guidance from steer_now() whose prompt is being cancelled. The running
+        # Nebula turn goes on with it as Grok's next prompt.
+        self._interrupting_guidance: list[str] = []
         # session/request_permission ids that still need exactly one answer.
         self._open_permissions: set[str | int] = set()
         # Cumulative ACP session cost already reported; None when unknown (a
@@ -8619,6 +8774,7 @@ class GrokAcpConnection(HarnessConnection):
             )
         # A rejected mode raised above with nothing in flight; only now does the
         # ``finally`` below own clearing ``active``.
+        self._interrupting_guidance.clear()
         self.active = True
         # diagnostic-expected: this task is awaited by this turn, or by the next turn's boundary, or cancelled by close().
         request = asyncio.create_task(
@@ -8656,7 +8812,31 @@ class GrokAcpConnection(HarnessConnection):
             while True:
                 if request.done():
                     if self.rpc.events.empty():
-                        break
+                        if not self._interrupting_guidance or not _acp_prompt_ended(
+                            request
+                        ):
+                            break
+                        # steer_now() cancelled this prompt, or it ended just
+                        # before: the Nebula turn goes on with the guidance.
+                        guidance = "\n\n".join(self._interrupting_guidance)
+                        self._interrupting_guidance.clear()
+                        if sends_instructions:
+                            # A cancelled prompt does not prove they were kept.
+                            guidance = f"{self.developer_instructions}\n\n{guidance}"
+                        if pending_messages:
+                            pending_messages[-1].parts.append("\n\n")
+                        # diagnostic-expected: owned like the turn's first prompt.
+                        request = asyncio.create_task(
+                            self.rpc.request(
+                                "session/prompt",
+                                {
+                                    "sessionId": self.external_session_id,
+                                    "prompt": [{"type": "text", "text": guidance}],
+                                },
+                            )
+                        )
+                        self._prompt = request
+                        continue
                     raw = self.rpc.events.get_nowait()
                 else:
                     # Completion and the last queued update can become ready together.
@@ -9127,7 +9307,28 @@ class GrokAcpConnection(HarnessConnection):
         del text
         raise HarnessStateError("Grok ACP does not advertise turn steering")
 
+    async def steer_now(self, text: str) -> None:
+        # ACP cannot add input to a running prompt, but it can cancel the prompt
+        # and send another in the same session.
+        prompt = self._prompt
+        if not self.active or prompt is None or self._turn_stopped():
+            raise HarnessStateError("Grok session has no active turn to steer")
+        self._interrupting_guidance.append(text)
+        try:
+            for request_id in list(self._open_permissions):
+                await self._answer_permission_cancelled(request_id)
+            if not prompt.done():
+                await self.rpc.notify(
+                    "session/cancel", {"sessionId": self.external_session_id}
+                )
+        except BaseException:
+            if text in self._interrupting_guidance:
+                self._interrupting_guidance.remove(text)
+            raise
+
     async def interrupt(self) -> None:
+        # Stop ends the Nebula turn, so nothing goes on with the guidance.
+        self._interrupting_guidance.clear()
         # ACP: a client cancelling a turn MUST answer every pending permission
         # request with the cancelled outcome.
         for request_id in list(self._open_permissions):
@@ -10612,6 +10813,8 @@ class _ActiveTurn:
     connection: HarnessConnection
     task: asyncio.Task[Any] | None = None
     work: OpenHarnessWork = field(default_factory=OpenHarnessWork)
+    # How often guidance cut a step short; a subagent wait in progress ends.
+    interruptions: int = 0
 
 
 # Activity items whose latest value the session status rail shows.
@@ -10919,8 +11122,12 @@ class HarnessRuntimeService:
         *,
         title: str = "Supervisor addendum",
         summary: str = "Nebula added the supervisor's goal change to the turn.",
+        interrupt: bool = False,
     ) -> bool:
         """Add a supervisor's goal change to the chat's running harness turn.
+
+        ``interrupt`` ends the step in progress so that the turn hears the
+        change now instead of when that step ends.
 
         Returns False when no turn of that chat is running here or the
         harness cannot take input mid-turn (Grok); the turn then reads the
@@ -10941,6 +11148,7 @@ class HarnessRuntimeService:
                     actor_id="nebula-goal-supervisor",
                     title=title,
                     summary=summary,
+                    interrupt=interrupt,
                 )
             except HarnessStateError:  # diagnostic-expected: the harness cannot be steered now; the change reaches its next turn
                 return False
@@ -18394,6 +18602,7 @@ class HarnessRuntimeService:
         actor_id: str,
         title: str = "Operator guidance",
         summary: str = "The operator added guidance to the active harness turn.",
+        interrupt: bool = False,
     ) -> HarnessTurn:
         turn = await self.store.get(HarnessTurn, turn_id)
         active = self._active.get(turn.harness_session_id)
@@ -18405,8 +18614,13 @@ class HarnessRuntimeService:
             raise HarnessConfigurationError("steering text cannot be blank")
         # The live connection is authoritative. Persisted capability reports can
         # predate steering support and must not disable an upgraded active adapter.
+        # Only what runs now is cut off, not a call the model makes on reading it.
+        running = list(self._gateway_work.get(turn.id, ())) if interrupt else []
         try:
-            await active.connection.steer(clean)
+            if interrupt:
+                await active.connection.steer_now(clean)
+            else:
+                await active.connection.steer(clean)
         except HarnessTransportError as exc:
             current = self._active.get(turn.harness_session_id)
             if current is not None and current.turn_id == turn.id:
@@ -18414,6 +18628,12 @@ class HarnessRuntimeService:
             # The turn ended while the input was on its way: report the same
             # state as a steer that arrives after the turn, not a failure.
             raise HarnessStateError("harness turn is not active") from exc
+        if interrupt:
+            # The session's gateway answers one call at a time: a command or a
+            # subagent wait left running would hold the model's next tool call.
+            active.interruptions += 1
+            for task in running:
+                task.cancel()
         if (
             self.agent_messages is not None
             and turn.chat_session_id
@@ -21398,10 +21618,16 @@ class HarnessRuntimeService:
             elif name == "subagent.wait":
                 raw_ids = arguments.get("subagent_ids")
                 active_turn_id = turn.id
+                waiting = self._active.get(session.id)
+                interruptions = waiting.interruptions if waiting is not None else 0
 
                 def still_waiting() -> bool:
                     active = self._active.get(session.id)
-                    return active is not None and active.turn_id == active_turn_id
+                    return (
+                        active is not None
+                        and active.turn_id == active_turn_id
+                        and active.interruptions == interruptions
+                    )
 
                 result = await service.wait_for(
                     parent_session_id,

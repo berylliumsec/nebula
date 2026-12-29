@@ -1183,7 +1183,10 @@ def _goal_view(goal: ChatGoal) -> dict[str, Any]:
     if isinstance(handoffs, list):
         view["metadata"][STAGE_HANDOFFS_KEY] = [
             {
-                **{key: item.get(key) for key in ("item_id", "stage", "at", "session_id")},
+                **{
+                    key: item.get(key)
+                    for key in ("item_id", "stage", "at", "session_id")
+                },
                 "verdict": (item.get("review") or {}).get("verdict"),
                 "unproven_reason": item.get("unproven_reason"),
             }
@@ -1398,7 +1401,11 @@ class ControlAssistantWork:
         self.token = token
         self.work_service = work_service
         self.quota_observer = quota_observer
-        self.goals = ChatGoalService(store, harness)
+        self.goals = ChatGoalService(
+            store,
+            harness,
+            interrupt_provider_step=getattr(chat, "interrupt_goal_step", None),
+        )
         self.schedules = ChatScheduleService(store)
         self.timeline = ButlerTimeline(store)
         # An execution worker's butler.action/v1 client, through which a
@@ -5351,7 +5358,7 @@ _ALL_WORK_TOOLS: tuple[tuple[str, str, dict[str, Any], bool], ...] = (
     ),
     (
         "nebula.work.add_goal_note",
-        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. A note is one-off by default and is archived once the turn that heard it completes; set standing for a rule every later turn must follow. A note that stops or gates work (stop, halt, wait for the operator, make no tool calls) needs a release_condition. delivery says when the agent hears it: next_step (a running provider turn, before its next tool call), running_turn (a steered harness turn) or next_turn.",
+        "Add a supervisor note to a listed nonterminal Core goal after explicit operator instruction, without rewriting its objective. A note is one-off by default and is archived once the turn that heard it completes; set standing for a rule every later turn must follow. A note that stops or gates work (stop, halt, wait for the operator, make no tool calls) needs a release_condition. The note interrupts the step a running goal is on, including its command, so put related guidance in one note. delivery says when the agent hears it: next_step (a running provider turn, before its next model request), running_turn (a harness turn) or next_turn.",
         ADD_GOAL_NOTE_SCHEMA,
         False,
     ),

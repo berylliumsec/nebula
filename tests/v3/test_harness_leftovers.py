@@ -60,6 +60,8 @@ from nebula.v3.harnesses import (
     ClaudeAgentSdkConnection,
     CodexAppServerAdapter,
     CodexAppServerConnection,
+    GrokAcpConnection,
+    HarnessStateError,
     HarnessAdapter,
     HarnessConnection,
     HarnessEvent,
@@ -852,6 +854,147 @@ async def test_codex_second_interrupt_of_an_ended_turn_is_not_an_error(tmp_path)
     (await asyncio.wait_for(scenario(), 20))
 
 
+class InterruptibleCodexRpc(ScriptedCodexRpc):
+    """Each turn answers part of its text and runs until it is interrupted."""
+
+    started = 0
+
+    async def request(self, method: str, params: dict[str, Any]) -> Any:
+        self.calls.append((method, params))
+        if method == "turn/start":
+            self.started += 1
+            turn = f"turn-{self.started}"
+            text = params["input"][0]["text"]
+            await self.events.put(
+                _notification(
+                    "item/agentMessage/delta",
+                    turnId=turn,
+                    itemId=f"message-{turn}",
+                    delta=f"[{text}]",
+                )
+            )
+            if "last" in text:
+                await self._end(turn, "completed")
+            return {"turn": {"id": turn, "status": "inProgress", "items": []}}
+        if method == "turn/interrupt":
+            await self._end(params["turnId"], "interrupted")
+        return {}
+
+    async def _end(self, turn: str, status: str) -> None:
+        await self.events.put(
+            _notification(
+                "turn/completed",
+                turn={"id": turn, "status": status, "error": None, "items": []},
+            )
+        )
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["goes-on", "operator-stop"])
+async def test_codex_steer_now_goes_on_in_a_new_codex_turn(stop: bool):
+    rpc = InterruptibleCodexRpc()
+    connection = CodexAppServerConnection(
+        rpc,  # type: ignore[arg-type]
+        external_session_id=THREAD,
+        permission_handler=_allow,
+    )
+    with pytest.raises(HarnessStateError):
+        await connection.steer_now("nothing runs")
+    events: list[HarnessEvent] = []
+
+    async def consume() -> None:
+        async for event in connection.run_turn("audit", model="m"):
+            events.append(event)
+
+    consumer = asyncio.ensure_future(consume())
+    await _until(lambda: connection.active_turn_id == "turn-1")
+    if stop:
+        # Stop still ends the turn when a note was interrupting it.
+        connection._interrupting_guidance.append("note")
+        await connection.interrupt()
+        await asyncio.wait_for(consumer, DEADLINE_SECONDS)
+        assert events[-1].type == "interrupted"
+        assert rpc.started == 1
+        return
+    await connection.steer_now("first note")
+    await _until(lambda: connection.active_turn_id == "turn-2")
+    await connection.steer_now("last note")
+    await asyncio.wait_for(consumer, DEADLINE_SECONDS)
+    assert events[-1].type == "completed"
+    assert events[-1].message == "[audit]\n\n[first note]\n\n[last note]"
+    starts = [params for method, params in rpc.calls if method == "turn/start"]
+    assert {params["model"] for params in starts} == {"m"}
+
+
+class InterruptibleGrokRpc:
+    """Each prompt answers part of its text and runs until it is cancelled."""
+
+    connection_state = "connected"
+    process = None
+
+    def __init__(self) -> None:
+        self.events: asyncio.Queue[Any] = asyncio.Queue()
+        self.prompts: list[str] = []
+        self.cancelled = asyncio.Event()
+
+    async def request(self, method: str, params: dict[str, Any]) -> Any:
+        assert method == "session/prompt"
+        text = params["prompt"][0]["text"]
+        self.prompts.append(text)
+        self.cancelled.clear()
+        await self.events.put(
+            {
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"[{text}]"},
+                    }
+                },
+            }
+        )
+        if "last" in text:
+            return {"stopReason": "end_turn"}
+        await self.cancelled.wait()
+        return {"stopReason": "cancelled"}
+
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        assert method == "session/cancel"
+        self.cancelled.set()
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["goes-on", "operator-stop"])
+async def test_grok_steer_now_goes_on_with_the_note_as_its_next_prompt(stop: bool):
+    rpc = InterruptibleGrokRpc()
+    connection = GrokAcpConnection(
+        rpc,  # type: ignore[arg-type]
+        external_session_id="grok",
+        permission_handler=_allow,
+    )
+    with pytest.raises(HarnessStateError):
+        await connection.steer_now("nothing runs")
+    events: list[HarnessEvent] = []
+
+    async def consume() -> None:
+        async for event in connection.run_turn("audit", model="m"):
+            events.append(event)
+
+    consumer = asyncio.ensure_future(consume())
+    await _until(lambda: rpc.prompts == ["audit"])
+    if stop:
+        connection._interrupting_guidance.append("note")
+        await connection.interrupt()
+        await asyncio.wait_for(consumer, DEADLINE_SECONDS)
+        assert events[-1].type == "interrupted"
+        assert rpc.prompts == ["audit"]
+        return
+    await connection.steer_now("first note")
+    await _until(lambda: len(rpc.prompts) == 2)
+    await connection.steer_now("last note")
+    await asyncio.wait_for(consumer, DEADLINE_SECONDS)
+    assert events[-1].type == "completed"
+    assert events[-1].message == "[audit]\n\n[first note]\n\n[last note]"
+
+
 async def test_codex_interrupt_of_a_turn_codex_already_ended_is_not_an_error():
     async def scenario() -> None:
         rpc = ScriptedCodexRpc()
@@ -1085,6 +1228,7 @@ class QueueingCli(claude_agent_sdk.Transport):
                 await self._out.put(echo)
                 echo = None
             text = str(batch[0]["message"]["content"])
+            produced = False
             for step in self.scripts.get(text, [_result("")]):
                 if (
                     echo is not None
@@ -1124,6 +1268,7 @@ class QueueingCli(claude_agent_sdk.Transport):
                         await self._out.put(self._replay([message]))
                 else:
                     await self._out.put(step)
+                    produced = True
                 if self._interrupted.is_set():
                     if echo is not None:
                         await self._out.put(echo)
@@ -1132,6 +1277,9 @@ class QueueingCli(claude_agent_sdk.Transport):
                             None,
                             "error_during_execution",
                             terminal_reason="aborted_streaming",
+                            # Claude Code 2.1.328: an error only when the turn
+                            # was cut off before any output.
+                            is_error=not produced,
                         )
                     )
                     break
@@ -1159,6 +1307,9 @@ class QueueingCli(claude_agent_sdk.Transport):
         if message.get("type") == "user":
             self.prompts.append(str(message["message"]["content"]))
             self._inbound.append(message)
+            if message.get("priority") == "now" and self._busy:
+                # The CLI aborts its running turn and takes this message next.
+                self._interrupted.set()
             self._wake.set()
 
     async def read_messages(self) -> Any:
@@ -1290,6 +1441,55 @@ async def test_claude_guidance_absorbed_at_a_tool_boundary_ends_with_that_turn(
         assert steered[-1].message == "The notes list two hosts."
         # The turn ends with its own result instead of waiting for another.
         assert elapsed < 2.0
+        assert following[-1].message == "Answer to the next question."
+        await connection.close()
+
+    (await scenario())
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["mid-answer", "no-output"])
+async def test_claude_steer_now_cuts_the_step_short_and_the_turn_goes_on(
+    tmp_path: Path, streaming: bool
+):
+    async def scenario() -> None:
+        cli = QueueingCli(
+            {
+                "Fuzz the parser": _answer("Fuzzing.", pause=30)
+                if streaming
+                else [("SLEEP", 30)],
+                "Use host two": [("SLEEP", 30)],
+                "Save the logs": _answer("On host two, logs saved."),
+                "Next question": _answer("Answer to the next question."),
+            },
+        )
+        connection = await _claude(cli, tmp_path, acknowledges_user_messages=True)
+        events: list[HarnessEvent] = []
+
+        async def consume() -> None:
+            async for event in connection.run_turn("Fuzz the parser", model="m"):
+                events.append(event)
+
+        consumer = asyncio.ensure_future(consume())
+        await _until(
+            lambda: (
+                any(event.type == "message_delta" for event in events)
+                if streaming
+                else cli._busy
+            )
+        )
+        await connection.steer_now("Use host two")
+        await _until(lambda: cli._busy and not cli._interrupted.is_set())
+        # A second note interrupts the turn the first one started.
+        await connection.steer_now("Save the logs")
+        await asyncio.wait_for(consumer, DEADLINE_SECONDS)
+
+        assert events[-1].type == "completed"
+        assert str(events[-1].message).endswith("On host two, logs saved.")
+        assert not connection._unacknowledged_steers
+        following = await asyncio.wait_for(
+            _collect(connection.run_turn("Next question", model="m")),
+            DEADLINE_SECONDS,
+        )
         assert following[-1].message == "Answer to the next question."
         await connection.close()
 

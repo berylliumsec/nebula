@@ -14,6 +14,7 @@ from tests.v3.async_test_support import (
 )
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -88,6 +89,31 @@ async def test_queued_follow_up_ends_subagent_wait_and_is_dispatched(
     child = await store.get(ChatSubagent, record.id)
     assert child.status == ChatSubagentStatus.RUNNING
     assert chat.has_active_provider_turn(record.child_turn_id)
+    provider.child_gate.set()
+    await chat.shutdown()
+
+
+async def test_a_supervisor_note_ends_a_parked_subagent_wait(tmp_path: Path) -> None:
+    provider, store, chat, parent_id, record = await _parked_parent(
+        tmp_path, [_finish("p3"), _response(text="On host two.")]
+    )
+    parent = await store.get(ChatTurn, parent_id)
+    goal = SimpleNamespace(id=parent.goal_id, session_id=parent.session_id)
+    assert await chat.interrupt_goal_step(goal)
+
+    async def completed() -> bool:
+        return (await store.get(ChatTurn, parent_id)).status == ChatTurnStatus.COMPLETE
+
+    await _until(completed)
+    history = await _history(store, await store.get(ChatTurn, parent_id))
+    (waited,) = [item for item in history if item["name"] == "wait_subagents"]
+    result = json.loads(waited["provider_result"])
+    assert result["still_running"] == [record.id]
+    assert "supervisor guidance" in result["wait_ended_by_core"]
+    # Nothing is queued, so the agent is not told to end its turn.
+    assert "follow_up_waiting" not in result
+    child = await store.get(ChatSubagent, record.id)
+    assert child.status == ChatSubagentStatus.RUNNING
     provider.child_gate.set()
     await chat.shutdown()
 
