@@ -69,6 +69,8 @@ class StagedDeployer:
         recovery_wait_seconds: float = 300,
         poll_seconds: float = 5,
         handoff_concurrency: int = 1,
+        not_serving: Callable[[str], str | None] | None = None,
+        serving_wait_seconds: float = 600,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
     ):
@@ -95,6 +97,9 @@ class StagedDeployer:
         if handoff_concurrency < 1:
             raise ValueError("handoff_concurrency must be at least 1")
         self.handoff_concurrency = handoff_concurrency
+        # Why a project does not answer requests yet, or None once it does.
+        self.not_serving = not_serving
+        self.serving_wait_seconds = serving_wait_seconds
         self.clock, self.sleep = clock, sleep
         # Steps sent during this run. A refusal or an unknown outcome is
         # reported once; the operator's next run moves it forward.
@@ -795,7 +800,10 @@ class StagedDeployer:
         )
         mark = lap("target_execution", mark)
         result = self._settle_projects(journal, version)
-        lap("project_handoffs", mark)
+        mark = lap("project_handoffs", mark)
+        if self.not_serving is not None and result.get("status") == "promoted":
+            result = self._confirm_serving(result)
+            lap("projects_serving", mark)
         return timed(result)
 
     def rollback(self, version: str) -> dict:
@@ -822,7 +830,58 @@ class StagedDeployer:
                 rolled_back(status) if status.get("api_version") == version else None
             ),
         )
-        return self._settle_projects(journal, version)
+        return self._confirm_serving(self._settle_projects(journal, version))
+
+    def _confirm_serving(self, result: dict) -> dict:
+        """Report ``promoted`` only once every owned project answers requests.
+
+        Core records a handoff or recovery as ``verified`` before it activates
+        the new worker, and a large project can take minutes to start after
+        that. Deployment status alone does not settle it: its execution state
+        is an audit reading that can be old or absent. So each owned project
+        is asked itself. The move is complete and journaled either way; a
+        project that stays silent past the bound is named in the result.
+        """
+        if self.not_serving is None or result.get("status") != "promoted":
+            return result
+        deadline = self.clock() + self.serving_wait_seconds
+        # The worker each project answered from; a new owner is asked again.
+        served: dict[str, str] = {}
+        while True:
+            silent: list[dict] = []
+            try:
+                for project in self._status().get("projects", []):
+                    project_id = project.get("project_id")
+                    runtime_id = project.get("runtime_id")
+                    # A project without a worker is idle; a read never starts one.
+                    if not runtime_id or served.get(project_id) == runtime_id:
+                        continue
+                    detail = self.not_serving(project_id)
+                    if detail is None:
+                        served[project_id] = runtime_id
+                        continue
+                    silent.append(
+                        {
+                            "project_id": project_id,
+                            "runtime_id": runtime_id,
+                            "detail": detail,
+                        }
+                    )
+            except (RuntimeError, OSError) as error:
+                # The promotion already finished, so an unreadable status is
+                # reported with it instead of failing the run.
+                silent.append(
+                    {"detail": f"Deployment status could not be read: {error}"[:1000]}
+                )
+            if not silent:
+                return result
+            if self.clock() >= deadline:
+                return {
+                    **result,
+                    "status": "promoted_not_serving",
+                    "not_serving": silent,
+                }
+            self.sleep(self.poll_seconds)
 
     def _settle_projects(self, journal: dict, version: str) -> dict:
         """Keep moving projects in this run until none is left waiting.

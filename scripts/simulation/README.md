@@ -128,7 +128,8 @@ No rollback release or rollback snapshot is kept. A deployment creates:
 | Temporary state and `current` swap files | `.<name>.json.<pid>.tmp`, `.current.<pid>.new` | once that process is gone |
 
 After every `promote` and `rollback`, including a partial promotion
-(`waiting_for_handoffs`, `api_promoted_execution_staged`), the deployer keeps
+(`waiting_for_handoffs`, `api_promoted_execution_staged`,
+`promoted_not_serving`), the deployer keeps
 only what the running Core uses: the release `current` points to, every
 version authenticated deployment status names (API, execution target,
 resident versions, live workers, project owners and handoff targets), the
@@ -193,6 +194,15 @@ change. Preparation still runs dependency setup, lint and diagnostic checks,
 builds, release hashes, and the existing staging and promotion guards. Releases
 accepted before this change keep their recorded selection hashes, which
 readback still verifies.
+
+A supervisor `promote` or `rollback` reports `promoted` only once every project
+with a worker answers a request. Core verifies a move before it starts the new
+worker's project, so a large project can refuse requests for minutes while
+deployment status already reads `ready`. The deployer asks each project itself
+for up to `SERVING_WAIT_SECONDS` (600 s); after that it returns
+`promoted_not_serving` and names the silent projects with their last answer
+under `not_serving`. Every project has moved at that point, so there is nothing
+to promote again: read those projects' workers in deployment status.
 
 After the one-time coordinated transition to the supervisor architecture, run
 `python3 -m nebula_deployer adopt-supervisor`. Adoption requires an authenticated

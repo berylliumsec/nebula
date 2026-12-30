@@ -117,6 +117,9 @@ HANDOFF_RECOVERY_WAIT_SECONDS = 300
 # (~256 MiB reserved on live) until its source retires; serial handoffs made
 # a 12-project promotion take 35-50 minutes, one drain after another.
 HANDOFF_CONCURRENCY = 6
+# How long moved projects may take to answer requests. Core verifies a move
+# before it starts the new worker's project, which takes minutes on a big one.
+SERVING_WAIT_SECONDS = 600
 HOST_START_ATTEMPTS = 16
 HOST_RESTART_DELAY_SECONDS = 5
 HOST_QUIET_WAIT_SECONDS = 300
@@ -5520,6 +5523,30 @@ def reconcile_operation(operation_id: str) -> dict[str, Any]:
         ) from error
 
 
+def project_not_serving(project_id: str) -> str | None:
+    """Why the project's worker does not answer requests, or None if it does.
+
+    The read is answered by the worker itself and never starts one. Any answer
+    below 500 comes from a project that is serving.
+    """
+    path = f"engagements/{quote(project_id, safe='')}/workspace/reset-status"
+    try:
+        api().get(path)
+    except HTTPError as error:
+        if error.code < 500:
+            return None
+        try:
+            detail = json.loads(error.read()).get("detail")
+        except (OSError, ValueError, AttributeError):
+            # diagnostic-expected: an unreadable error body leaves the status code as the reason.
+            detail = None
+        return f"HTTP {error.code}: {detail or 'no detail'}"[:1000]
+    except (OSError, ValueError) as error:
+        # diagnostic-expected: reported as the reason and asked again within the serving bound.
+        return f"{type(error).__name__}: {error}"[:1000]
+    return None
+
+
 def staged_deployer(record: dict) -> StagedDeployer:
     # Promotion reads ride out a busy or restarting Core (``CoreClient.read``);
     # a read failing past its bound stops the run, which resumes from its journal.
@@ -5535,6 +5562,8 @@ def staged_deployer(record: dict) -> StagedDeployer:
         handoff_grace_seconds=HANDOFF_GRACE_SECONDS,
         recovery_wait_seconds=HANDOFF_RECOVERY_WAIT_SECONDS,
         handoff_concurrency=HANDOFF_CONCURRENCY,
+        not_serving=project_not_serving,
+        serving_wait_seconds=SERVING_WAIT_SECONDS,
     )
 
 
