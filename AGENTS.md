@@ -83,7 +83,9 @@ long commands, terminals, notebook kernels and vendor sessions, and goals that
 may repeat a step. Never record an effect as not having happened. The
 deployer may still return `waiting_for_handoffs` (for example, when recovery
 does not verify within `HANDOFF_RECOVERY_WAIT_SECONDS`) or
-`api_promoted_execution_staged`; these are partial promotions. Read Core's project phases, owners, resident versions, and
+`api_promoted_execution_staged`; these are partial promotions. It returns
+`promoted_not_serving` when every project moved but one still refuses requests
+after `SERVING_WAIT_SECONDS`; that project is down, so investigate it. Read Core's project phases, owners, resident versions, and
 blockers before claiming completion. A third execution version can remain
 staged until an older one retires. If the public listener is not held across
 the supervisor swap, report the client connection gap and verify stream

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import sys
 from pathlib import Path
@@ -181,6 +182,9 @@ class Host:
             return self.status()
         if path == "engagements":
             return []
+        if path.endswith("/workspace/reset-status"):
+            # The project's own worker answers this once it serves.
+            return {"project_id": path.split("/")[1]}
         if path.startswith("deployment/operations/"):
             return dict(self.ledger[path.removeprefix("deployment/operations/")])
         raise AssertionError(path)
@@ -1870,3 +1874,36 @@ def test_uncertain_target_is_settled_when_core_refuses_to_reconcile_it(host: Hos
     step = deployer.state()["runtime_deployment"]["steps"]["target"]
     assert step["receipt"]["state"] == "uncertain"
     assert step["settled"]["evidence"]["target_execution_version"] == NEW
+
+
+def test_a_project_serves_once_its_worker_answers_anything_but_a_server_error(
+    monkeypatch,
+):
+    answers = []
+
+    def get(path):
+        assert path == "engagements/a%2Fb/workspace/reset-status"
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def refused(code, body):
+        return HTTPError("http://core", code, "refused", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(deployer, "api", lambda: SimpleNamespace(get=get))
+    answers[:] = [
+        {"ready": True},
+        refused(404, b"{}"),
+        refused(503, b'{"detail": "Project execution is reconnecting"}'),
+        refused(502, b"<html>"),
+        TimeoutError("timed out"),
+    ]
+    seen = [deployer.project_not_serving("a/b") for _ in range(5)]
+    assert seen == [
+        None,
+        None,
+        "HTTP 503: Project execution is reconnecting",
+        "HTTP 502: no detail",
+        "TimeoutError: timed out",
+    ]

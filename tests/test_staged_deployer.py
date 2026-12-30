@@ -1332,3 +1332,58 @@ def test_handoff_concurrency_must_be_positive():
             verify=lambda version: (Path("/retained") / version, "a" * 64),
             handoff_concurrency=0,
         )
+
+
+def _serving_deployer(host, record, clock, answer):
+    deployer = _grace_deployer(host, record, clock)
+    deployer.not_serving = answer
+    deployer.serving_wait_seconds = 600
+    return deployer
+
+
+def test_promotion_waits_until_a_moved_project_answers():
+    host, record, clock = Host(), {"active": "v1", "pending": "v2"}, Clock()
+    began = clock.now
+    asked = []
+
+    def answer(project_id):
+        # Core already reports the move as verified when this is first asked.
+        assert host.state["projects"][0]["phase"] == "verified"
+        asked.append(project_id)
+        return "HTTP 503: starting" if clock.now < began + 200 else None
+
+    result = _serving_deployer(host, record, clock, answer).promote("v2")
+
+    assert result["status"] == "promoted"
+    assert clock.now >= began + 200
+    assert set(asked) == {"project"}
+    assert result["timings"]["steps"][-1]["step"] == "projects_serving"
+
+
+def test_a_project_that_never_answers_is_named_instead_of_reported_promoted():
+    host, record, clock = Host(), {"active": "v1", "pending": "v2"}, Clock()
+
+    result = _serving_deployer(
+        host, record, clock, lambda _project: "HTTP 503: starting"
+    ).promote("v2")
+
+    assert result["status"] == "promoted_not_serving"
+    [silent] = result["not_serving"]
+    assert silent["project_id"] == "project"
+    assert silent["runtime_id"] == host.state["projects"][0]["runtime_id"]
+    assert silent["detail"] == "HTTP 503: starting"
+    # The move itself is finished; a rerun has nothing left to promote.
+    assert record["runtime_deployment"]["state"] == "complete"
+    assert record["pending"] is None
+
+
+def test_an_idle_project_without_a_worker_is_not_waited_for():
+    host, record, clock = Host(), {"active": "v1", "pending": "v2"}, Clock()
+    host.auto_retire_no_chat = True
+
+    def answer(project_id):
+        raise AssertionError("an idle project was asked")
+
+    result = _serving_deployer(host, record, clock, answer).promote("v2")
+
+    assert result["status"] == "promoted"
