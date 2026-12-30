@@ -594,3 +594,81 @@ def test_cache_read_discount_takes_the_smallest_ratio_any_route_bills():
     assert cache_read_discount({}, None) is None
     configured = {"input_cost_per_million": 3, "cached_input_cost_per_million": 0.3}
     assert abs(cache_read_discount(configured, descriptor) - 10.0) < 1e-9
+
+
+def test_cache_read_discount_follows_the_upstream_that_serves():
+    from nebula.v3.model_pricing import cache_read_discount
+
+    def route(name: str, prompt: str, cached: str) -> dict:
+        return {
+            "provider_name": name,
+            "provider_slug": name.lower().replace(" ", "-"),
+            "pricing": {"prompt": prompt, "input_cache_read": cached},
+        }
+
+    descriptor = {
+        "pricing": {"prompt": "0.00000002", "input_cache_read": "0.000000006"},
+        "route_limits": [
+            route("Undiscounted", "0.000000033", "0.000000033"),
+            route("Up Stream", "0.00000009", "0.000000003"),
+            route("Up Stream", "0.00000008", "0.000000004"),
+        ],
+    }
+
+    def discount(*upstreams: str, options: dict | None = None) -> float | None:
+        return cache_read_discount(options or {}, descriptor, upstreams=upstreams)
+
+    # A route nothing is sent to no longer decides; its own smallest does.
+    assert discount("up-stream") == pytest.approx(20.0)
+    assert discount("Up Stream") == pytest.approx(20.0)
+    # The first upstream with a priced route wins.
+    assert discount("unlisted", "up-stream") == pytest.approx(20.0)
+    assert discount("undiscounted", "up-stream") == pytest.approx(1.0)
+    # Unknown upstream: the cautious smallest ratio, as before.
+    assert discount("unlisted") == discount() == pytest.approx(1.0)
+    configured = {"input_cost_per_million": 3, "cached_input_cost_per_million": 0.3}
+    assert discount("up-stream", options=configured) == pytest.approx(10.0)
+
+
+def test_a_chat_prices_its_cache_on_the_upstream_that_answers_it(monkeypatch):
+    from types import SimpleNamespace
+
+    from nebula.v3 import chat
+
+    def route(slug: str, cached: str) -> dict:
+        return {
+            "provider_name": slug.title(),
+            "provider_slug": slug,
+            "pricing": {"prompt": "0.0000001", "input_cache_read": cached},
+        }
+
+    options: dict = {"openrouter_provider_order": ["cheap"]}
+    prepared = SimpleNamespace(
+        provider_profile=SimpleNamespace(
+            metadata={
+                "options": options,
+                "model_descriptors": [
+                    {
+                        "id": "vendor/model",
+                        "route_limits": [
+                            route("flat", "0.0000001"),
+                            route("cheap", "0.000000005"),
+                        ],
+                    }
+                ],
+            }
+        ),
+        resolved_model="vendor/model",
+        model_request=SimpleNamespace(metadata={"chat_session_id": "chat-1"}),
+    )
+    served: dict[str, str] = {}
+    monkeypatch.setattr(chat, "session_upstream", served.get)
+    discount = chat.ChatService._cache_discount
+
+    assert discount(prepared) == pytest.approx(20.0)
+    # A fallback answered last: its cache holds the chat, at its price.
+    served["chat-1"] = "Flat"
+    assert discount(prepared) == pytest.approx(1.0)
+    served.clear()
+    options.clear()
+    assert discount(prepared) == pytest.approx(1.0)

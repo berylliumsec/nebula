@@ -15,7 +15,7 @@ is the one cost formula every provider-backed path uses.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -299,16 +299,35 @@ def provider_token_rates(
     )
 
 
+def _published_discount(prices: Any) -> float | None:
+    if not isinstance(prices, Mapping):
+        return None
+    uncached = _rate(prices.get(_CATALOG_UNITS["input"]))
+    cached = _rate(prices.get(_CATALOG_UNITS["cache_read"]))
+    if uncached is None or cached is None or cached <= 0 or uncached <= 0:
+        return None
+    return float(uncached / cached)
+
+
 def cache_read_discount(
-    options: Mapping[str, Any], descriptor: Mapping[str, Any] | None = None
+    options: Mapping[str, Any],
+    descriptor: Mapping[str, Any] | None = None,
+    *,
+    upstreams: Iterable[str] = (),
 ) -> float | None:
     """How many times cheaper a cached input token is than an uncached one.
 
-    The operator's configured rates win when they set both. Otherwise the
-    smallest ratio among the model's catalog price and each of its routes'
-    prices, since routing may serve any of them and the smallest ratio is
-    the one that argues least for keeping a long prefix cached. None when no
-    source publishes both rates.
+    The operator's configured rates win when they set both. Next come the
+    routes of the upstream expected to serve the request: the first of
+    ``upstreams`` (provider names or slugs, most likely first) with a route
+    that publishes both rates, at the smallest ratio among its routes. One
+    route nothing is sent to, priced without a cache discount, otherwise
+    decides for every request.
+
+    With no such upstream, the smallest ratio among the model's catalog price
+    and each of its routes' prices, since routing may serve any of them and
+    the smallest ratio is the one that argues least for keeping a long prefix
+    cached. None when no source publishes both rates.
     """
 
     configured_input = _rate(options.get(_RATE_OPTIONS["input"]))
@@ -319,24 +338,35 @@ def cache_read_discount(
         return float(configured_input / configured_read)
     if not isinstance(descriptor, Mapping):
         return None
-    routes = descriptor.get("route_limits")
-    sources = [
-        descriptor.get("pricing"),
-        *(
-            route.get("pricing")
-            for route in (routes if isinstance(routes, list) else [])
-            if isinstance(route, Mapping)
-        ),
+    listed = descriptor.get("route_limits")
+    routes = [
+        route
+        for route in (listed if isinstance(listed, list) else [])
+        if isinstance(route, Mapping)
     ]
-    ratios: list[float] = []
-    for prices in sources:
-        if not isinstance(prices, Mapping):
-            continue
-        uncached = _rate(prices.get(_CATALOG_UNITS["input"]))
-        cached = _rate(prices.get(_CATALOG_UNITS["cache_read"]))
-        if uncached is None or cached is None or cached <= 0 or uncached <= 0:
-            continue
-        ratios.append(float(uncached / cached))
+    for upstream in upstreams:
+        wanted = upstream.strip().casefold()
+        serving = [
+            ratio
+            for route in routes
+            if wanted
+            and wanted
+            in {
+                str(route.get(key) or "").strip().casefold()
+                for key in ("provider_slug", "provider_name")
+            }
+            and (ratio := _published_discount(route.get("pricing"))) is not None
+        ]
+        if serving:
+            return min(serving)
+    ratios = [
+        ratio
+        for prices in (
+            descriptor.get("pricing"),
+            *(route.get("pricing") for route in routes),
+        )
+        if (ratio := _published_discount(prices)) is not None
+    ]
     return min(ratios) if ratios else None
 
 
