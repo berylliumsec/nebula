@@ -200,7 +200,15 @@ class ButlerStageHandoff:
         skipped: list[str] = []
         for candidate in candidates:
             try:
-                output, model, ids, _tools, _full, _chosen = await review._review_with(
+                (
+                    output,
+                    model,
+                    ids,
+                    _tools,
+                    _full,
+                    _chosen,
+                    unopened,
+                ) = await review._review_with(
                     candidate,
                     policy,
                     packet,
@@ -222,6 +230,7 @@ class ButlerStageHandoff:
                 "reviewer_model": model,
                 **{f"reviewer_{key}": value for key, value in ids.items()},
                 "packet_sha256": digest(packet),
+                **({"evidence_unopened": unopened} if unopened else {}),
                 **({"skipped_reviewers": skipped} if skipped else {}),
             }
             write_audit(

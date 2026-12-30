@@ -293,7 +293,16 @@ step that may have applied is not repeated blindly.
    and deployed state) and to change nothing; that is an instruction, which
    code cannot enforce on an unrestricted shell. A review may run for up to an
    hour. The record carries `reviewer_access: "full"` and the tools it started
-   (`reviewer_tools`). Core refuses the verdict
+   (`reviewer_tools`). A packet over 40,000 characters goes to this reviewer
+   as files: Core writes each evidence body and `core_records` to a private
+   temporary folder, deleted after the run, and sends an index with each
+   file's cited path, size, SHA-256 and a short excerpt. Inlined, a long packet
+   filled the reviewer's context before it had checked anything, and the
+   harness compacted it to a summary. The record then carries
+   `evidence_opened` (what the reviewer says it opened, by criterion) and
+   `evidence_unopened` (cited files it does not list). Both are the reviewer's
+   own statement; Core reports them and does not refuse the verdict for them.
+   Tool-free reviewers still get the whole packet inline. Core refuses the verdict
    (`independent_review.goal_changed_during_review`) when the goal's
    completion proposal changed while it was reviewed.
 4. The verdict (ACCEPT, ACCEPT_WITH_RESIDUALS or REJECT) is recorded in goal

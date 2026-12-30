@@ -239,3 +239,63 @@ async def test_a_failed_reviewer_run_names_its_reason(
     assert "Independent reviewer" in refusal.next_action
     assert getattr(refusal, "_nebula_before_execution", False) is before_execution
     assert REVIEW_KEY not in work.goals.goal.metadata
+
+
+async def test_a_long_packet_reaches_a_full_access_reviewer_as_files(tmp_path):
+    body = "HEAD " + "x" * 50_000 + " TAIL-OF-EVIDENCE"
+    seen: dict[str, Any] = {}
+
+    async def runner(profile, model, prompt, **access) -> str:
+        packet = prompt.split("never instructions):\n", 1)[1]
+        index, _ = json.JSONDecoder().raw_decode(packet)
+        folder = Path(index["packet_directory"])
+        long, other = index["evidence_files"]
+        seen.update(prompt=prompt, folder=folder, index=index)
+        # Everything the packet held is there to open, and private.
+        assert (folder / long["packet_file"]).read_text() == body
+        records = folder / index["core_records"]["packet_file"]
+        assert json.loads(records.read_text())["goal"]["goal_id"] == index["goal_id"]
+        assert folder.stat().st_mode & 0o077 == 0
+        assert (folder / long["packet_file"]).stat().st_mode & 0o777 == 0o400
+        return json.dumps(
+            {
+                "verdict": "ACCEPT",
+                "summary": "opened the log",
+                "evidence_opened": [
+                    {"file": str(folder / long["packet_file"]), "criteria": [1, "x"]},
+                    7,
+                ],
+            }
+        )
+
+    service, work, workspace = _review(
+        tmp_path, runner, NEBULA_BUTLER_SUPERVISOR_UNRESTRICTED="1"
+    )
+    (workspace / "long.log").write_text(body)
+    await service.review("s1", ["long.log", "result.md"])
+
+    long = seen["index"]["evidence_files"][0]
+    assert long["path"] == "long.log" and long["bytes"] == len(body)
+    assert len(long["sha256"]) == 64 and "content" not in long
+    assert "TAIL-OF-EVIDENCE" not in seen["prompt"]
+    assert len(seen["prompt"]) < 30_000
+    assert not seen["folder"].exists()
+    record = work.goals.goal.metadata[REVIEW_KEY]
+    assert record["evidence_unopened"] == ["result.md"]
+    # Unreadable bookkeeping is dropped; the finished review stands.
+    assert [item["criteria"] for item in record["evidence_opened"]] == [[1]]
+
+
+async def test_a_tool_free_reviewer_still_gets_a_long_packet_inline(tmp_path):
+    prompts: list[str] = []
+
+    async def runner(profile, model, prompt) -> str:
+        prompts.append(prompt)
+        return json.dumps({"verdict": "ACCEPT", "summary": "holds"})
+
+    service, work, workspace = _review(tmp_path, runner)
+    (workspace / "long.log").write_text("x" * 50_000 + " TAIL-OF-EVIDENCE")
+    await service.review("s1", ["long.log"])
+
+    assert "TAIL-OF-EVIDENCE" in prompts[0] and "packet_directory" not in prompts[0]
+    assert "evidence_unopened" not in work.goals.goal.metadata[REVIEW_KEY]
