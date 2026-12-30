@@ -149,7 +149,10 @@ monitor ends. A goal no other thread monitors still wakes the project monitor.
 
 ## Lifecycle
 
-- Thread archived or deleted: its monitors are cancelled.
+- Thread archived: its monitors are cancelled. Thread deleted: they are deleted
+  with it. An open goal card rereads which threads monitor its goal at once, so its
+  **Monitored** badge and "is monitoring" note go too; the badge stays while
+  another thread still monitors the goal.
 - Cancelled (by the operator or Butler): a check still queued for it is withdrawn,
   so it cannot wake Butler again. A check another active monitor of the thread
   also waits on stays queued; a check that has started finishes. A pass that

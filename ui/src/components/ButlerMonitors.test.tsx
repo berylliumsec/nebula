@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ApiError } from "../api/client";
 import type { ChatMessage } from "../api/types";
 import { ButlerMonitorsBar, isMonitorWake, MonitorWakeCard, type ButlerMonitorView } from "./ButlerMonitors";
 
@@ -129,6 +130,22 @@ describe("Monitor timer", () => {
     render(<GoalMonitoredBadge api={{ request } as never} goalSessionId="goal-chat" onOpenThread={onOpenThread} />);
     fireEvent.click(await screen.findByRole("button", { name: /^Monitored · 3h 12m/ }));
     expect(onOpenThread).toHaveBeenCalledWith("butler-thread");
+  });
+
+  it("drops the chip once Core says the thread is gone, but not when Core is unreachable", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const request = vi.fn<(path: string) => Promise<unknown>>().mockResolvedValueOnce({ monitors: [monitor()] })
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockRejectedValue(new ApiError("Butler thread not found", 422));
+      render(<ButlerMonitorsBar api={{ request } as never} sessionId="butler" creating={false} onCreatingChange={() => undefined} />);
+      await screen.findByRole("button", { name: /^1 active monitor/ });
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: /^1 active monitor/ })).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(screen.queryByRole("button", { name: /^1 active monitor/ })).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it("shows no badge when nothing watches the goal", async () => {

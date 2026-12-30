@@ -222,7 +222,10 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
       signal: controller.signal,
       read: async () => {
         try { await reload(); }
-        catch {
+        catch (caught) {
+          if (controller.signal.aborted) return;
+          // diagnostic-expected: Core refuses this list only when the thread is gone, and its monitors went with it
+          if (caught instanceof ApiError && (caught.status === 404 || caught.status === 422)) setMonitors([]);
           // diagnostic-expected: an unreachable list keeps the last one and retries on the next poll; a change reports its own failure
         }
       },
@@ -418,17 +421,19 @@ type WatchingMonitor = ButlerMonitorView & { session_id: string; thread_title: s
  * The goal card's "Monitored · 3h 12m" badge: the Butler monitors watching this
  * goal, timed from the earliest. It opens the thread that holds that monitor.
  */
-export function GoalMonitoredBadge({ api, goalSessionId, refreshKey, onOpenThread }: {
+export function GoalMonitoredBadge({ api, goalSessionId, refreshKey, onWatching, onOpenThread }: {
   api: { request: Api["request"] };
   goalSessionId: string;
-  /** Changes when the card starts a monitor, so the badge rereads at once. */
+  /** Changes when the card starts a monitor or a thread is removed, so the badge rereads at once. */
   refreshKey?: unknown;
+  /** The threads Core says monitor this goal, after each read; pass a stable function. */
+  onWatching?: (threadIds: string[]) => void;
   onOpenThread?: (threadId: string) => void;
 }) {
   const [watching, setWatching] = useState<WatchingMonitor[]>([]);
   const now = useMinuteClock();
+  useEffect(() => { setWatching([]); }, [api, goalSessionId]);
   useEffect(() => {
-    setWatching([]);
     const controller = new AbortController();
     startVisiblePoll({
       intervalMs: 30_000,
@@ -436,14 +441,17 @@ export function GoalMonitoredBadge({ api, goalSessionId, refreshKey, onOpenThrea
       read: async () => {
         try {
           const saved = await api.request<{ monitors?: WatchingMonitor[] }>(`chat/sessions/${encodeURIComponent(goalSessionId)}/monitored-by`);
-          if (!controller.signal.aborted) setWatching(Array.isArray(saved?.monitors) ? saved.monitors : []);
+          if (controller.signal.aborted) return;
+          const next = Array.isArray(saved?.monitors) ? saved.monitors : [];
+          setWatching(next);
+          onWatching?.(next.map((monitor) => monitor.session_id));
         } catch {
           // diagnostic-expected: the badge is a hint; an unreachable read keeps the last answer and retries on the next poll
         }
       },
     });
     return () => controller.abort();
-  }, [api, goalSessionId, refreshKey]);
+  }, [api, goalSessionId, refreshKey, onWatching]);
   if (!watching.length) return null;
   const first = watching[0];
   const ms = watchedMs(first, now);

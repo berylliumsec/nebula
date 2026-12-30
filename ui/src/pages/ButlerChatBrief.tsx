@@ -83,7 +83,7 @@ function money(value: number | undefined): string | undefined {
  * steps, and one line per turn. Core owns all of it; the brief polls while
  * visible. The full transcript stays one click away.
  */
-export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonitor, onOpenMonitorThread, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, onStep, canStep, butlerCase, workStage }: {
+export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonitor, onOpenMonitorThread, threadRemovals = 0, asking = false, onOpenChat, onOpenSnapshot, onOpenTurn, onOpenFile, onDecide, deciding, note, onStop, onRemove, removing, proposalActions, position, onStep, canStep, butlerCase, workStage }: {
   api: ApiClient;
   sessionId: string;
   /** The running turn, from the board, for Stop. */
@@ -91,9 +91,11 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
   onBack: () => void;
   onAsk: (brief: ButlerBrief) => void;
   /** Starts a Butler monitor on this goal; resolves with the thread that keeps it. */
-  onMonitor?: (brief: ButlerBrief, instruction: string, until: "done" | "target_ends", events: MonitorEvents) => Promise<{ threadTitle: string; open: () => void }>;
+  onMonitor?: (brief: ButlerBrief, instruction: string, until: "done" | "target_ends", events: MonitorEvents) => Promise<{ threadId: string; threadTitle: string; open: () => void }>;
   /** Opens the Butler thread that holds a monitor on this goal. */
   onOpenMonitorThread?: (threadId: string) => void;
+  /** Goes up when a Butler thread is archived or deleted here: its monitors end with it. */
+  threadRemovals?: number;
   /** The chat is in the operator's unsent question to Butler: the button takes it out again. */
   asking?: boolean;
   onOpenChat: (projectId: string) => void;
@@ -128,7 +130,11 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
   const [goalBusy, setGoalBusy] = useState(false);
   const [goalNote, setGoalNote] = useState("");
   const [monitorOpen, setMonitorOpen] = useState(false);
-  const [monitorStarted, setMonitorStarted] = useState<{ threadTitle: string; open: () => void }>();
+  const [monitorStarted, setMonitorStarted] = useState<{ threadId: string; threadTitle: string; open: () => void }>();
+  // A new value makes the badge ask Core again which threads monitor this goal.
+  const monitorsKey = useMemo(() => ({ monitorStarted, threadRemovals }), [monitorStarted, threadRemovals]);
+  // The "is monitoring" note goes once its thread no longer does.
+  const dropEndedMonitor = useCallback((threadIds: string[]) => setMonitorStarted((current) => current && !threadIds.includes(current.threadId) ? undefined : current), []);
   useEffect(() => { setMonitorOpen(false); setMonitorStarted(undefined); }, [sessionId]);
   const etag = useRef<string | undefined>(undefined);
   const poll = useRef<{ poke: () => void } | undefined>(undefined);
@@ -311,7 +317,7 @@ export function ButlerChatBrief({ api, sessionId, turnId, onBack, onAsk, onMonit
 
     {goal && <section className={styles.card} aria-label="Goal overview">
       <h3 className={styles.sectionTitle}>Goal <span className={styles.goalStatus}>{goal.status.replaceAll("_", " ")}</span>
-        <GoalMonitoredBadge api={api} goalSessionId={sessionId} refreshKey={monitorStarted} onOpenThread={onOpenMonitorThread} /></h3>
+        <GoalMonitoredBadge api={api} goalSessionId={sessionId} refreshKey={monitorsKey} onWatching={dropEndedMonitor} onOpenThread={onOpenMonitorThread} /></h3>
       <GoalInstructions key={sessionId} objective={goal.objective} />
       {plan && <div className={styles.goalSection}>
         <h4>Work in order</h4>

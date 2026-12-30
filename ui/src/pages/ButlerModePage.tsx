@@ -666,10 +666,13 @@ export function ButlerModePage() {
       setRename((prior) => prior?.sessionId === sessionId && prior.busy ? { ...prior, busy: false, error: `${caught instanceof Error ? caught.message : "Core could not rename this thread."} The name is unchanged.` } : prior);
     }
   };
+  // Tells the open goal card to reread its monitors: a removed thread's end with it.
+  const [threadRemovals, setThreadRemovals] = useState(0);
   // Archives or deletes one thread in Core and drops it from Butler mode; throws when Core refuses.
   const applyThreadRemoval = async (client: ApiClient, sessionId: string, action: "archive" | "delete", then?: string) => {
     if (action === "archive") await client.setChatSessionArchived(sessionId, true);
     else await client.deleteChatSession(sessionId);
+    setThreadRemovals((count) => count + 1);
     setThreads((current) => current.filter((item) => item.sessionId !== sessionId));
     setMessages((current) => { const next = { ...current }; delete next[sessionId]; return next; });
     setThreadPicks((current) => { if (!current.has(sessionId)) return current; const next = new Set(current); next.delete(sessionId); return next; });
@@ -1459,7 +1462,7 @@ export function ButlerModePage() {
     }
     await api.request(`chat/sessions/${encodeURIComponent(thread.sessionId)}/butler-monitors`, { method: "POST", body: JSON.stringify({ instruction, until, ...events, goal: goal.id, request_key: monitorRequestKey() }) });
     const threadId = thread.sessionId;
-    return { threadTitle: thread.title, open: () => { closeBrief(); openThread(threadId); } };
+    return { threadId, threadTitle: thread.title, open: () => { closeBrief(); openThread(threadId); } };
   };
 
   const resendMessage = async (event: FormEvent) => {
@@ -2348,6 +2351,7 @@ export function ButlerModePage() {
     onAsk={(value) => askAbout(briefItem ?? itemFromBrief(value))}
     onMonitor={startGoalMonitor}
     onOpenMonitorThread={(threadId) => { closeBrief(); openThread(threadId); }}
+    threadRemovals={threadRemovals}
     asking={about.some((entry) => entry.sessionId === briefId)}
     onOpenChat={(projectId) => openPopup(briefId, briefItem?.title ?? "Chat", projectId)}
     onOpenSnapshot={(project) => setSnapshot({ projectId: project.id, projectName: project.name, sessionId: briefId, minimized: false })}
