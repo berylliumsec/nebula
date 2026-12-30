@@ -338,7 +338,9 @@ from .providers import (
     ToolChoice,
     ToolDefinition,
     default_reasoning_effort,
+    preferred_upstreams,
     provider_from_profile,
+    session_upstream,
     thinks_with_bound_prefix,
 )
 from .redaction import redact_text, redact_text_strict, sanitize_display_text
@@ -14799,15 +14801,24 @@ class ChatService:
         """How many times cheaper the turn's route bills cached input.
 
         Sizes the turn checkpoint's advances (``checkpoint_token_trigger``);
-        None when no price says, which keeps the default blocks.
+        None when no price says, which keeps the default blocks. Priced on
+        the upstream that last answered the chat, else the operator's
+        preferred ones, rather than on every route the model lists.
         """
 
         profile = prepared.provider_profile
+        options = profile.metadata.get("options") or {}
+        session_id = prepared.model_request.metadata.get("chat_session_id")
+        served_by = session_upstream(session_id) if session_id else None
         return cache_read_discount(
-            profile.metadata.get("options") or {},
+            options,
             find_model_descriptor(
                 profile.metadata.get("model_descriptors"), prepared.resolved_model
             ),
+            upstreams=[
+                *([served_by] if served_by else []),
+                *preferred_upstreams(options),
+            ],
         )
 
     async def _fold_deeper(

@@ -30,6 +30,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Mapping,
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -4535,6 +4536,17 @@ def _openrouter_slug_list(raw: Any) -> list[str]:
     )
 
 
+def preferred_upstreams(options: Mapping[str, Any]) -> list[str]:
+    """The operator's preferred upstreams a request may use, in order."""
+
+    allowed = _openrouter_slug_list(options.get("openrouter_providers"))
+    return [
+        slug
+        for slug in _openrouter_slug_list(options.get("openrouter_provider_order"))
+        if not allowed or slug in allowed
+    ]
+
+
 def session_upstream(session_id: str) -> str | None:
     """The upstream that last answered ``session_id`` in this process."""
 
@@ -5057,11 +5069,7 @@ class OpenAICompatibleProvider(ModelProvider):
                 payload["provider"] = {**payload.get("provider", {}), "only": allowed}
             if self.openrouter_require_zdr:
                 payload["provider"] = {**payload.get("provider", {}), "zdr": True}
-            operator_order = [
-                slug
-                for slug in self.openrouter_provider_order
-                if not allowed or slug in allowed
-            ]
+            operator_order = preferred_upstreams(self.config.options)
             previous = (
                 session_upstream(session_id)
                 if session_id and not operator_order
