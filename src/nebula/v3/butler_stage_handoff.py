@@ -28,7 +28,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from .butler_goal_models import applied_stage_row, subagents_on
+from .butler_goal_models import applied_stage_row, chosen_subagents, subagents_on
 from .butler_independent_review import (
     APPROVING_VERDICTS,
     MAX_EVIDENCE_FILES,
@@ -56,7 +56,7 @@ from .domain import (
     ChatGoal,
     ChatSession,
     GoalModelRow,
-    GoalModelRuntime,
+    GoalModelChoice,
     HarnessProfile,
     ProviderProfile,
     ReviewerRuntime,
@@ -64,7 +64,7 @@ from .domain import (
     WorkItem,
 )
 from .goal_runtime_routing import account_spent
-from .providers import REASONING_EFFORTS
+from .providers import SUBAGENT_EFFORTS
 from .runtime_holds import routable
 from .storage import ConflictError, NotFoundError
 from .tools import (
@@ -130,7 +130,7 @@ class ButlerStageHandoff:
             raise _refuse("the Work item is not assigned to this goal")
         return item
 
-    async def _runtime(self, row: GoalModelRow) -> GoalModelRuntime:
+    async def _runtime(self, row: GoalModelRow) -> GoalModelChoice:
         """The row's first runtime that can run now, else its first choice."""
 
         assert row.main is not None
@@ -400,7 +400,9 @@ class ButlerStageHandoff:
         runtime = await self._runtime(row)
         bulk = subagents_on(row, runtime)
         effort = (
-            bulk.effort if row.subagents and bulk.effort in REASONING_EFFORTS else None
+            bulk.effort
+            if chosen_subagents(row, runtime) and bulk.effort in SUBAGENT_EFFORTS
+            else None
         )
         metadata = source.metadata
         condition = " ".join(row.handoff.entry_check.split())
@@ -436,7 +438,7 @@ class ButlerStageHandoff:
             "dedupe_key": key,
             "tools_enabled": bool(metadata.get("tools_enabled", True)),
             "allow_subagents": bool(
-                row.subagents
+                chosen_subagents(row, runtime)
                 or metadata.get("provider_subagent")
                 or metadata.get("allow_subagents")
             ),

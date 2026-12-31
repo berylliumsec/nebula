@@ -24,7 +24,7 @@ from .domain import (
 )
 from .mcp import resolve_mcp_profiles
 from .native_hooks import discover_native_hooks, snapshot_native_hook
-from .providers import ReasoningEffort
+from .providers import ReasoningEffort, SubagentEffort
 from .storage import NebulaStore, NotFoundError
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ class ChatAssistantConfigPatch(NebulaModel):
     subagent_provider_id: str | None = Field(default=None, max_length=200)
     subagent_harness_profile_id: str | None = Field(default=None, max_length=200)
     subagent_model: str | None = Field(default=None, max_length=500)
-    subagent_reasoning_effort: ReasoningEffort | None = None
+    subagent_reasoning_effort: SubagentEffort | None = None
 
     @model_validator(mode="after")
     def changes_something(self) -> "ChatAssistantConfigPatch":

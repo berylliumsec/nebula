@@ -572,10 +572,69 @@ async def test_a_limited_turn_continues_on_each_listed_account_once(tmp_path):
 async def test_every_account_on_every_stage_loads_as_a_policy():
     from nebula.v3.butler_goal_models import GoalModelRow, policy_from_rows
 
-    accounts = [_on(f"claude-{index}") for index in range(8)]
+    accounts = [_on(f"claude-{index}") for index in range(16)]
     row = {"main": accounts[0], "alternatives": accounts[1:], "fallback": PROVIDER}
     policy = policy_from_rows(
         GoalModelRow.model_validate(row),
         [GoalModelRow.model_validate({**row, "stage": f"Stage {n}"}) for n in range(64)],
     )
-    assert len(policy.routes) == 65 * 9
+    assert len(policy.routes) == 65 * 17
+
+
+def test_a_listed_model_runs_its_own_subagents_and_the_others_keep_the_rows():
+    from nebula.v3.butler_goal_models import GoalModelRow, policy_from_rows
+
+    own = {**_on("codex"), "model": "small", "effort": "max"}
+    row = GoalModelRow.model_validate(
+        {
+            "stage": "Validation",
+            "main": _on("claude-1"),
+            "alternatives": [{**_on("codex"), "model": "big", "subagents": own}],
+            "subagents": {**_on("claude-1"), "model": "bulk"},
+            "deep_subagents": {**_on("claude-1"), "model": "deep"},
+        }
+    )
+    first, second = policy_from_rows(None, [row]).routes[-2:]
+    assert (first.subagents.model, first.deep_subagents.model) == ("bulk", "deep")
+    for tier in (second.subagents, second.deep_subagents):
+        assert (tier.harness_profile_id, tier.model, tier.reasoning_effort) == (
+            "codex",
+            "small",
+            "max",
+        )
+    # Unset is not written: a Core from before the field still reads the row.
+    dumped = row.model_dump(mode="json")
+    assert "subagents" not in dumped["main"]
+    assert GoalModelRow.model_validate(dumped) == row
+
+
+async def test_max_subagent_effort_is_for_a_harness_only(tmp_path):
+    env = await _env(tmp_path)
+    try:
+        for part in (
+            {"subagents": {**PROVIDER, "effort": "max"}},
+            {"main": {**HARNESS, "subagents": {**PROVIDER, "effort": "max"}}},
+        ):
+            with pytest.raises(GoalModelsError, match="effort"):
+                await save_goal_models(
+                    env.store,
+                    tmp_path,
+                    _update(stages=[{"stage": "Validation", "main": HARNESS, **part}]),
+                )
+        own = {**HARNESS, "effort": "max"}
+        view = await save_goal_models(
+            env.store,
+            tmp_path,
+            _update(stages=[{"stage": "Validation", "main": {**HARNESS, "subagents": own}}]),
+        )
+        assert view["stages"][0]["main"]["subagents"]["effort"] == "max"
+        assert "(its subagents " in view["preview"]
+        # The goal's settings and the subagent it starts take the effort.
+        session = await _provider_goal(env)
+        await _stage(env, session, "validation")
+        await apply_saved_goal_models(env.store)
+        moved = await env.chat.runtime_switcher.settle(session.id)
+        assert moved is not None
+        assert moved.metadata["provider_subagent"]["reasoning_effort"] == "max"
+    finally:
+        await env.close()

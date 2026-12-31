@@ -93,7 +93,7 @@ from .domain import (
     utc_now,
 )
 from .project_reads import presented_chat_goal, stored_chat_goal
-from .providers import ReasoningEffort
+from .providers import ReasoningEffort, SubagentEffort
 from .chat_snapshot_parts import (
     resolve_skill_snapshots,
     split_skill_snapshots,
@@ -344,7 +344,7 @@ class GoalConversationCreate(GoalCreate):
     subagent_harness_id: str | None = None
     subagent_model: str | None = None
     allow_subagents: bool = False
-    subagent_reasoning_effort: ReasoningEffort | None = None
+    subagent_reasoning_effort: SubagentEffort | None = None
     allow_agent_messaging: bool | None = None
     max_active_subagents: int | None = Field(
         default=None, ge=1, le=SUBAGENT_LIMIT_CEILING

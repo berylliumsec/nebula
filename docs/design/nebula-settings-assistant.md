@@ -951,6 +951,11 @@ automatic. The operator can also ask Butler to pin or unpin a goal; Butler
 uses its route tool (`release`, `auto`). The list labels a pinned goal
 "Pinned by you" or "Pinned by Butler" with Unpin; a goal moved off its model
 by hand reads "Pinned" and offers Pin.
+A listed model may carry its own subagents (Own subagents beside the model;
+`subagents` inside `main` or an `alternatives` entry). They run both tiers for
+goals on that model, so a stage that lists Claude and Codex models can give
+each its own; models without them use the row's tiers. A row lists up to 16
+models.
 Each row also has two subagent tiers. Bulk (`subagents`, the single
 subagent runtime rows saved before tiers keep) runs routine delegated work;
 deep (`deep_subagents`) runs reasoning-heavy work. A goal's main agent picks
@@ -972,8 +977,9 @@ A stage row can also open as a goal of its own (`handoff`, off by default):
 work ready for that stage leaves the goal that found it and continues in a new
 goal on the row's models and subagents, once a fresh reviewer confirms the
 row's entry condition (`entry_check`). `completion_criteria` are the new
-goal's defaults. Subagents take efforts up to `xhigh`; Core refuses `max`
-for them. In the section it is
+goal's defaults. Subagents take efforts up to `xhigh`, and `max` on a harness
+model that advertises it. They use their goal's cyber access when their model
+offers it. In the section it is
 "Open a goal of its own for work at this stage" with "A reviewer must confirm"
 and "Done when"; Save waits for the condition. Through the API, save the row
 with `handoff`, or `handoff: null` to turn it off. It needs Butler supervisor powers and, like

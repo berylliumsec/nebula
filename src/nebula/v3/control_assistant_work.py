@@ -102,7 +102,7 @@ from .harnesses import (
 )
 from .mcp import usable_mcp_tools
 from .native_hooks import discover_native_hooks
-from .providers import REASONING_EFFORTS
+from .providers import REASONING_EFFORTS, SUBAGENT_EFFORTS
 from .settings_assistant_tools import model_choices
 from .database import EntityRow
 from .storage import NebulaStore, NotFoundError, readable_entities
@@ -236,7 +236,7 @@ CHAT_SETTINGS_FIELDS: dict[str, Any] = {
     "subagent_model": {"type": ["string", "null"]},
     "subagent_reasoning_effort": {
         "type": ["string", "null"],
-        "enum": [None, "none", "minimal", "low", "medium", "high", "xhigh"],
+        "enum": [None, *SUBAGENT_EFFORTS],
     },
 }
 SET_CHAT_SETTINGS_SCHEMA: dict[str, Any] = {

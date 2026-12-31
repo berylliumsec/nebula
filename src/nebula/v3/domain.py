@@ -4332,6 +4332,19 @@ class GoalModelRuntime(NebulaModel):
     )
 
 
+class GoalModelChoice(GoalModelRuntime):
+    """A model a stage lists, with the subagents its goals use.
+
+    ``subagents`` unset uses the row's bulk and deep tiers; set, it replaces
+    both for goals on this model. Unset is not written, so a Core from before
+    the field still reads the row.
+    """
+
+    subagents: GoalModelRuntime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class GoalStageHandoff(NebulaModel):
     """Work reaching this stage continues in a goal of its own.
 
@@ -4358,8 +4371,8 @@ class GoalModelRow(NebulaModel):
     """
 
     stage: str = Field(default="", max_length=120)
-    main: GoalModelRuntime | None = None
-    alternatives: list[GoalModelRuntime] = Field(default_factory=list, max_length=7)
+    main: GoalModelChoice | None = None
+    alternatives: list[GoalModelChoice] = Field(default_factory=list, max_length=15)
     # The bulk tier. Rows saved before tiers existed keep it as bulk.
     subagents: GoalModelRuntime | None = None
     # The deep tier: start_subagent with tier "deep" runs here.

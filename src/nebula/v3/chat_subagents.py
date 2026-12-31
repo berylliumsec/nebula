@@ -110,7 +110,12 @@ from .domain import (
     ToolCallOrigin,
     utc_now,
 )
-from .providers import REASONING_EFFORTS, ReasoningEffort
+from .providers import (
+    REASONING_EFFORTS,
+    SUBAGENT_EFFORTS,
+    ReasoningEffort,
+    SubagentEffort,
+)
 from .model_pricing import combined_billed_cost
 from .runtime_platform import RuntimeToolComponents, require_project_scope
 from .native_hooks import discover_native_hooks
@@ -1015,6 +1020,12 @@ def _known_effort(value: Any) -> ReasoningEffort | None:
     """A reasoning level a provider model can be asked for, else None."""
 
     return cast(ReasoningEffort, value) if value in REASONING_EFFORTS else None
+
+
+def _chosen_effort(value: Any) -> SubagentEffort | None:
+    """The effort a setting chose for subagents, harness-only ``max`` included."""
+
+    return cast(SubagentEffort, value) if value in SUBAGENT_EFFORTS else None
 
 
 def _step_detail(arguments: Any) -> str:
@@ -2668,7 +2679,7 @@ class SubagentService:
             provider_id = str(setting.get("provider_profile_id") or "")
             harness_id = str(setting.get("harness_profile_id") or "")
             model = str(setting.get("model") or "")
-            forced_effort = _known_effort(setting.get("reasoning_effort"))
+            forced_effort = _chosen_effort(setting.get("reasoning_effort"))
         elif parent_turn.backend == ChatBackend.PROVIDER:
             harness_id = ""
             provider_id = parent_turn.provider_profile_id or ""
@@ -2693,7 +2704,7 @@ class SubagentService:
                 provider_id = str(deep.get("provider_profile_id") or "")
                 harness_id = str(deep.get("harness_profile_id") or "")
                 model = str(deep.get("model") or "")
-                forced_effort = _known_effort(deep.get("reasoning_effort"))
+                forced_effort = _chosen_effort(deep.get("reasoning_effort"))
         tools_enabled = bool(snapshot.get("include_oci_tools"))
         if parent_turn.backend == ChatBackend.HARNESS:
             tools_enabled = (
@@ -2706,7 +2717,7 @@ class SubagentService:
             # A harness can have vendor-native workspace and shell tools even
             # when its parent has no Nebula command-runtime snapshot.
             tools_enabled = True
-        effort = forced_effort or requested_effort
+        effort: SubagentEffort | None = forced_effort or requested_effort
         if not (provider_id or harness_id) or not model:
             raise ToolNotPermitted(
                 "subagents need a selected runtime and model",
@@ -2963,7 +2974,7 @@ class SubagentService:
                     # harness chat's operator consented by turning on provider
                     # subagents for this model.
                     allow_cloud_tool_results=True,
-                    reasoning_effort=effort,
+                    reasoning_effort=_known_effort(effort),
                     stream=True,
                 )
             )

@@ -12,7 +12,12 @@ from .runtime_holds import routable
 from .chat_snapshot_parts import resolve_request_snapshot
 from .chat_subagents import subagent_limit
 from .environments import enabled_snapshot_ssh_ids
-from .providers import REASONING_EFFORTS, ReasoningEffort
+from .providers import (
+    REASONING_EFFORTS,
+    SUBAGENT_EFFORTS,
+    ReasoningEffort,
+    SubagentEffort,
+)
 from .domain import (
     ChatSchedule,
     ChatSession,
@@ -39,7 +44,7 @@ class ScheduledTurnSettings(NamedTuple):
     allow_subagents: bool
     allow_agent_messaging: bool
     max_active_subagents: int | None
-    subagent_reasoning_effort: ReasoningEffort | None
+    subagent_reasoning_effort: SubagentEffort | None
     allow_cloud_tool_results: bool
     # The newest turn's knowledge choice. A turn that turns knowledge off in
     # a harness conversation that had it on changes the native tool list,
@@ -252,8 +257,8 @@ class ChatScheduleService:
             allow_agent_messaging=bool(chosen("allow_agent_messaging")),
             max_active_subagents=subagent_limit(chosen("max_active_subagents")),
             subagent_reasoning_effort=(
-                cast(ReasoningEffort, chosen("subagent_reasoning_effort"))
-                if chosen("subagent_reasoning_effort") in REASONING_EFFORTS
+                cast(SubagentEffort, chosen("subagent_reasoning_effort"))
+                if chosen("subagent_reasoning_effort") in SUBAGENT_EFFORTS
                 else None
             ),
             # The operator already confirmed tool-result transfer for the turn

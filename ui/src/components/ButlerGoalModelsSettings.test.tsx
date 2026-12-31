@@ -143,15 +143,17 @@ it("opens a goal of its own for a stage once the condition is written, and turns
 });
 
 it("offers subagents only the efforts Core can run them at", async () => {
-  workspace.harnesses[0].modelOptions[0].reasoningEfforts.push({ id: "max" });
+  workspace.harnesses[0].modelOptions[0].reasoningEfforts.push({ id: "max" }, { id: "ultra" });
   try {
     request.mockImplementation(async () => snapshot({ stages: [{ stage: "Build", main: { backend: "harness", profile_id: "claude", model: "opus" }, subagents: { backend: "harness", profile_id: "claude", model: "opus" } }] }));
     render(<ButlerGoalModelsSettings api={api} />);
     const options = (select: HTMLElement) => within(select).getAllByRole("option").map((option) => (option as HTMLOptionElement).value);
     expect(options(await screen.findByRole("combobox", { name: "Build main agent effort" }))).toContain("max");
-    expect(options(screen.getByRole("combobox", { name: "Build bulk subagents effort" }))).not.toContain("max");
+    const bulk = options(screen.getByRole("combobox", { name: "Build bulk subagents effort" }));
+    expect(bulk).toContain("max");
+    expect(bulk).not.toContain("ultra");
   } finally {
-    workspace.harnesses[0].modelOptions[0].reasoningEfforts.pop();
+    workspace.harnesses[0].modelOptions[0].reasoningEfforts.splice(2);
   }
 });
 
@@ -277,4 +279,25 @@ it("discards an unsaved bulk check-in, also when it was left empty", async () =>
   await userEvent.click(discard);
   expect(checkIn).toHaveValue(150);
   expect(discard).toBeDisabled();
+});
+
+it("gives one listed model its own subagents, keeps them when the model changes, and hands them back to the stage", async () => {
+  request.mockImplementation(async (_path: string, init?: { method?: string; body?: string }) => {
+    if (init?.method === "PUT") return snapshot({ stages: JSON.parse(init.body ?? "{}").stages, revision: 4 });
+    return snapshot({ stages: [{ stage: "Build", main: { backend: "provider", profile_id: "router", model: "flash" }, alternatives: [{ backend: "harness", profile_id: "claude", model: "opus", effort: "high" }] }] });
+  });
+  render(<ButlerGoalModelsSettings api={api} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Own subagents for Build model 2" }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Build model 2 subagents" }), "harness|claude|sonnet");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Build model 2" }), "harness|claude|sonnet");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  const puts = () => request.mock.calls.filter(([, init]) => init?.method === "PUT").map(([, init]) => JSON.parse(init.body).stages[0]);
+  await waitFor(() => expect(puts()).toHaveLength(1));
+  expect(puts()[0].alternatives[0].subagents).toEqual({ backend: "harness", profile_id: "claude", model: "sonnet", effort: null });
+  expect(puts()[0].main).not.toHaveProperty("subagents");
+  expect(puts()[0].subagents).toBeNull();
+  await userEvent.click(await screen.findByRole("button", { name: "Own subagents for Build model 2" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(puts()).toHaveLength(2));
+  expect(puts()[1].alternatives[0]).not.toHaveProperty("subagents");
 });

@@ -130,6 +130,11 @@ Policy shape:
   had (`pinned_deep_subagents` in the routing state) and keeps it; a goal
   pinned before tiers existed follows its route's deep tier. Without one,
   deep work runs on bulk and the start result says so.
+- A model a Goal models row lists may carry its own `subagents`. Its route then
+  uses them for the bulk and the deep tier, on the profile they name; the
+  row's other models keep the row's tiers. `max` effort is for harness
+  subagents only. A Core from before this field cannot read a row that sets
+  it (an unset one is not written), so clear it before rolling code back.
 - A Goal models row's subagent effort is kept for harness subagents too, when
   the row names its subagents. Subagents that only follow the main agent, or a
   fallback, are not forced to its effort. In a row with several models, bulk

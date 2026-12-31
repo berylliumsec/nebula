@@ -209,10 +209,11 @@ import type {
   StructuredResultStats,
   StructuredResultSummary,
   ReasoningEffort,
+  SubagentEffort,
   ChatSubagentStatus,
   ChatSubagentView,
 } from "./types";
-import { REASONING_EFFORTS } from "./types";
+import { REASONING_EFFORTS, SUBAGENT_EFFORTS } from "./types";
 import { subagentLimit } from "./subagentLimits";
 import { parseExactJson } from "./exactJson";
 import { websocketAuthProtocol } from "./events";
@@ -4474,12 +4475,12 @@ function chatSessionSubagents(
 ): Pick<ChatSessionSummary, "allowSubagents" | "subagentProviderId" | "subagentHarnessId" | "subagentModel" | "subagentLimit" | "subagentReasoningEffort"> {
   const setting = metadata?.provider_subagent;
   const savedEffort = metadata?.subagent_reasoning_effort;
-  const subagentReasoningEffort = REASONING_EFFORTS.includes(savedEffort as ReasoningEffort)
-    ? savedEffort as ReasoningEffort : undefined;
+  const subagentReasoningEffort = SUBAGENT_EFFORTS.includes(savedEffort as SubagentEffort)
+    ? savedEffort as SubagentEffort : undefined;
   if (setting && typeof setting === "object") {
     const { provider_profile_id: providerId, harness_profile_id: harnessId, model, max_active: limit, reasoning_effort: settingEffort } = setting as Record<string, unknown>;
     if ((typeof providerId === "string" || typeof harnessId === "string") && typeof model === "string") {
-      return { allowSubagents: true, subagentProviderId: typeof providerId === "string" ? providerId : undefined, subagentHarnessId: typeof harnessId === "string" ? harnessId : undefined, subagentModel: model, subagentLimit: subagentLimit(limit), subagentReasoningEffort: REASONING_EFFORTS.includes(settingEffort as ReasoningEffort) ? settingEffort as ReasoningEffort : subagentReasoningEffort };
+      return { allowSubagents: true, subagentProviderId: typeof providerId === "string" ? providerId : undefined, subagentHarnessId: typeof harnessId === "string" ? harnessId : undefined, subagentModel: model, subagentLimit: subagentLimit(limit), subagentReasoningEffort: SUBAGENT_EFFORTS.includes(settingEffort as SubagentEffort) ? settingEffort as SubagentEffort : subagentReasoningEffort };
     }
   }
   return { allowSubagents: metadata?.allow_subagents === true, subagentLimit: subagentLimit(metadata?.max_active_subagents), subagentReasoningEffort };
@@ -11012,7 +11013,7 @@ export class ApiClient {
     allowSubagents?: boolean;
     allowAgentMessaging?: boolean;
     maxActiveSubagents?: number;
-    subagentReasoningEffort?: ReasoningEffort;
+    subagentReasoningEffort?: SubagentEffort;
     objective: string;
     completionCriteria: string[];
     plan?: string[];

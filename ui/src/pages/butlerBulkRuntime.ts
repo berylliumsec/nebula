@@ -1,6 +1,6 @@
 import type { ApiClient } from "../api/client";
 import type { ButlerBoardItem } from "../api/butlerBoard";
-import { REASONING_EFFORTS, type ChatSessionSummary, type HarnessProfile, type ProviderHealth, type ReasoningEffort } from "../api/types";
+import { REASONING_EFFORTS, type ChatSessionSummary, type HarnessProfile, type ProviderHealth, type ReasoningEffort, type SubagentEffort } from "../api/types";
 
 /**
  * Bulk runtime switching on the Butler board: plan what each selected goal
@@ -39,7 +39,7 @@ export interface SubagentPatch {
   subagentProviderId?: string | null;
   subagentHarnessProfileId?: string | null;
   subagentModel?: string | null;
-  subagentReasoningEffort?: ReasoningEffort | null;
+  subagentReasoningEffort?: SubagentEffort | null;
 }
 
 export interface ChatRuntime {
