@@ -132,6 +132,7 @@
 
 .models li {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 6px;
   min-width: 0;
@@ -140,6 +141,19 @@
 .models li > div {
   flex: 1;
   min-width: 0;
+}
+
+.models li > .own {
+  display: flex;
+  flex: 1 0 100%;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0 6px 20px;
+}
+
+.ownLabel {
+  color: var(--muted);
+  font-size: 0.75rem;
 }
 
 .rank {
@@ -485,4 +499,12 @@
   .goalRow > .cell > span.muted {
     padding-top: 0;
   }
+}
+
+.models button[aria-pressed="true"] { color: var(--text-strong); }
+
+/* A narrow phone gives the picker the line; its buttons follow below. */
+@media (max-width: 430px) {
+  .models li > .rank + div { flex-basis: calc(100% - 24px); }
+  .models li > button:first-of-type { margin-left: auto; }
 }

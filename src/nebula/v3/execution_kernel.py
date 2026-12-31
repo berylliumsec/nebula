@@ -592,6 +592,7 @@ from .providers import (
     ProviderFlavor,
     ProviderHealth,
     ReasoningEffort,
+    SubagentEffort,
     ProviderQuotaError,
     ProviderRefusalError,
     ProviderResponseError,
@@ -1184,7 +1185,7 @@ class ChatSessionUpdateRequest(NebulaModel):
     mcp_context_mode: Literal["on_demand", "always_loaded"] | None = None
     hook_ids: list[str] | None = Field(default=None, max_length=32)
     reasoning_effort: ReasoningEffort | None = None
-    subagent_reasoning_effort: ReasoningEffort | None = None
+    subagent_reasoning_effort: SubagentEffort | None = None
     allow_subagents: bool | None = None
     allow_agent_messaging: bool | None = None
     max_active_subagents: int | None = Field(default=None, ge=1, le=100)

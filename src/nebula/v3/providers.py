@@ -611,6 +611,12 @@ REASONING_EFFORTS: tuple[ReasoningEffort, ...] = (
     "xhigh",
 )
 
+SubagentEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+"""A chosen subagent effort. ``max`` is a harness level; a provider child never
+gets it."""
+
+SUBAGENT_EFFORTS: tuple[SubagentEffort, ...] = (*REASONING_EFFORTS, "max")
+
 
 class InstructionSectionProvenance(BaseModel):
     """Bounded Core-only ownership proof; persisted, never a provider wire field."""

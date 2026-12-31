@@ -237,7 +237,7 @@ export interface AssistantDefaults {
   subagentHarnessId: string | null;
   subagentModel: string | null;
   maxActiveSubagents: number | null;
-  subagentReasoningEffort: ReasoningEffort | null;
+  subagentReasoningEffort: SubagentEffort | null;
   allowAgentMessaging: boolean;
 }
 
@@ -2042,7 +2042,7 @@ export interface ChatCompletionRequest {
    */
   allowSubagents?: boolean;
   /** Force every new child to this level; absent lets the delegating model choose. */
-  subagentReasoningEffort?: ReasoningEffort;
+  subagentReasoningEffort?: SubagentEffort;
   /** Let this independent main agent discover and message opted-in project peers. */
   allowAgentMessaging?: boolean;
   /** Harness chats: the provider profile their subagents run on. */
@@ -2068,7 +2068,7 @@ export interface PendingProviderSubagent {
   model: string;
   /** How many subagents may run at once; absent means no limit. */
   maxActive?: number;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: SubagentEffort;
 }
 
 export interface ChatRuntimeSwitchPreflight {
@@ -2097,6 +2097,9 @@ export interface ChatRuntimeSwitchPreflight {
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export const REASONING_EFFORTS: ReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+/** What a setting may choose for subagents: `max` runs on a harness only. */
+export type SubagentEffort = ReasoningEffort | "max";
+export const SUBAGENT_EFFORTS: SubagentEffort[] = [...REASONING_EFFORTS, "max"];
 
 export interface ChatGoalCompletionProposal {
   summary: string;
@@ -2627,7 +2630,7 @@ export interface ChatSessionSummary {
   subagentProviderId?: Identifier;
   subagentHarnessId?: Identifier;
   subagentModel?: string;
-  subagentReasoningEffort?: ReasoningEffort;
+  subagentReasoningEffort?: SubagentEffort;
   /** The operator's running-at-once subagent limit; absent means no limit. */
   subagentLimit?: number;
   archivedAt?: string;
@@ -2664,7 +2667,7 @@ export interface ChatAssistantConfig {
   subagentProviderId?: Identifier;
   subagentHarnessProfileId?: Identifier;
   subagentModel?: string;
-  subagentReasoningEffort?: ReasoningEffort;
+  subagentReasoningEffort?: SubagentEffort;
 }
 
 export interface ChatTaskPlan {
@@ -3121,7 +3124,7 @@ export interface ChatSessionAssistantSettingsRequest {
   subagentProviderId?: Identifier;
   subagentHarnessId?: Identifier;
   subagentModel?: string;
-  subagentReasoningEffort?: ReasoningEffort | null;
+  subagentReasoningEffort?: SubagentEffort | null;
   expectedRevision?: number;
 }
 

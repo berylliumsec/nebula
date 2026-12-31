@@ -185,6 +185,7 @@ import type {
   ToolOutputReadResult,
   ToolOutputSearchResult,
   ReasoningEffort,
+  SubagentEffort,
 } from "../api/types";
 import { REASONING_EFFORTS } from "../api/types";
 import { loadProjectMcpServers } from "../mcpTools";
@@ -1622,7 +1623,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const [subagentModel, setSubagentModel] = useState("");
   // How many subagents may run at once; undefined is no limit.
   const [subagentLimit, setSubagentLimit] = useState<number>();
-  const [subagentReasoningEffort, setSubagentReasoningEffort] = useState<ReasoningEffort>();
+  const [subagentReasoningEffort, setSubagentReasoningEffort] = useState<SubagentEffort>();
 
   const harnessesLoaded = resourceStatus.harnesses.state !== "loading";
   const runtimeProfilesLoading = workspaceState === "bootstrapping"

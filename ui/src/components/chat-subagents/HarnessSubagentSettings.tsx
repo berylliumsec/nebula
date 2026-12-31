@@ -1,5 +1,5 @@
 import type { HarnessProfile, ProviderHealth } from "../../api/types";
-import type { ReasoningEffort } from "../../api/types";
+import type { ReasoningEffort, SubagentEffort } from "../../api/types";
 import { providerModelVerification } from "../../api/providerCapabilities";
 import { providerDefaultModel } from "../../api/runtimeDefaults";
 import { SubagentLimitField, subagentLimitLabel } from "./SubagentLimitField";
@@ -12,7 +12,7 @@ export interface HarnessSubagentChoice {
   model: string;
   /** How many subagents may run at once; absent means no limit. */
   limit?: number;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: SubagentEffort;
 }
 
 interface HarnessSubagentSettingsProps {
@@ -24,6 +24,11 @@ interface HarnessSubagentSettingsProps {
   harnessName: string;
   disabled?: boolean;
   onChange: (choice: HarnessSubagentChoice) => void;
+}
+
+/** `max` runs on a harness only, so a provider child does not keep it. */
+function providerEffort(effort?: SubagentEffort): ReasoningEffort | undefined {
+  return effort === "max" ? undefined : effort;
 }
 
 /** Providers a harness chat can hand project work to. */
@@ -117,7 +122,7 @@ export function HarnessSubagentSettings({ providers, harnesses = [], choice, har
             onChange({ ...choice, providerId: "", harnessId: id, model: next?.defaultModel ?? next?.models[0] ?? "", reasoningEffort: undefined });
           } else {
             const next = eligible.find((item) => item.id === id);
-            onChange({ ...choice, providerId: id, harnessId: undefined, model: next ? providerDefaultModel(next) : "" });
+            onChange({ ...choice, providerId: id, harnessId: undefined, model: next ? providerDefaultModel(next) : "", reasoningEffort: providerEffort(choice.reasoningEffort) });
           }
         }}>
           {!choice.providerId && !choice.harnessId && <option value="provider:">Choose a runtime</option>}
@@ -154,7 +159,7 @@ export function HarnessSubagentSettings({ providers, harnesses = [], choice, har
       </label>
     </div>}
     {choice.enabled && !choice.harnessId && <SubagentEffortField
-      effort={choice.reasoningEffort}
+      effort={providerEffort(choice.reasoningEffort)}
       disabled={disabled}
       onChange={(reasoningEffort) => onChange({ ...choice, reasoningEffort })}
     />}

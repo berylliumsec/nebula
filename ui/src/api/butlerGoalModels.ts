@@ -12,6 +12,11 @@ export interface GoalModelRuntime {
   cyber_access_program?: CyberAccessProgram | null;
 }
 
+/** A model a stage lists; its own subagents, when set, replace the stage's bulk and deep tiers. */
+export interface GoalModelChoice extends GoalModelRuntime {
+  subagents?: GoalModelRuntime | null;
+}
+
 /**
  * A Work stage label and its runtimes; an unset main follows Any stage.
  * `alternatives` are further models the stage allows: a goal on `main` or any
@@ -19,8 +24,8 @@ export interface GoalModelRuntime {
  */
 export interface GoalModelRow {
   stage: string;
-  main?: GoalModelRuntime | null;
-  alternatives?: GoalModelRuntime[];
+  main?: GoalModelChoice | null;
+  alternatives?: GoalModelChoice[];
   /** The bulk subagent tier; unset runs subagents on the main runtime. */
   subagents?: GoalModelRuntime | null;
   /** The deep subagent tier for reasoning-heavy work; unset uses bulk. */

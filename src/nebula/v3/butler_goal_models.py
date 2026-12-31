@@ -44,12 +44,14 @@ from .domain import (
     ChatSession,
     Engagement,
     EngagementStatus,
+    GoalModelChoice,
     GoalModelRow,
     GoalModelRuntime,
     HarnessProfile,
     ProviderProfile,
     utc_now,
 )
+from .providers import SUBAGENT_EFFORTS
 from .storage import NebulaStore, NotFoundError
 from .stored_entities import decode_stored
 
@@ -205,7 +207,8 @@ def _route_subagents(
     """
 
     harness = runtime.backend == "harness"
-    effort = runtime.effort if runtime.effort in _PROVIDER_EFFORTS else None
+    allowed = SUBAGENT_EFFORTS if harness else _PROVIDER_EFFORTS
+    effort = runtime.effort if runtime.effort in allowed else None
     if harness and not chosen:
         effort = None
     return {
@@ -218,7 +221,15 @@ def _route_subagents(
     }
 
 
-def subagents_on(row: GoalModelRow, runtime: GoalModelRuntime) -> GoalModelRuntime:
+def chosen_subagents(
+    row: GoalModelRow, runtime: GoalModelChoice
+) -> GoalModelRuntime | None:
+    """The bulk runtime chosen for goals on ``runtime``: its own, else the row's."""
+
+    return runtime.subagents or row.subagents
+
+
+def subagents_on(row: GoalModelRow, runtime: GoalModelChoice) -> GoalModelRuntime:
     """The bulk runtime of a goal of ``row`` that runs on ``runtime``.
 
     A row that lists several models may list one model once per account. Bulk
@@ -226,6 +237,8 @@ def subagents_on(row: GoalModelRow, runtime: GoalModelRuntime) -> GoalModelRunti
     not stay behind on an account that has run out.
     """
 
+    if runtime.subagents is not None:
+        return runtime.subagents
     bulk = row.subagents
     if bulk is None:
         return runtime
@@ -238,9 +251,9 @@ def subagents_on(row: GoalModelRow, runtime: GoalModelRuntime) -> GoalModelRunti
     return bulk
 
 
-def bulk_for(row: GoalModelRow, runtime: GoalModelRuntime) -> dict[str, Any]:
+def bulk_for(row: GoalModelRow, runtime: GoalModelChoice) -> dict[str, Any]:
     return _route_subagents(
-        subagents_on(row, runtime), chosen=row.subagents is not None
+        subagents_on(row, runtime), chosen=chosen_subagents(row, runtime) is not None
     )
 
 
@@ -254,7 +267,7 @@ def policy_from_rows(
     routes: list[dict[str, Any]] = []
     taken = {DEFAULT_ROUTE}
 
-    def add(name: str, labels: list[str], row: GoalModelRow, main: GoalModelRuntime) -> None:
+    def add(name: str, labels: list[str], row: GoalModelRow, main: GoalModelChoice) -> None:
         fallback = f"{name}.fallback" if row.fallback is not None else None
         deep = (
             _route_subagents(row.deep_subagents)
@@ -272,13 +285,16 @@ def policy_from_rows(
                 }
             )
 
-        def one(route_name: str, stages: list[str], runtime: GoalModelRuntime) -> dict[str, Any]:
+        def one(route_name: str, stages: list[str], runtime: GoalModelChoice) -> dict[str, Any]:
             route: dict[str, Any] = {
                 "name": route_name,
                 "stages": stages,
                 "main": _route_main(runtime),
                 "subagents": bulk_for(row, runtime),
-                "deep_subagents": deep,
+                # A model's own subagents run both tiers.
+                "deep_subagents": _route_subagents(runtime.subagents)
+                if runtime.subagents is not None
+                else deep,
             }
             if fallback is not None and runtime.backend == "harness":
                 route["fallback"] = fallback
@@ -425,16 +441,13 @@ async def validate_rows(
             runtime = getattr(row, part)
             if runtime is not None:
                 await _validate_runtime(store, runtime, f"{name} {part}")
-                if (
-                    part in {"subagents", "deep_subagents"}
-                    and runtime.effort
-                    and runtime.effort not in _PROVIDER_EFFORTS
-                ):
-                    raise GoalModelsError(
-                        f"{name} {part}: subagents cannot run at "
-                        f"{runtime.effort!r} effort; choose one of "
-                        + ", ".join(_PROVIDER_EFFORTS)
-                    )
+                if part in {"subagents", "deep_subagents"}:
+                    _check_subagent_effort(runtime, f"{name} {part}")
+        for index, choice in enumerate([row.main, *row.alternatives], start=1):
+            if choice is not None and choice.subagents is not None:
+                where = f"{name} model {index} subagents"
+                await _validate_runtime(store, choice.subagents, where)
+                _check_subagent_effort(choice.subagents, where)
         if row.handoff is not None and (name == "Any stage" or row.main is None):
             raise GoalModelsError(
                 f"{name}: a goal of its own needs a stage row with a main runtime"
@@ -462,6 +475,14 @@ async def validate_rows(
     except ValueError as exc:
         # Never save rows routing cannot load: they would stop all routing.
         raise GoalModelsError(f"Goal routing cannot use these rows: {exc}") from exc
+
+
+def _check_subagent_effort(runtime: GoalModelRuntime, where: str) -> None:
+    if runtime.effort and runtime.effort not in SUBAGENT_EFFORTS:
+        raise GoalModelsError(
+            f"{where}: subagents cannot run at {runtime.effort!r} effort; "
+            "choose one of " + ", ".join(SUBAGENT_EFFORTS)
+        )
 
 
 def _runtime_key(runtime: GoalModelRuntime) -> tuple[str, str, str]:
@@ -494,11 +515,15 @@ def render_rows(
     def line(label: str, row: GoalModelRow | None) -> str:
         if row is None or row.main is None:
             return f"- {label}: as Any stage"
-        text = f"- {label}: {describe_runtime(row.main, names)}"
-        if row.alternatives:
-            text += "".join(
-                f", or {describe_runtime(other, names)}" for other in row.alternatives
+
+        def listed(choice: GoalModelChoice) -> str:
+            own = choice.subagents
+            return describe_runtime(choice, names) + (
+                f" (its subagents {describe_runtime(own, names)})" if own else ""
             )
+
+        text = f"- {label}: {listed(row.main)}"
+        text += "".join(f", or {listed(other)}" for other in row.alternatives)
         bulk = (
             describe_runtime(row.subagents, names)
             if row.subagents is not None

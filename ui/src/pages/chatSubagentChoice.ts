@@ -1,5 +1,5 @@
 import type { ChatCompletionRequest } from "../api/types";
-import type { ReasoningEffort } from "../api/types";
+import type { SubagentEffort } from "../api/types";
 
 /** The composer's Subagents choice. */
 export interface ComposerSubagentChoice {
@@ -11,7 +11,7 @@ export interface ComposerSubagentChoice {
   model: string;
   /** How many subagents may run at once; absent means no limit. */
   limit?: number;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: SubagentEffort;
 }
 
 type SubagentRequestFields = Pick<

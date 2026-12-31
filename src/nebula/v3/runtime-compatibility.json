@@ -1,7 +1,7 @@
 {
   "format": "nebula.runtime-compatibility/v1",
   "migration_tree_sha256": "be1b9de14f6e677b813320d03320973a1679a11d04f710b1eb8187c180950162",
-  "entity_fields_sha256": "7bf87084f08d376d435ae743c0bf1450443dcd802393e1079dc288cede345789",
+  "entity_fields_sha256": "9f17062a948d06b1c20293f69ec1b74d056479f04c27a4750bf543b96e0e5247",
   "entity_fields_tolerant_baseline_sha256": "6e3a99c5633c1c95ba21104250205d4dddc507be09a34e4dadd22645e1156922",
   "manifest": {
     "schema_family": 5,

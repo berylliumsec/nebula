@@ -176,7 +176,7 @@ class RouteSubagents(_Strict):
     harness_profile_id: str | None = Field(default=None, min_length=1, max_length=200)
     model: str = Field(min_length=1, max_length=500)
     reasoning_effort: (
-        Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None
+        Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None
     ) = None
     # Only for goals that already allow subagents: the route sets where they
     # run but never turns subagents on (or off) for a goal.
@@ -186,6 +186,8 @@ class RouteSubagents(_Strict):
     def one_runtime(self) -> "RouteSubagents":
         if bool(self.provider_id) == bool(self.harness_profile_id):
             raise ValueError("subagents name one of provider_id or harness_profile_id")
+        if self.provider_id and self.reasoning_effort == "max":
+            raise ValueError("max subagent effort applies to a harness only")
         return self
 
 
@@ -203,7 +205,7 @@ class Route(_Strict):
     # Other routes a goal of this route's stages may also run on. A goal on
     # any of them is in policy; one on none moves to this route (the first
     # choice). The Goal models setting lists them per stage row.
-    alternatives: list[str] = Field(default_factory=list, max_length=7)
+    alternatives: list[str] = Field(default_factory=list, max_length=15)
     fallback_cooldown_seconds: int = Field(
         default=DEFAULT_COOLDOWN_SECONDS, ge=0, le=86_400
     )
@@ -216,8 +218,8 @@ class Promotion(_Strict):
 
 class RoutingPolicy(_Strict):
     # Goal models expands to one route per listed model and fallback: up to 65
-    # rows of 8 models and a fallback each.
-    routes: list[Route] = Field(min_length=1, max_length=640)
+    # rows of 16 models and a fallback each.
+    routes: list[Route] = Field(min_length=1, max_length=1_200)
     promotion: Promotion | None = None
     projects: list[str] = Field(min_length=1, max_length=200)
     goals: list[str] = Field(default_factory=list, max_length=500)

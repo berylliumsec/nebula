@@ -318,6 +318,7 @@ from .model_refusal import (
 from .project_reads import stored_chat_message_page
 from .providers import (
     ReasoningEffort,
+    SubagentEffort,
     ModelMessage,
     ModelProvider,
     ModelRequest,
@@ -782,7 +783,7 @@ class PendingProviderSubagent(NebulaModel):
     harness_profile_id: str | None = Field(default=None, max_length=200)
     model: str = Field(default="", max_length=500)
     max_active: int | None = Field(default=None, ge=1, le=SUBAGENT_LIMIT_CEILING)
-    reasoning_effort: ReasoningEffort | None = None
+    reasoning_effort: SubagentEffort | None = None
 
 
 def _omitted_image_text(content: str, images: list[ChatContentBlock]) -> str:
@@ -1017,7 +1018,7 @@ class ChatCompletionRequest(NebulaModel):
         default=None, ge=1, le=SUBAGENT_LIMIT_CEILING
     )
     # When set, this level overrides the delegating model's choice for children.
-    subagent_reasoning_effort: ReasoningEffort | None = None
+    subagent_reasoning_effort: SubagentEffort | None = None
     # Harness chats: the provider model their subagents run on. Provider chats
     # ignore these; their children share the chat's own model.
     subagent_provider_id: str | None = Field(default=None, max_length=200)

@@ -177,6 +177,41 @@ async def test_deep_tier_start_runs_on_the_deep_runtime_or_says_it_used_bulk(tmp
     await chat.shutdown()
 
 
+async def test_a_harness_subagent_starts_at_its_max_effort(tmp_path):
+    store, _, _, chat = await _setup(tmp_path, RoutedProvider([], []))
+    parent = await _turn(
+        store,
+        await _session(store),
+        status=ChatTurnStatus.ROUTING,
+        request_snapshot={
+            "allow_subagents": True,
+            "provider_subagent": {
+                "harness_profile_id": "codex",
+                "model": "small",
+                "reasoning_effort": "max",
+            },
+        },
+    )
+    started: list = []
+
+    class Runtime:
+        async def create_session(self, **values):
+            started.append(values)
+            raise RuntimeError("stop before the harness")
+
+    async def allowed(*_args):
+        return {}
+
+    chat.subagents.harness_runtime = Runtime()  # type: ignore[assignment]
+    chat.subagents.validate_harness_setting = allowed  # type: ignore[method-assign]
+    with pytest.raises(Exception):
+        await chat.subagents.start(
+            _invocation(parent, tmp_path, "max"), task="Map it.", name=None, context=None
+        )
+    assert (started[0]["model"], started[0]["reasoning_effort"]) == ("small", "max")
+    await chat.shutdown()
+
+
 async def test_bulk_check_in_signals_once_and_never_stops_the_subagent(tmp_path):
     store, _, _, chat = await _setup(tmp_path, RoutedProvider([], []))
     await store.create(ButlerGoalModels(id=GOAL_MODELS_ID, bulk_check_in_tool_calls=3))

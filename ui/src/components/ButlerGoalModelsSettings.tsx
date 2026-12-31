@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Copy, Plus, RotateCcw, X } from "lucide-react";
+import { Copy, Network, Plus, RotateCcw, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
 import {
   BUTLER_GOAL_MODELS_CHANGED_EVENT,
@@ -8,12 +8,13 @@ import {
   saveButlerGoalModels,
   type ButlerGoalModels,
   type CyberAccessProgram,
+  type GoalModelChoice,
   type GoalModelRow,
   type GoalModelRuntime,
   type GoalModelsGoal,
   type GoalStageHandoff,
 } from "../api/butlerGoalModels";
-import { REASONING_EFFORTS, type HarnessProfile, type ProviderHealth } from "../api/types";
+import { REASONING_EFFORTS, SUBAGENT_EFFORTS, type HarnessProfile, type ProviderHealth } from "../api/types";
 import { providerPickableModels } from "../api/providerRuntime";
 import { logCaughtDiagnostic } from "../diagnostics/logger";
 import { useWorkspace } from "../state/WorkspaceContext";
@@ -23,9 +24,9 @@ import styles from "./ButlerGoalModelsSettings.module.css";
 
 type Part = "main" | "subagents" | "deep_subagents" | "fallback";
 /** In the editor a just-added model slot is null until a model is picked. */
-type DraftRow = Omit<GoalModelRow, "alternatives"> & { alternatives?: (GoalModelRuntime | null)[] };
+type DraftRow = Omit<GoalModelRow, "alternatives"> & { alternatives?: (GoalModelChoice | null)[] };
 type Rows = { default: DraftRow; stages: Record<string, DraftRow> };
-const MAX_MODELS = 8;
+const MAX_MODELS = 16;
 
 const CYBER_LABELS: Record<CyberAccessProgram, string> = {
   standard: "Standard",
@@ -65,7 +66,7 @@ function missesCheck(row: DraftRow): boolean {
 
 function payload(rows: Rows, order: string[]): { default: GoalModelRow | null; stages: GoalModelRow[] } {
   const clean = (row: DraftRow): GoalModelRow => {
-    const alternatives = row.main ? (row.alternatives ?? []).filter((item): item is GoalModelRuntime => Boolean(item)) : [];
+    const alternatives = row.main ? (row.alternatives ?? []).filter((item): item is GoalModelChoice => Boolean(item)) : [];
     const handoff = row.main ? cleanHandoff(row.handoff) : undefined;
     return {
       stage: row.stage,
@@ -158,9 +159,10 @@ export function RuntimePicker({ id, label, value, empty, harnesses, providers, d
   }, [harnesses, providers]);
   const current = value ? encode(value) : "";
   const listed = groups.some((group) => group.items.some((item) => item.choices.some((choice) => choice.value === current)));
-  const runs = (effort: string) => !forSubagents || (REASONING_EFFORTS as string[]).includes(effort);
+  const runs = (effort: string) => !forSubagents || (SUBAGENT_EFFORTS as string[]).includes(effort);
   const efforts = modelOnly ? [] : effortsFor(harnesses, value).filter(runs);
-  const programs = modelOnly && !allowCyberAccess ? [] : harnessOption(harnesses, value)?.cyberAccessPrograms ?? [];
+  // Subagents take their goal's cyber access.
+  const programs = forSubagents || (modelOnly && !allowCyberAccess) ? [] : harnessOption(harnesses, value)?.cyberAccessPrograms ?? [];
   const warning = unavailable(value, harnesses, providers);
   const pick = (encoded: string) => {
     if (!encoded) { onChange(null); return; }
@@ -342,6 +344,24 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     void navigator.clipboard?.writeText(data.template).then(() => setNotice("Template copied."), () => setNotice(`Copy ${data.template} into BUTLER.md.`));
   };
 
+  /** A picked model keeps its line's own subagents. */
+  const keepOwn = (next: GoalModelRuntime | null, previous?: GoalModelChoice | null): GoalModelChoice | null =>
+    next && previous?.subagents ? { ...next, subagents: previous.subagents } : next;
+  const ownToggle = (name: string, choice: GoalModelChoice, set: (choice: GoalModelChoice) => void) => {
+    const { subagents, ...model } = choice;
+    return <button type="button" className="icon-button subtle" disabled={!editable} aria-label={`Own subagents for ${name}`} aria-pressed={Boolean(subagents)} title={subagents ? "Use the stage's subagents" : "Own subagents"}
+      onClick={() => set(subagents ? model : { ...model, subagents: { backend: model.backend, profile_id: model.profile_id, model: model.model, effort: null } })}>
+      <Network size={14} aria-hidden="true" />
+    </button>;
+  };
+  const ownPicker = (id: string, name: string, choice: GoalModelChoice, set: (choice: GoalModelChoice) => void) => {
+    const { subagents, ...model } = choice;
+    return subagents ? <div className={styles.own}>
+      <span className={styles.ownLabel}>Its subagents</span>
+      <RuntimePicker id={`${id}-subagents`} label={`${name} subagents`} value={subagents} empty="Use the stage's subagents" harnesses={harnesses} providers={providers} disabled={!editable} forSubagents onChange={(next) => set(next ? { ...model, subagents: next } : model)} />
+    </div> : null;
+  };
+
   const renderRow = (label: string | null) => {
     const row = label === null ? rows.default : rows.stages[key(label)];
     const name = label ?? "Any stage";
@@ -360,12 +380,16 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
         <ol className={styles.models}>
           <li>
             {alternatives.length > 0 && <span className={styles.rank} aria-hidden="true">1</span>}
-            <RuntimePicker id={`${idBase}-main`} label={`${name} main agent`} value={row?.main} empty={label === null ? "Not set (goals keep theirs)" : "Use Any stage"} harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "main", runtime)} />
+            <RuntimePicker id={`${idBase}-main`} label={`${name} main agent`} value={row?.main} empty={label === null ? "Not set (goals keep theirs)" : "Use Any stage"} harnesses={harnesses} providers={providers} disabled={!editable} onChange={(runtime) => update(label, "main", keepOwn(runtime, row?.main))} />
+            {row?.main && ownToggle(`${name} main agent`, row.main, (next) => update(label, "main", next))}
+            {row?.main && ownPicker(`${idBase}-main`, `${name} main agent`, row.main, (next) => update(label, "main", next))}
           </li>
           {alternatives.map((runtime, index) => <li key={index}>
             <span className={styles.rank} aria-hidden="true">{index + 2}</span>
-            <RuntimePicker id={`${idBase}-model-${index + 2}`} label={`${name} model ${index + 2}`} value={runtime} empty="Choose a model" harnesses={harnesses} providers={providers} disabled={!editable} onChange={(next) => setAlternative(label, index, next)} />
+            <RuntimePicker id={`${idBase}-model-${index + 2}`} label={`${name} model ${index + 2}`} value={runtime} empty="Choose a model" harnesses={harnesses} providers={providers} disabled={!editable} onChange={(next) => setAlternative(label, index, keepOwn(next, runtime))} />
+            {runtime && ownToggle(`${name} model ${index + 2}`, runtime, (next) => setAlternative(label, index, next))}
             <button type="button" className="icon-button subtle" disabled={!editable} onClick={() => setAlternative(label, index, undefined)} aria-label={`Remove ${name} model ${index + 2}`} title="Remove model"><X size={14} aria-hidden="true" /></button>
+            {runtime && ownPicker(`${idBase}-model-${index + 2}`, `${name} model ${index + 2}`, runtime, (next) => setAlternative(label, index, next))}
           </li>)}
         </ol>
         {row?.main && alternatives.length + 1 < MAX_MODELS && <button type="button" className={`button quiet ${styles.add}`} disabled={!editable} onClick={() => setAlternative(label, alternatives.length, null)} aria-label={`Add a model to ${name}`}><Plus size={14} aria-hidden="true" /> Add model</button>}
