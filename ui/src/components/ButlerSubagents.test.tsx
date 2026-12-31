@@ -65,14 +65,14 @@ describe("Butler subagents", () => {
     await user.type(screen.getByRole("spinbutton", { name: "Running at once" }), "3");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(updateChatAssistantConfig).toHaveBeenLastCalledWith("control", 2,
-      { reasoningEffort: null, allowSubagents: true, maxActiveSubagents: 3 }));
+      { allowSubagents: true, maxActiveSubagents: 3 }));
     expect(await screen.findByText("Saved. Applies to Butler’s next message.")).toBeInTheDocument();
 
     await user.click(toggle);
     expect(screen.queryByRole("spinbutton", { name: "Running at once" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(updateChatAssistantConfig).toHaveBeenLastCalledWith("control", 2,
-      { reasoningEffort: null, allowSubagents: false, maxActiveSubagents: null }));
+      { allowSubagents: false, maxActiveSubagents: null }));
     await waitFor(() => expect(screen.getByRole("checkbox", { name: /Delegate longer work to subagents/ })).not.toBeChecked());
   });
 
