@@ -4990,7 +4990,7 @@
     },
     {
       "key": "ui/src/components/NebulaControlAssistant.tsx::getChatAssistantConfig",
-      "count": 7
+      "count": 8
     },
     {
       "key": "ui/src/components/NebulaControlAssistant.tsx::getChatSession",
@@ -5047,6 +5047,10 @@
     {
       "key": "ui/src/components/NebulaControlAssistant.tsx::notebookFileIndex",
       "count": 5
+    },
+    {
+      "key": "ui/src/components/NebulaControlAssistant.tsx::preflightChatRuntimeSwitch",
+      "count": 1
     },
     {
       "key": "ui/src/components/NebulaControlAssistant.tsx::previewWorkspaceFile",

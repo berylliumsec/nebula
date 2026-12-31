@@ -776,7 +776,7 @@ describe("NebulaControlAssistant", () => {
     await user.click(screen.getByRole("button", {name: "Save"}));
     expect(await screen.findByText("Saved. Applies to Butler’s next message and scheduled check.")).toBeInTheDocument();
     expect(updateChatAssistantConfig).toHaveBeenCalledWith("control", 3,
-      {harnessReasoningEffort: "max", harnessCyberAccessProgram: "daybreakBlue", allowSubagents: false});
+      {harnessReasoningEffort: "max", harnessCyberAccessProgram: "daybreakBlue"});
     await user.type(screen.getByRole("textbox", {name: "Ask Butler a question"}), "Continue{enter}");
     await waitFor(() => expect(streamChat).toHaveBeenLastCalledWith(expect.objectContaining({
       harnessReasoningEffort: "max", harnessCyberAccessProgram: "daybreakBlue",
@@ -818,7 +818,7 @@ describe("NebulaControlAssistant", () => {
     await user.click(screen.getByRole("button", {name: "Save"}));
     expect(screen.getByText("Saved for Butler’s first message and scheduled check.")).toBeInTheDocument();
     expect(updateChatAssistantConfig).toHaveBeenCalledWith("control", 1,
-      { harnessReasoningEffort: "high", harnessCyberAccessProgram: "daybreakBlue", allowSubagents: false });
+      { harnessReasoningEffort: "high", harnessCyberAccessProgram: "daybreakBlue" });
     await user.type(screen.getByRole("textbox", {name: "Ask Butler a question"}), "Start work{enter}");
     await waitFor(() => expect(streamChat).toHaveBeenCalledWith(expect.objectContaining({
       controlAssistant: true, harnessReasoningEffort: "high", harnessCyberAccessProgram: "daybreakBlue",
@@ -953,6 +953,7 @@ describe("NebulaControlAssistant", () => {
     await user.click(screen.getByRole("button", { name: "Open Butler" }));
     await user.click(screen.getByRole("button", { name: "Butler settings" }));
     await waitFor(() => expect(effort()).toHaveValue("low"));
+    await user.selectOptions(effort(), "max");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(updateChatAssistantConfig).toHaveBeenCalledTimes(1));
     shows("b");

@@ -81,11 +81,11 @@ export const settingCatalog: SettingCatalogEntry[] = [
   {
     id: "settings.butler-effort",
     label: "Butler model and effort",
-    description: "Choose Butler's model and reasoning effort for direct messages and scheduled checks",
+    description: "Choose Butler's model and reasoning effort for direct messages and scheduled checks; Save works while Butler is busy, and a new model starts after its current work",
     category: "Models",
     scope: "Workspace",
     target: "butler-settings",
-    keywords: ["butler", "model", "effort", "reasoning", "max", "scheduled", "background"],
+    keywords: ["butler", "model", "effort", "reasoning", "max", "scheduled", "background", "butler page settings", "settings not saving", "next model"],
   },
   {
     id: "settings.butler-activity",

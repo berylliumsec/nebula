@@ -10287,10 +10287,11 @@ export class ApiClient {
     }));
   }
 
-  getChatAssistantConfig(sessionId: string): Promise<{sessionId: string; revision: number; settings: ChatAssistantConfig}> {
-    return this.request<{session_id: string; revision: number; settings: JsonObject}>(
+  getChatAssistantConfig(sessionId: string): Promise<{sessionId: string; revision: number; settings: ChatAssistantConfig; pendingRuntimeSwitch?: import("./types").PendingRuntimeSwitch}> {
+    return this.request<{session_id: string; revision: number; settings: JsonObject; pending_runtime_switch?: unknown}>(
       `chat-sessions/${encodeURIComponent(sessionId)}/assistant-config`,
-    ).then(value => ({sessionId: value.session_id, revision: value.revision, settings: mapChatAssistantConfig(value.settings)!}));
+    ).then(value => ({sessionId: value.session_id, revision: value.revision, settings: mapChatAssistantConfig(value.settings)!,
+      pendingRuntimeSwitch: mapPendingRuntimeSwitch(value.pending_runtime_switch)}));
   }
 
   getChatTaskPlans(sessionId: string, signal?: AbortSignal): Promise<{plans: ChatTaskPlan[]; directives: ChatPlanDirective[]}> {

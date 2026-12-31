@@ -907,6 +907,123 @@ test("assistant upgrade Butler mode runs parallel threads beside every project's
   ]);
 });
 
+test("assistant upgrade Butler mode settings save while Butler works and match full Assistant settings on production LAN Core", async ({page}, testInfo) => {
+  test.setTimeout(120_000);
+  let releaseAnswer!: () => void;
+  const stub = await startModelStub(new Promise<void>(resolve => { releaseAnswer = resolve; }), Promise.resolve());
+  const core = await startCore();
+  const api = await playwrightRequest.newContext({baseURL: `${core.origin}/api/v1/`, extraHTTPHeaders: {Authorization: `Bearer ${core.token}`}});
+  await withOwnedCleanup(async () => {
+    await waitForCoreApi(api, 90_000);
+    const create = async (route: string, data: object) => {
+      const result = await coreMutation(api, "post", route, data);
+      expect(result.ok(), await result.text()).toBe(true);
+      return await result.json() as {id: string; revision: number};
+    };
+    const project = await create("engagements", {name: "Butler page settings fixture", status: "active", metadata: {}});
+    const harness = async (name: string, model: string) => create("harnesses", {
+      name, kind: "codex_app_server", executable: "/bin/true", default_model: model, enabled: true,
+      privacy: {local_only: true, permits_sensitive_data: true},
+      capabilities: {models: [model], model_options: [{model, default_reasoning_effort: "low",
+        reasoning_efforts: [{id: "low", label: "Low"}, {id: "high", label: "High"}, {id: "max", label: "Max"}]}]},
+    });
+    const first = await harness("First harness", "first-model");
+    const second = await harness("Second harness", "second-model");
+    const provider = await create("providers", {name: "Settings fixture model", provider_type: "vllm", endpoint: `${stub.origin}/v1`,
+      enabled: true, is_local: true, model_allowlist: ["security-model"],
+      privacy: {local_only: true, residency: [], permits_sensitive_data: false}, metadata: {default_model: "security-model", options: {context_window: 131072}}});
+    const session = await create("chat/control-assistant/session", {engagement_id: project.id, backend: "harness",
+      harness_profile_id: first.id, model: "first-model", harness_reasoning_effort: "low"});
+    type Saved = {revision: number; settings: {profile_id: string; model: string; harness_reasoning_effort: string | null}};
+    const saved = async () => await (await api.get(`chat-sessions/${session.id}/assistant-config`)).json() as Saved;
+    // A Butler turn, name or summary saves the chat too, and each save moves its revision.
+    const moveRevision = async (title: string) => {
+      const before = (await saved()).revision;
+      const moved = await coreMutation(api, "patch", `chat-sessions/${session.id}`, {title, expected_revision: before});
+      expect(moved.ok(), await moved.text()).toBe(true);
+      expect((await saved()).revision).toBeGreaterThan(before);
+    };
+    await pairBrowser(page, core, "Butler page settings browser");
+    // Opening the project selects it, as an operator does; Settings then shows its Butler.
+    await page.goto(`${core.origin}/projects/${encodeURIComponent(project.id)}/workbench`);
+    await expect.poll(() => page.evaluate(id => Object.values(localStorage).some(value => value.includes(id)), project.id)).toBe(true);
+    await page.goto(`${core.origin}/butler?section=settings`);
+    const settings = page.getByRole("region", {name: "Butler settings", exact: true});
+    const effort = settings.getByRole("combobox", {name: "Butler effort"});
+    const save = settings.getByRole("button", {name: "Save"});
+    await expect(effort).toHaveValue("low", {timeout: 20_000});
+
+    await moveRevision("Butler answered a check");
+    await effort.selectOption("max");
+    await save.click();
+    await expect(settings.getByText(/^Saved\./)).toBeVisible();
+    expect((await saved()).settings.harness_reasoning_effort).toBe("max");
+
+    await moveRevision("Butler answered another check");
+    await settings.getByRole("combobox", {name: "Butler model"}).selectOption({label: "Second harness · second-model"});
+    await effort.selectOption("high");
+    await save.click();
+    await expect(settings.getByText(/^Saved\./)).toBeVisible();
+    expect((await saved()).settings).toMatchObject({profile_id: second.id, model: "second-model", harness_reasoning_effort: "high"});
+
+    const voice = settings.getByRole("combobox", {name: "Pause Voice after"});
+    await voice.selectOption("30");
+    await expect(settings.getByText("Saved for the next Voice session on this Core.")).toBeVisible();
+
+    await page.reload();
+    await expect(effort).toHaveValue("high", {timeout: 20_000});
+    await expect(settings.getByRole("combobox", {name: "Butler model"}).locator("option:checked")).toHaveText("Second harness · second-model");
+    await expect(voice).toHaveValue("30");
+    expect((await new AxeBuilder({page}).include('[aria-label="Butler settings"]').analyze()).violations).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+
+    // Another project's Butler and back: the picker keeps the form open.
+    const picker = page.getByRole("region", {name: "Butler settings for this project"}).getByRole("combobox", {name: "Project"});
+    await picker.selectOption({label: "Scratch Project"});
+    await expect(settings).toBeVisible();
+    await picker.selectOption({label: "Butler page settings fixture"});
+    await expect(effort).toHaveValue("high");
+
+    // A provider model nobody verified yet: Save checks its tools, then switches.
+    const model = settings.getByRole("combobox", {name: "Butler model"});
+    await model.selectOption({label: "Settings fixture model · security-model"});
+    await save.click();
+    await expect(settings.getByText(/^Saved\./)).toBeVisible({timeout: 20_000});
+    expect((await saved()).settings).toMatchObject({profile_id: provider.id, model: "security-model"});
+
+    // While Butler answers, a new model waits for that answer and the form keeps showing the choice.
+    const answering = coreMutation(api, "post", "chat/completions", {engagement_id: project.id, backend: "provider", provider_id: provider.id,
+      model: "security-model", control_assistant: true, session_id: session.id, stream: false, tools_enabled: false, include_knowledge: false,
+      messages: [{role: "user", content: PROMPTS.held}]});
+    await expect.poll(() => stub.prompts().some(prompt => prompt.includes(PROMPTS.held)), {timeout: 20_000}).toBe(true);
+    await model.selectOption({label: "Second harness · second-model"});
+    await effort.selectOption("max");
+    await save.click();
+    const waiting = settings.getByText("Saved. second-model starts after Butler’s current work; security-model answers until then.");
+    await expect(waiting).toBeVisible();
+    await expect(model.locator("option:checked")).toHaveText("Second harness · second-model");
+    await expect(effort).toHaveValue("max");
+    expect((await saved()).settings.model).toBe("security-model");
+    await page.screenshot({path: testInfo.outputPath("butler-settings-waiting.png")});
+    releaseAnswer();
+    expect((await answering).ok()).toBe(true);
+    await expect(waiting).toHaveCount(0, {timeout: 20_000});
+    await expect(effort).toHaveValue("max");
+    expect((await saved()).settings).toMatchObject({profile_id: second.id, model: "second-model", harness_reasoning_effort: "max"});
+
+    await settings.getByRole("button", {name: "Full Assistant settings"}).click();
+    const full = page.getByRole("dialog", {name: "Assistant settings"});
+    await expect(full).toContainText("second-model", {timeout: 30_000});
+    await testInfo.attach("butler-page-settings-lan", {body: JSON.stringify({origin: core.origin, project: testInfo.project.name,
+      viewport: page.viewportSize(), saved: await saved()}), contentType: "application/json"});
+  }, [
+    {name: "held answer", dispose: async () => releaseAnswer()},
+    {name: "API context", dispose: () => api.dispose()},
+    {name: "Core fixture", dispose: () => stopCore(core)},
+    {name: "model stub", dispose: () => stopModelStub(stub)},
+  ]);
+});
+
 test("Butler reply typography keeps long updates readable on production LAN Core", async ({page}, testInfo) => {
   test.setTimeout(150_000);
   const longHeading = "Review the examples across the help center, including follow-up changes from each project";
