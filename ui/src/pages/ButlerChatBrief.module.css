@@ -57,11 +57,9 @@
 .titleRow h2 {
   min-width: 0;
   margin: 0;
-  overflow: hidden;
   font-size: var(--type-title-sm);
   font-weight: var(--weight-semibold);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .titleRow h2:focus { outline: none; }

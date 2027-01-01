@@ -1,9 +1,12 @@
+@media (max-width: 760px), (pointer: coarse) {
+  :root[data-theme] { --type-reading: 16px; }
+}
+
 /* Shared shapes and materials. Specialty palettes keep their semantic colors. */
 :root[data-theme] {
   --radius-panel: 15px;
   --radius-dialog: 24px;
   --radius-sheet: 24px;
-  --type-reading: clamp(16px, 1.25vw, 17px);
   --navigation-wash: linear-gradient(165deg, color-mix(in srgb, var(--blue) 7%, var(--surface)), var(--surface) 54%, color-mix(in srgb, var(--violet) 6%, var(--surface)));
   --reading-surface: var(--canvas);
   --selection-fill: color-mix(in srgb, var(--blue) 16%, var(--surface));

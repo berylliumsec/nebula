@@ -2169,7 +2169,7 @@ export function ButlerModePage() {
           <button type="button" className={styles.iconButton} disabled={!api || sideStarting || !canBranch} aria-busy={sideStarting} aria-label="Start a side chat" title={canBranch ? "Side chat: branch this thread from Butler's latest reply" : "A side chat branches from a Butler reply; wait for Butler's first answer"} onClick={() => void startSideChat(openThreadSummary)}><GitBranch size={16} aria-hidden="true" /></button>
           {rename?.sessionId !== openThreadSummary.sessionId && <button type="button" className={styles.iconButton} disabled={Boolean(busy)} aria-label="Rename thread" title="Rename thread" onClick={() => setRename({ sessionId: openThreadSummary.sessionId, draft: openThreadSummary.title })}><Pencil size={16} aria-hidden="true" /></button>}
           <button type="button" className={styles.iconButton} disabled={running || sideRunning || Boolean(busy)} aria-label="Archive" aria-busy={busy === "archive"} title={why ?? "Archive thread"} onClick={() => void removeThread(openThreadSummary.sessionId, "archive")}><Archive size={16} aria-hidden="true" /></button>
-          <button type="button" className={`${compact ? styles.iconButton : styles.threadAction} ${styles.threadDelete}`} disabled={running || sideRunning || Boolean(busy)} title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} aria-label="Delete" onClick={() => setConfirmDelete(openThreadSummary.sessionId)}>{compact ? <Trash2 size={16} aria-hidden="true" /> : "Delete"}</button>
+          <button type="button" className={`${styles.iconButton} ${styles.threadDelete}`} disabled={running || sideRunning || Boolean(busy)} title={why ?? "Delete this thread and its messages"} aria-expanded={confirmDelete === openThreadSummary.sessionId} aria-label="Delete" onClick={() => setConfirmDelete(openThreadSummary.sessionId)}><Trash2 size={16} aria-hidden="true" /></button>
         </span>;
       })()}
       {boardToggle}
@@ -2297,7 +2297,7 @@ export function ButlerModePage() {
       {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={`${styles.inputRow} message-frame`}>
-        <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)} aria-label="Message Butler" placeholder={replyQueues ? queuedDraftPlaceholder("reply") : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : compact ? "Ask Butler anything" : "Ask Butler anything — each question runs as its own thread"} />
+        <textarea ref={composerRef} rows={compact ? 2 : 1} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)} aria-label="Message Butler" placeholder={replyQueues ? queuedDraftPlaceholder("reply") : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : compact ? "Ask Butler anything" : "Ask Butler anything — each question runs as its own thread"} />
         {replyQueues && hasMessage && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop
           ? <button type="button" className={`${styles.send} ${styles.stop}`} aria-label="Stop response" title="Stop Butler's response in this thread" disabled={stopping || !api} onClick={() => void stopOpenThread()}><Square size={14} aria-hidden="true" /></button>
@@ -2632,12 +2632,22 @@ function BoardCard({ item, clock, expanded, approval, deciding, note, onToggle, 
       <input type="checkbox" checked={selected} disabled={selectDisabled} onChange={onSelect} aria-label={`Select ${item.title}`} />
     </label>}
     <button type="button" className={styles.cardSummary} aria-expanded={expanded} onClick={onToggle} {...peek.anchorProps}>
-      <span className={styles.cardHead}><i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />{high && <ChevronUp className={styles.priorityMark} size={14} aria-hidden="true" />}<span className={styles.cardTitle}>{item.title}</span>{asking && <span className={styles.askingTag}><Check size={11} aria-hidden="true" />In question</span>}{elapsed && <span className={styles.muted}>{elapsed}</span>}</span>
-      <span className={styles.cardMeta} title={ran.title}><span className={styles.kindChip}>{ran.kind === "harness" ? "Harness" : "Provider"}</span>{runtime}</span>
+      <span className={styles.cardHead}>
+        <span className={styles.cardTitle}>{item.title}</span>
+        {asking && <span className={styles.askingTag}><Check size={11} aria-hidden="true" />In question</span>}
+        <i className={styles.sectionDot} data-section={held ? "held" : item.section} data-goal={item.goal?.status} aria-hidden="true" />
+        {elapsed && <span className={styles.muted}>{elapsed}</span>}
+      </span>
       {item.now && <span className={styles.cardNow} data-state={item.state}>{item.now}</span>}
       {refusal && <span className={styles.refusalBadge} data-paused={refusal.paused ? "true" : undefined} title={refusal.reason ?? "Model refusals recorded on this goal"}>{refusal.paused ? "Model refusal" : "Model refusals"} · {refusal.count}</span>}
-      {(item.workStage || butlerStage) && <span className={styles.cardStage}>{item.workStage && <WorkStageLabel stage={item.workStage} />}{butlerStage && <ButlerStageLabel stage={butlerStage} />}</span>}
-      {goal && !expanded && <span className={styles.cardMeta}>{goal}</span>}
+      {(item.workStage || butlerStage) && <span className={styles.cardStage}>
+        {item.workStage && <WorkStageLabel stage={item.workStage} />}
+        {butlerStage && <ButlerStageLabel stage={butlerStage} />}
+      </span>}
+      <span className={styles.cardFooter}>
+        <span className={styles.cardMeta} title={ran.title}><span className={styles.kindChip}>{ran.kind === "harness" ? "Harness" : "Provider"}</span>{runtime}</span>
+        {goal && !expanded && <span className={styles.cardMeta}>{goal}</span>}
+      </span>
       {held && item.hold && <span className={styles.cardMeta}>On hold · {item.hold.reason}</span>}
       {note && !expanded && <span className={styles.cardNote} role="status" data-failed={note.startsWith("Not resumed") || note.startsWith("Not switched") ? "true" : undefined}>{note}</span>}
     </button>

@@ -17692,3 +17692,99 @@ test("stabilization running goals fold activity without hiding the message field
   expect(await context.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
   expect((await new AxeBuilder({ page }).include(".chat-goal-panel").analyze()).violations).toEqual([]);
 });
+
+async function installDesktopReview(page: Page) {
+  await page.setViewportSize({ width: 1440, height: 778 });
+  await page.addInitScript(() => {
+    localStorage.setItem("nebula.butler-mode.rail-width", "290");
+    localStorage.setItem("nebula.butler-mode.thread-width", "660");
+  });
+  const project = { id: "scratch-project", name: "Release review" };
+  const title = "Verify desktop session state";
+  const longGoal = "Compare the release notes with the latest build and verify each remaining item in the desktop, tablet and mobile checklists before sending the final review to the project team.";
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({ json: { items: [
+    { session_id: "review-thread", title, project, state: "idle", answered: true, updated_at: entity.updated_at },
+  ] } }));
+  await page.route("**/api/v1/chat/sessions/review-thread/messages*", route => route.fulfill({ json: [
+    { ...entity, id: "summary", engagement_id: project.id, session_id: "review-thread", sequence: 1,
+      role: "assistant", reasoning: "", citations: [], metadata: {}, content: "The desktop review is complete.\n\n- The saved session opened correctly.\n- The settings page kept its draft." },
+  ] }));
+  await page.route("**/api/v1/butler/sessions/release/brief*", route => route.fulfill({ json: {
+    session_id: "release", project, title: longGoal, state: "working", backend: "provider", updated_at: entity.updated_at,
+  } }));
+  const second = "Check the mobile layout and reconnect the test device";
+  const members = [{ session_id: "release", title: longGoal, status: "running" }, { session_id: "mobile", title: second, status: "running" }];
+  await page.route("**/api/v1/butler/board*", route => route.fulfill({ json: {
+    counts: { active: 2, idle: 0, completed: 0 },
+    coordination_groups: [{ id: "review", project_id: project.id, session_ids: ["release", "mobile"], members }],
+    items: [
+      { session_id: "release", project, section: "active", title: longGoal, state: "working", backend: "provider",
+        model: "model", updated_at: new Date(Date.now() - 180000).toISOString(), now: "Working", is_subagent: false,
+        work_stage: { key: "validation", label: "Validation", item_id: "item-1", item_title: "Desktop", item_status: "in_progress" },
+        butler_case: { id: "case-1", status: "investigating", session_id: "case-chat", updated_at: entity.updated_at },
+        goal: { objective: "Check every build", status: "running", current_step: 1, plan_length: 3, active_plan_index: 1, revision: 1 } },
+      { session_id: "mobile", project, section: "active", title: second, state: "working", backend: "provider",
+        model: "model", updated_at: new Date(Date.now() - 180000).toISOString(), now: "Working", is_subagent: false,
+        goal: { objective: second, status: "running", current_step: 0, plan_length: 2, active_plan_index: 0, revision: 1 } },
+    ], truncated: false,
+  } }));
+  return { title, longGoal, second };
+}
+
+test("Butler desktop keeps long goals compact until opened", async ({ page }, info) => {
+  const { title, longGoal, second } = await installDesktopReview(page);
+  await page.goto("/butler?project=scratch-project&thread=review-thread");
+  const heading = page.getByRole("heading", { name: title });
+  const field = page.getByRole("textbox", { name: "Message Butler" });
+  const card = page.getByRole("article").filter({ hasText: longGoal }).first();
+  const label = card.getByText(longGoal, { exact: true });
+  await expect(label).toBeVisible();
+  await expect(heading).toBeVisible();
+  await expect(page.getByText("The desktop review is complete.")).toBeVisible();
+  await setTheme(page, "zero-dark");
+  await page.screenshot({ path: info.outputPath("board.png") });
+  for (const { value } of THEME_OPTIONS) {
+    await setTheme(page, value);
+    const left = (await card.boundingBox())!;
+    const right = (await page.getByRole("article").filter({ hasText: second }).first().boundingBox())!;
+    expect(right.y).toBe(left.y);
+    expect(right.x).toBeGreaterThan(left.x);
+    expect(await card.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await label.evaluate(node => node.clientHeight / parseFloat(getComputedStyle(node).lineHeight))).toBeLessThanOrEqual(2.1);
+    expect(await heading.evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeLessThanOrEqual(16);
+    const log = page.getByRole("log", { name: "Butler thread messages" });
+    await expect(log).toHaveCSS("font-size", "14px");
+    await expect(log).toHaveCSS("row-gap", "14px");
+    await expect(log).toHaveCSS("padding", "8px 20px 16px");
+    expect((await field.boundingBox())!.height).toBeLessThanOrEqual(44);
+  }
+  await label.click();
+  const fullTitle = page.getByRole("heading", { name: longGoal });
+  await expect(fullTitle).toBeVisible();
+  expect(await fullTitle.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  await field.fill("A first line\nA second line\nA third line");
+  expect((await field.boundingBox())!.height).toBeGreaterThan(44);
+  await field.clear();
+  expect((await field.boundingBox())!.height).toBeLessThanOrEqual(44);
+});
+
+test("Butler desktop project thread has balanced gutters", async ({ page }, info) => {
+  await installDesktopReview(page);
+  await installButlerSession(page, "provider", "model", "project-chat");
+  await page.route("**/api/v1/chat/sessions/project-chat/messages**", route => route.fulfill({ json: [
+    { ...entity, id: "update", engagement_id: "scratch-project", session_id: "project-chat", sequence: 1,
+      role: "assistant", reasoning: "", citations: [], metadata: {}, content: "The project review is complete.\n\n- The saved session opened correctly.\n- The settings page kept its draft." },
+  ] }));
+  await page.goto("/butler?project=scratch-project&tab=threads&pthread=scratch-project");
+  const panel = page.getByRole("region", { name: /^Project thread:/ });
+  const log = panel.getByRole("log", { name: "Butler conversation" });
+  await expect(log.getByText("The project review is complete.")).toBeVisible();
+  for (const { value } of THEME_OPTIONS) {
+    await setTheme(page, value);
+    const box = (await panel.boundingBox())!;
+    const text = (await log.boundingBox())!;
+    expect(text.x - box.x).toBeGreaterThanOrEqual(16);
+    expect(box.x + box.width - text.x - text.width).toBeGreaterThanOrEqual(16);
+    if (value === "zero-dark") await page.screenshot({ path: info.outputPath("project.png") });
+  }
+});
