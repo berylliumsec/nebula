@@ -2361,6 +2361,49 @@ test("phone shell terminal fits on startup and resize without observer errors", 
   expect(errors).toEqual([]);
 });
 
+async function expectSingleFieldFocus(field: Locator) {
+  await field.focus();
+  await expect(field).toBeFocused();
+  await expect.poll(() => field.evaluate(element => {
+    const style = getComputedStyle(element);
+    return [style.outlineStyle, style.outlineWidth, style.outlineOffset, style.boxShadow];
+  })).toEqual(["solid", "2px", "-2px", "none"]);
+}
+
+test("stabilization standalone fields keep one focus edge across themes in Search memory", async ({ page }) => {
+  await page.goto("/butler?project=scratch-project&section=memory");
+  const memory = page.getByRole("searchbox", { name: "Search Butler memory" });
+  for (const {value} of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expectSingleFieldFocus(memory);
+    await memory.press("Tab");
+    await expect(page.getByRole("region", { name: "Butler memory" }).getByRole("button", { name: "Search", exact: true })).toBeFocused();
+  }
+});
+
+test("stabilization standalone fields keep one focus edge across themes in Note title", async ({ page }) => {
+  await page.goto("/butler?project=scratch-project&section=notes");
+  await page.getByRole("button", { name: "Create note" }).click();
+  const title = page.getByRole("textbox", { name: "Note title" });
+  for (const {value} of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expectSingleFieldFocus(title);
+  }
+});
+
+test("stabilization standalone fields keep one focus edge across themes in Settings", async ({ page }) => {
+  await openWorkspace(page, "/settings#butler-night-mode-settings", "Settings");
+  const night = page.locator("#butler-night-mode-settings");
+  await night.getByText("Sleep hours").click();
+  await night.getByText("Overnight instructions").click();
+  for (const {value} of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expectSingleFieldFocus(night.getByLabel("Time zone"));
+    await expectSingleFieldFocus(night.locator("textarea"));
+    await expectSingleFieldFocus(page.getByLabel("Check every", {exact: true }));
+  }
+});
+
 test("stabilization message fields use a single focus indicator in every theme", async ({page}) => {
   test.setTimeout(90_000);
   await installReasoningProvider(page);

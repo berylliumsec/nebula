@@ -496,7 +496,7 @@
   letter-spacing: .29em;
   text-indent: .29em;
 }
-:root[data-theme] .pairing-gate input:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+:root[data-theme] .pairing-gate input:focus { outline: 2px solid var(--focus); outline-offset: -2px; }
 .pairing-gate p[role="alert"] { color: var(--red); font-size: max(15px, .9375rem); }
 :root[data-theme] .pairing-gate .button.primary { min-height: 48px; margin-top: 6px; font-size: max(16px, 1rem); font-weight: 500; }
 @media (max-height: 620px) {

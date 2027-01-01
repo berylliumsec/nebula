@@ -115,6 +115,16 @@
   .sessions-page.chat-focus .chat-studio .chat-composer { width: calc(100% - 24px); }
 }
 
+/* Align the keyboard outline with the field border instead of painting a second perimeter. */
+:root[data-theme] :where(
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="button"], [type="submit"], [type="reset"]),
+  select, textarea
+):focus-visible {
+  outline-width: 2px;
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
 /* Butler and Workbench share one focus boundary, outside the text and send controls. */
 :root[data-theme] :is(.message-frame, .chat-composer):has(> textarea:focus, > .chat-composer-input > textarea:focus) {
   border-color: var(--focus);
