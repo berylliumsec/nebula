@@ -374,7 +374,7 @@ export function KnowledgePage() {
     <div className="page knowledge-page">
       <PageHeader
         title="Knowledge"
-        description="Sources available for cited retrieval."
+        description="Sources the assistant can cite."
         actions={<>
           <input ref={inputRef} className="sr-only" type="file" aria-label="Choose knowledge source" accept=".txt,.md,.markdown,.rst,.log,.csv,.json,.jsonl,.ndjson,.html,.htm,.pdf,.docx,.xlsx,text/plain,text/markdown,text/x-markdown,text/csv,application/csv,application/json,application/jsonl,application/x-jsonlines,application/x-ndjson,text/html,application/xhtml+xml,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void uploadFile(event)} />
           <PageHeaderAction label="Upload file" icon={<Upload size={16} />} disabled={!canMutate} onClick={() => inputRef.current?.click()} />

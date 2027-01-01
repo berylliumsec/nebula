@@ -182,7 +182,7 @@ export function LibraryPage() {
     <div className="page knowledge-page library-page">
       <PageHeader
         title="Library"
-        description="A reusable, local repository and semantic index shared across projects."
+        description="Local resources you can use across projects."
         actions={<>
           <input
             ref={inputRef}

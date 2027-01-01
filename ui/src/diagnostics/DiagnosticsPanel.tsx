@@ -756,7 +756,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
   return (
     <section className="settings-section diagnostics-panel" id="diagnostics-settings" hidden={hidden}>
       <div className="section-heading">
-        <div><h2>Diagnostics</h2><p>See what is unhealthy now, then inspect privacy-preserving failure details.</p></div>
+        <div><h2>Diagnostics</h2><p>Check system health and review recent errors.</p></div>
         <button className="button secondary" type="button" disabled={busy} onClick={() => void refresh()}><RefreshCw className={busy ? "spin" : undefined} size={15} /> Refresh</button>
       </div>
       {Boolean(failure) && <DiagnosticErrorNotice error={failure} fallback="Diagnostics could not complete the requested operation." />}
@@ -766,7 +766,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
 
       <section className="diagnostics-current" aria-labelledby="diagnostics-current-title">
         <BuildIdentity coreCommit={currentHealth?.commit} />
-        <header className="panel-header compact"><div><h3 id="diagnostics-current-title">Current status</h3><p>Live checks only. Past failures are listed separately.</p></div></header>
+        <header className="panel-header compact"><div><h3 id="diagnostics-current-title">Current status</h3><p>Live checks for this workspace.</p></div></header>
         <div className="diagnostics-status-grid">
           <StatusCard label="Nebula Core" {...coreStatus} />
           <StatusCard label="Terminal runtime" {...runtimeStatus} />
@@ -776,7 +776,7 @@ export function DiagnosticsPanel({ hidden = false }: { hidden?: boolean } = {}) 
       </section>
 
       <article className="panel diagnostics-errors-card">
-        <header className="panel-header compact"><div><h3>Recent recorded failures</h3><p>Historical records do not mean the issue is still active.</p></div><label>Feature<select aria-label="Filter diagnostic errors by feature" value={feature} onChange={(event) => setFeature(event.target.value)}><option value="">All features</option>{diagnosticFeatures.map((item) => <option value={item} key={item}>{humanizeDiagnosticValue(item)}</option>)}</select></label></header>
+        <header className="panel-header compact"><div><h3>Recent recorded failures</h3><p>Some issues may already be resolved.</p></div><label>Feature<select aria-label="Filter diagnostic errors by feature" value={feature} onChange={(event) => setFeature(event.target.value)}><option value="">All features</option>{diagnosticFeatures.map((item) => <option value={item} key={item}>{humanizeDiagnosticValue(item)}</option>)}</select></label></header>
         {targetReference && errorsLoaded && targetedIncident && <div className="diagnostic-target-notice" role="status">Showing requested failure <code>{targetReference}</code>.</div>}
         {targetReference && errorsLoaded && !targetedIncident && <div className="diagnostic-target-notice missing" role="status">The referenced failure <code>{targetReference}</code> is no longer in recent diagnostics.</div>}
         {displayedIncidents.length ? <div className="diagnostics-error-list">{displayedIncidents.map((incident) => <FailureCard incident={incident} targeted={incident === targetedIncident} onAction={runIncidentAction} onSensitiveDetail={accessSensitiveDetail} key={incident.error_id} />)}</div> : <div className="empty-state compact"><CheckCircle2 size={22} /><strong>No matching recorded failures</strong><p>No retained error record matches this filter. Check Current status for live health.</p></div>}

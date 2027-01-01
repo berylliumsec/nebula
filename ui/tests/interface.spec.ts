@@ -17221,3 +17221,22 @@ test("stabilization evidence keeps selection and provenance readable alongside t
     expect(await cards.evaluateAll(nodes => Math.max(...nodes.map(node => node.getBoundingClientRect().right)))).toBeLessThanOrEqual(left);
   }
 });
+
+test("stabilization Settings keeps pressure values aligned and phone rows concise", async ({ page }) => {
+  await openWorkspace(page, "/settings", "Settings");
+  if ((page.viewportSize()?.width ?? 1440) <= 760) {
+    const group = page.locator(".compact-settings-group").first();
+    await expect(group.getByRole("button").first()).toBeVisible();
+    await expect(group.locator(".compact-settings-label small")).toHaveCount(0);
+    await activateControl(group.getByRole("button", { name: "Host pressure admission" }));
+    await expect(page.locator(".settings-lens-header p").first()).toContainText("100%");
+    return;
+  }
+  const fields = page.getByRole("region", {name: "Host pressure"}).getByRole("spinbutton");
+  await expect(fields).toHaveCount(4);
+  const boxes = await fields.evaluateAll(inputs => inputs.map(input => input.getBoundingClientRect()));
+  for (const [index, box] of boxes.entries()) {
+    expect(box.right).toBeCloseTo(boxes[0].right, 0);
+    if (index) expect(box.top).toBeGreaterThan(boxes[index - 1].bottom);
+  }
+});

@@ -3,7 +3,7 @@ import { useEditorPreferences } from "../state/editorPreferences";
 import { modelCatalogSummary, modelOptionLabel } from "../api/modelCatalog";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Contrast, KeyRound, Minus, Pencil, Plus, RefreshCw, RotateCcw, Server, Trash2, UserRound, X } from "lucide-react";
+import { Activity, Check, Contrast, Settings2, SlidersHorizontal, KeyRound, Minus, Pencil, Plus, RefreshCw, RotateCcw, Server, Trash2, UserRound, X } from "lucide-react";
 import type { HarnessSkillSummary, LocalProviderDetection, OperatorProfile, ProviderCatalogEntry, ProviderHealth, SetupStatus, SkillCatalogInfo } from "../api/types";
 import { ApiError, type ApiClient } from "../api/client";
 import { sameProviderSettings } from "../api/providerRuntime";
@@ -53,9 +53,9 @@ import { useCompactLayout } from "../hooks/useCompactLayout";
 import { CompactSettingsList } from "../components/CompactSettingsList";
 
 const settingsSections = [
-  ["setup-settings", "Setup", "Setup"],
-  ["advanced-settings", "Advanced", "Advanced settings"],
-  ["diagnostics-settings", "Diagnostics", "Diagnostics settings and recent errors"],
+  ["setup-settings", "Setup", "Setup", Settings2],
+  ["advanced-settings", "Advanced", "Advanced settings", SlidersHorizontal],
+  ["diagnostics-settings", "Diagnostics", "Diagnostics settings and recent errors", Activity],
 ] as const;
 
 type SettingsSection = typeof settingsSections[number][0];
@@ -969,19 +969,19 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   if (compact && !embedded && !locationHash) return (
     <div className="page settings-page compact-settings-page">
       <SettingsSaveFeedback />
-      <PageHeader title="Settings" description="Workspace preferences." />
+      <PageHeader title="Settings" />
       <CompactSettingsList />
     </div>
   );
   return (
     <div ref={rootRef} className={`page settings-page${embedded ? " embedded-settings-page" : ""}`} data-embedded-target={embeddedTarget}>
       <SettingsSaveFeedback />
-      {!embedded && <PageHeader title="Settings" description="Workspace preferences." />}
+      {!embedded && <PageHeader title="Settings" />}
       <div className="settings-workspace">
-      {!embedded && <nav className="settings-tabs" aria-label="Settings sections">{settingsSections.map(([id, label, accessibleLabel]) => <a className={settingsSection === id ? "active" : undefined} aria-label={accessibleLabel} aria-current={settingsSection === id ? "page" : undefined} href={`#${id}`} key={id} onClick={(event) => { event.preventDefault(); replaceHash(id === "advanced-settings" ? openAdvancedGroup : id); setSettingsSection(id); }}>{label}</a>)}</nav>}
+      {!embedded && <nav className="settings-tabs" aria-label="Settings sections">{settingsSections.map(([id, label, accessibleLabel, Icon]) => <a className={settingsSection === id ? "active" : undefined} aria-label={accessibleLabel} aria-current={settingsSection === id ? "page" : undefined} href={`#${id}`} key={id} onClick={(event) => { event.preventDefault(); replaceHash(id === "advanced-settings" ? openAdvancedGroup : id); setSettingsSection(id); }}><Icon size={17} aria-hidden="true" />{label}</a>)}</nav>}
       <div className="settings-detail" data-section={settingsSection}>
       <section className="settings-section setup-overview" id="setup-settings">
-        <div className="section-heading"><div><h2>Readiness</h2><p>Terminal is the only required runtime. Models remain optional.</p></div></div>
+        <div className="section-heading"><div><h2>Setup</h2><p>Only Terminal is required. You can connect a model anytime.</p></div></div>
         <HostCpuBudgetSettings api={api} previewMode={previewMode} />
         <HostPressureSettings api={api} previewMode={previewMode} />
         {(isTauriRuntime() || isElectronRuntime()) && <section id="core-connection-settings" className="panel setup-card core-connection-settings" aria-labelledby="core-connection-title">

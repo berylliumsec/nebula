@@ -124,7 +124,7 @@ export function CompactSettingsList() {
           const Icon = settingIcons[entry.id] ?? SquareTerminal;
           return <button type="button" key={entry.id} disabled={!chrome?.openSetting} onClick={(event) => chrome?.openSetting?.(entry, event.currentTarget)}>
             <span className="compact-settings-icon" aria-hidden="true"><Icon size={16} /></span>
-            <span className="compact-settings-label"><strong>{entry.label}</strong><small>{entry.description}</small></span>
+            <span className="compact-settings-label"><strong>{entry.label}</strong>{query.trim() && <small>{entry.description}</small>}</span>
             <ChevronRight size={16} aria-hidden="true" />
           </button>;
         })}

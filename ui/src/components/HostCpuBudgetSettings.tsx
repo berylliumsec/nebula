@@ -158,14 +158,13 @@ export function HostCpuBudgetSettings({api, previewMode = false}: {api?: ApiClie
   };
 
   return <section className="panel setup-card host-cpu-settings" aria-labelledby="host-cpu-title">
-    <header><div><small>Core host{saved ? ` · ${saved.host_name}` : ""}</small><h3 id="host-cpu-title">CPU budget</h3></div></header>
-    <p>{managed ? "PDF generation across projects on this host. Chat runtimes, external tools and GPUs use their own execution paths." : "Shared background computation across projects on this host."}</p>
-    {saved && <p>{saved.cpu_capacity} CPUs available. Automatic uses {saved.automatic_cpu_limit}.</p>}
+    <header><h3 id="host-cpu-title">CPU budget</h3><small>Core host{saved ? ` · ${saved.host_name}` : ""}</small></header>
+    <p>{managed ? "PDF generation across projects on this host. Chat runtimes, external tools and GPUs use their own execution paths." : "Choose how many CPUs projects share for background work."}</p>
     <form onSubmit={event => void save(event)} className="host-cpu-form">
       {managed && <label className="host-cpu-enable"><input type="checkbox" checked={enabled}
         onChange={event => {setEnabled(event.target.checked); setNotice(undefined);}}
         disabled={unavailable || (!saved?.activation_supported && !enabled)} /><span>Enable background PDF workers</span></label>}
-      <label><span>CPU budget mode</span><select value={automatic ? "automatic" : "custom"} onChange={event => {setAutomatic(event.target.value === "automatic"); setNotice(undefined);}} disabled={unavailable || !saved}>
+      <label><span>CPU budget mode{saved && <small id="host-cpu-capacity">{saved.cpu_capacity} CPUs available. Automatic uses {saved.automatic_cpu_limit}.</small>}</span><select aria-label="CPU budget mode" aria-describedby={saved ? "host-cpu-capacity" : undefined} value={automatic ? "automatic" : "custom"} onChange={event => {setAutomatic(event.target.value === "automatic"); setNotice(undefined);}} disabled={unavailable || !saved}>
         <option value="automatic">Automatic</option><option value="custom">Custom</option>
       </select></label>
       {!automatic && <label><span>Maximum background CPUs</span><input type="number" min={minimum} max={maximum} step={managed ? 1 : "any"} inputMode={managed ? "numeric" : "decimal"} value={draft} onChange={event => {setDraft(event.target.value); setNotice(undefined);}} disabled={unavailable} /></label>}

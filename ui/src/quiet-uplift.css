@@ -273,16 +273,6 @@
   letter-spacing: -.015em;
 }
 :root[data-theme] .settings-group > summary small { font-size: var(--type-control); line-height: 1.5; }
-:root[data-theme] .settings-tabs a { font-weight: var(--weight-medium); }
-:root[data-theme] .compact-settings-label { gap: 5px; }
-:root[data-theme] .compact-settings-label strong { font-weight: var(--weight-semibold); letter-spacing: -.012em; }
-:root[data-theme] .compact-settings-label small { line-height: 1.5; }
-:root[data-theme] .compact-settings-group > div > :is(button, a) { padding-block: 14px; }
-:root[data-theme] .compact-settings-icon {
-  background: var(--blue-muted);
-  border-radius: 9px;
-  align-self: start;
-}
 
 /* The central canvas keeps the editor and terminal's native line metrics. */
 :root[data-theme] .chat-studio-rail :is(.chat-studio-link, .chat-studio-goal-summary, p) {
@@ -349,3 +339,107 @@
   :root[data-theme] .mobile-companion-nav button[aria-current="page"],
   :root[data-theme] .mobile-companion-nav button[aria-current="page"] svg { color: var(--blue); }
 }
+
+/* Keep headings together and give supporting text a comfortable line length. */
+:root[data-theme] :is(.page-header h1, .work-head h1, .section-heading h2, .standard-empty-state strong, .settings-lens-header h2, .setup-card h3) {
+  text-wrap: balance;
+  line-height: 1.2;
+}
+:root[data-theme] :is(.page-header p, .work-lede, .section-heading p, .standard-empty-state > p, .settings-lens-header p, .settings-group summary small, .setup-card p, .compact-settings-label) {
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+:root[data-theme] :is(.page-header p, .work-lede, .section-heading p, .settings-lens-header p, .setup-card > p) {
+  max-inline-size: 66ch;
+  line-height: 1.5;
+}
+:root[data-theme] .standard-empty-state > p { text-wrap: balance; }
+:root[data-theme] .settings-tabs a { gap: 10px; font-weight: var(--weight-medium); }
+:root[data-theme] .settings-tabs a.active svg { color: var(--blue-bright); }
+:root[data-theme] .settings-detail[data-section="advanced-settings"] { gap: 12px; }
+:root[data-theme] .settings-group > summary { gap: 16px; padding: 16px 20px; }
+:root[data-theme] .settings-group > summary::after { flex-shrink: 0; }
+:root[data-theme] .settings-group > summary > span { min-width: 0; gap: 4px; }
+:root[data-theme] .settings-group > summary small { max-width: 58ch; }
+:root[data-theme] .settings-lens-header p,
+:root[data-theme] .settings-page :is(.section-heading p, .setup-card > p) { font-size: 13px; }
+:root[data-theme] .settings-lens-header h2 { margin-block: 3px 6px; letter-spacing: -.02em; }
+:root[data-theme] .setup-overview > .section-heading { margin: 0; }
+:root[data-theme] .setup-overview > .setup-card { gap: 8px; padding: clamp(16px, 2vw, 24px); }
+:root[data-theme] .host-cpu-settings > header { justify-content: space-between; flex-wrap: wrap; }
+:root[data-theme] .setup-card h3 { font-size: 18px; letter-spacing: -.02em; }
+:root[data-theme] .setup-card small { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+:root[data-theme] .setup-card .host-cpu-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  margin-block: 8px 4px;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme] .host-cpu-form label:not(.host-cpu-enable) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border-block-start: 1px solid var(--border-soft);
+  padding-block: 12px;
+}
+:root[data-theme] .host-pressure-settings .host-cpu-form label:not(.host-cpu-enable) {
+  grid-template-columns: minmax(0, 1fr) 6em auto;
+  gap: 7px;
+}
+:root[data-theme] .setup-card .host-cpu-form label > span {
+  font-size: 14px;
+  line-height: 1.4;
+  font-weight: var(--weight-medium);
+  text-wrap: pretty;
+}
+:root[data-theme] .host-cpu-form label small { display: block; margin-top: 3px; font-weight: var(--weight-regular); }
+:root[data-theme] .host-cpu-form input[type="number"] { width: 100%; max-width: 8em; text-align: end; }
+:root[data-theme] .host-cpu-actions {
+  border-top: 1px solid var(--border-soft);
+  padding-top: 12px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+@media (max-width: 760px) {
+  :root[data-theme] .settings-tabs a svg { display: none; }
+  :root[data-theme] .host-cpu-settings .host-cpu-form label:not(.host-cpu-enable) { grid-template-columns: minmax(0, 1fr); }
+  :root[data-theme] .host-cpu-form select { width: 100%; }
+  :root[data-theme] .compact-settings { gap: 22px; }
+  :root[data-theme] .compact-settings-group { gap: 8px; }
+  :root[data-theme] .compact-settings-group > h2 { margin-inline: 12px; font-size: 13px; }
+  :root[data-theme] .compact-settings-label { gap: 5px; }
+  :root[data-theme] .compact-settings-label strong { font-size: 16px; line-height: 1.3; font-weight: var(--weight-medium); letter-spacing: -.015em; }
+  :root[data-theme] .compact-settings-label small { font-size: 13px; line-height: 1.45; }
+  :root[data-theme] .compact-settings-group > div > :is(button, a) { position: relative; padding-block: 10px; border-top: 0; }
+  :root[data-theme] .compact-settings-group > div > * + *::before {
+    position: absolute;
+    inset: 0 0 auto 54px;
+    height: 1px;
+    content: "";
+    background: var(--border-soft);
+  }
+  :root[data-theme] .compact-settings-icon { background: var(--blue-muted); border-radius: 9px; }
+  :root[data-theme] :is([aria-labelledby="compact-settings-models"], [aria-labelledby="compact-settings-integrations"]) .compact-settings-icon {
+    color: var(--violet);
+    background: color-mix(in srgb, currentColor 12%, var(--surface));
+  }
+  :root[data-theme] :is([aria-labelledby="compact-settings-automation"], [aria-labelledby="compact-settings-identity-security"]) .compact-settings-icon {
+    color: var(--green);
+    background: color-mix(in srgb, currentColor 12%, var(--surface));
+  }
+}
+
+:root[data-theme] .diagnostics-status-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 12px;
+}
+:root[data-theme] .diagnostics-status-card > span { gap: 5px; }
+:root[data-theme] .diagnostics-status-card small {
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 12px;
+  font-weight: var(--weight-medium);
+}
+:root[data-theme] .diagnostics-status-card strong { font-size: 14px; letter-spacing: -.012em; }
+:root[data-theme] .diagnostics-status-card p { font-size: 13px; line-height: 1.45; text-wrap: pretty; }

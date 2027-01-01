@@ -100,7 +100,7 @@ export function AssetsPage() {
     <div className="page assets-page">
       <PageHeader
         title="Assets"
-        description="Assets in scope and their observed exposure."
+        description="Review exposure across in-scope assets."
         actions={<PageHeaderAction label="Add asset" icon={<Plus size={16} />} disabled={!engagement} onClick={() => { setError(undefined); setAdding(true); }} />}
       />
       <section className="summary-strip summary-strip-three" aria-label="Asset totals">

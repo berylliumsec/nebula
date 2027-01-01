@@ -10,7 +10,7 @@ export function PageHeaderAction({ label, icon, className = "button primary", ti
 interface PageHeaderProps {
   eyebrow?: string;
   title: string;
-  description: string;
+  description?: string;
   actions?: ReactNode;
   trailingActions?: ReactNode;
   showIntroduction?: boolean;
@@ -24,7 +24,7 @@ export function PageHeader({ eyebrow, title, description, actions, trailingActio
       <div>
         {eyebrow && <span className="eyebrow">{eyebrow}</span>}
         <h1>{title}</h1>
-        <p>{description}</p>
+        {description && <p>{description}</p>}
       </div>
       {!toolbarHost && (actions || trailingActions) && <div className="page-actions">{actions}{trailingActions}</div>}
     </header>}

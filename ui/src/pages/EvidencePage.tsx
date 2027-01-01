@@ -152,7 +152,7 @@ export function EvidencePage() {
 
   return (
     <div className="page evidence-page">
-      <PageHeader title="Evidence" description="Immutable artifacts with hashes and provenance." actions={<PageHeaderAction label="Add evidence" icon={<Upload size={16} />} disabled={!engagement} onClick={() => { setError(undefined); setAdding(true); }} />} />
+      <PageHeader title="Evidence" description="Original files, their sources, and their hashes." actions={<PageHeaderAction label="Add evidence" icon={<Upload size={16} />} disabled={!engagement} onClick={() => { setError(undefined); setAdding(true); }} />} />
       <div className="evidence-callout callout"><LockKeyhole size={18} /><div><strong>Immutable originals</strong><p>Stored by hash and never rendered inline.</p></div><span>SHA-256</span></div>
       {message && <div className="knowledge-status" role="status">{saving && <LoaderCircle className="spin" size={15} />}{message}</div>}
       {error && <DiagnosticErrorNotice error={error} fallback="The evidence operation could not be completed." />}

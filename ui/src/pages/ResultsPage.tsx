@@ -96,7 +96,7 @@ export function ResultsPage() {
     <PageHeader
       eyebrow="Structured results"
       title="Results"
-      description="What goals and integrations published for this project, explored without a schema."
+      description="Results published by goals and integrations."
       actions={<button type="button" className="button quiet" onClick={refresh} disabled={coreState !== "online"}>
         <RefreshCw size={15} aria-hidden="true" /> Refresh
       </button>}
