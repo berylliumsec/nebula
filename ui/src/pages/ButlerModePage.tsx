@@ -2296,7 +2296,7 @@ export function ButlerModePage() {
       {openThreadId && <QueuedMessages key={openThreadId} queue={threadQueue} label="Thread queue" sentWhen="when Butler finishes this answer" className={styles.threadQueue} interrupts={openAnswering} onSendNow={(item) => void (async () => { if (await threadQueue.mutate({ action: "interrupt", item_id: item.id }) && openAnswering) await stopOpenThread(); })()} />}
       {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
-      <div className={styles.inputRow}>
+      <div className={`${styles.inputRow} message-frame`}>
         <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)} aria-label="Message Butler" placeholder={replyQueues ? queuedDraftPlaceholder("reply") : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : compact ? "Ask Butler anything" : "Ask Butler anything — each question runs as its own thread"} />
         {replyQueues && hasMessage && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop

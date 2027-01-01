@@ -1,3 +1,4 @@
+import { THEME_OPTIONS, type ThemePreference } from "../src/state/ThemeContext";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 
@@ -802,7 +803,7 @@ async function openWorkspace(page: Page, route: string, heading: string) {
   await page.waitForTimeout(120);
 }
 
-async function setTheme(page: Page, theme: "light" | "dark" | "zero-dark" | "studio-dark" | "quiet-lens") {
+async function setTheme(page: Page, theme: ThemePreference) {
   await page.evaluate((value) => {
     const oldValue = localStorage.getItem("nebula.theme");
     localStorage.setItem("nebula.theme", value);
@@ -2358,6 +2359,54 @@ test("phone shell terminal fits on startup and resize without observer errors", 
   }).map(button => button.getAttribute("aria-label")));
   await expect.poll(covered).toEqual([]);
   expect(errors).toEqual([]);
+});
+
+test("stabilization message fields use a single focus indicator in every theme", async ({page}) => {
+  test.setTimeout(90_000);
+  await installReasoningProvider(page);
+  const checkComposer = async (field: Locator, framed: boolean) => {
+    for (const {value} of THEME_OPTIONS) {
+      await setTheme(page, value);
+      for (const text of ["", "First line\nSecond line\nThird line"]) {
+        await field.fill(text, {timeout: 5000});
+        await expect(field).toBeFocused();
+        await expect(field, value).toHaveCSS("box-shadow", "none");
+        await expect(field, value).toHaveCSS("outline-style", framed ? "none" : "solid");
+        if (!framed) continue;
+        await expect(field, value).toHaveCSS("border-radius", "0px");
+        await expect(field, value).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+        await expect.poll(() => field.evaluate(el => {
+          const frame = el.closest(".message-frame, .chat-composer")!;
+          const style = getComputedStyle(frame);
+          const focus = style.getPropertyValue("--focus").trim();
+          const probe = document.createElement("span");
+          probe.style.color = focus;
+          frame.append(probe);
+          const expected = getComputedStyle(probe).color;
+          probe.remove();
+          return style.borderTopWidth !== "0px" && style.borderTopColor === expected;
+        }), {message: value}).toBe(true);
+      }
+    }
+    await field.clear();
+    await setTheme(page, "zero-dark");
+  };
+  await page.goto("/butler?project=scratch-project&tab=threads");
+  await checkComposer(page.getByRole("textbox", {name: "Message Butler"}), true);
+  await openWorkspace(page, "/?view=chat", "Workbench");
+  await page.getByRole("button", {name: "New chat", exact: true}).click({timeout: 6000});
+  await checkComposer(page.getByRole("textbox", {name: "Message the analyst assistant"}), true);
+  await openWorkspace(page, "/project", "Scratch Project");
+  await page.getByRole("heading", {name: "Scratch Project", exact: true}).evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    element.dispatchEvent(new PointerEvent("pointerup", {bubbles: true}));
+  });
+  await page.getByRole("button", {name: "Ask Nebula", exact: true}).click({timeout: 5000});
+  await checkComposer(page.getByRole("dialog", {name: "Ask Nebula"}).getByRole("textbox"), false);
 });
 
 test("stabilization compound searches show one focus indicator and keep clear buttons focusable", async ({page}) => {

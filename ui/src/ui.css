@@ -115,6 +115,21 @@
   .sessions-page.chat-focus .chat-studio .chat-composer { width: calc(100% - 24px); }
 }
 
+/* Butler and Workbench share one focus boundary, outside the text and send controls. */
+:root[data-theme] :is(.message-frame, .chat-composer):has(> textarea:focus, > .chat-composer-input > textarea:focus) {
+  border-color: var(--focus);
+  @media (forced-colors: active) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+:root[data-theme] :is(.message-frame, .chat-composer-input) > textarea {
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+
 /* The entire search field owns focus. Clear and submit buttons retain their own indicators. */
 :root[data-theme] :is(
   .compound-search, .search-field, .engagement-search, .compact-settings-search,

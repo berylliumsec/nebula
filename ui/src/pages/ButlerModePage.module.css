@@ -645,8 +645,6 @@
   background: var(--surface);
 }
 
-.inputRow:focus-within { border-color: var(--focus); }
-
 .inputRow textarea {
   flex: 1;
   min-width: 0;
@@ -654,8 +652,6 @@
   max-height: 200px;
   padding: 8px 0;
   border: 0;
-  outline: 0 !important;
-  border-radius: 0;
   resize: none;
   background: transparent;
   color: var(--text);
