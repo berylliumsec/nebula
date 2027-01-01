@@ -1891,6 +1891,8 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .inspector-actions { padding: 18px 22px; }
 @keyframes inspector-in { from { opacity: 0; transform: translateX(18px); } }
 
+/* Keep absolute file inputs and accessible labels inside the scrolling page. */
+.settings-page { position: relative; }
 .settings-workspace {
   display: grid;
   grid-template-columns: 210px minmax(0, 1fr);

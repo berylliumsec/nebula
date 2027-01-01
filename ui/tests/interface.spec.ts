@@ -17230,6 +17230,26 @@ test("stabilization evidence keeps selection and provenance readable alongside t
   }
 });
 
+test("stabilization Settings fills the viewport when a deep link scrolls to Automation", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await openWorkspace(page, "/settings#butler-check-interval-settings", "Settings");
+  const main = page.locator(".main-content");
+  const verifyWindow = async () => {
+    await expect.poll(() => main.evaluate(el => {
+      const shell = el.closest(".app-shell")!.getBoundingClientRect();
+      return Math.max(Math.abs(shell.top), Math.abs(innerHeight - shell.bottom),
+        Math.abs(innerHeight - el.getBoundingClientRect().bottom), document.documentElement.scrollHeight - innerHeight);
+    })).toBeLessThanOrEqual(1);
+  };
+  await expect(page.locator("#butler-check-interval-title")).toBeInViewport();
+  await verifyWindow();
+  await page.locator("#butler-night-mode-settings").getByText("Overnight instructions").click();
+  await verifyWindow();
+  await main.evaluate(el => el.scrollTo({top: el.scrollHeight, behavior: "instant"}));
+  await expect(page.locator(".settings-group > summary").last()).toBeInViewport({ratio: 0.95});
+  await verifyWindow();
+});
+
 test("stabilization Butler settings reveal help and keep drafts accessible", async ({ page }, testInfo) => {
   await page.route("**/api/v1/butler/check-interval", route => route.fulfill({ json: {
     check_interval_minutes: 5, revision: 1, last_check_at: null, next_check_at: null,
