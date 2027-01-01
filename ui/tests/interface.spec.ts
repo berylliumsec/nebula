@@ -3403,7 +3403,8 @@ test("theme picker Quiet Lens first click after the top menu reaches its control
   await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
   await page.goto("/?view=chat");
   await page.getByRole("button", { name: "Open top menu" }).click();
-  await page.getByRole("tab", { name: "Project notes" }).click();
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("button", { name: "Notes", exact: true }).click();
   // The press closes the menu; the page must not move under the pointer before the release.
   await page.getByRole("button", { name: "Create note" }).click();
   await expect(page.locator(".top-bar")).toHaveAttribute("data-lens-open", "false");
@@ -17269,4 +17270,36 @@ test("stabilization pairing keeps instructions grouped and both fields reachable
   expect(await gate.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   await gate.evaluate(el => { el.scrollTop = el.scrollHeight; });
   await expect(pair).toBeInViewport({ ratio: 1 });
+});
+
+test("Quiet Lens groups secondary tools and keeps one stable Full screen control", async ({ page }, testInfo) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.goto("/?view=chat");
+  const top = page.locator(".top-bar");
+  const focus = page.getByRole("button", {name: "Full screen", exact: true});
+  await expect(focus).toBeVisible();
+  const before = await focus.boundingBox();
+  await top.getByRole("button", { name: "Open top menu" }).hover();
+  const more = top.getByRole("button", {name: "More", exact: true});
+  await expect(more).toBeVisible();
+  await expect(top.getByRole("tab")).toHaveCount(5);
+  const after = await focus.boundingBox();
+  expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(2);
+  expect(Math.abs(after!.x - before!.x)).toBeLessThanOrEqual(2);
+  await page.screenshot({path: testInfo.outputPath("workbench-open.png")});
+  await more.click();
+  await page.screenshot({path: testInfo.outputPath("workbench-more.png")});
+  const group = top.getByRole("group", {name:"More Workbench tools"});
+  for (const name of ["Files", "Notes", "Missions", "Activity", "Guides", "Search pages, actions, and settings"]) {
+    await expect(group.getByRole("button", {name, exact:true})).toBeVisible();
+  }
+  await page.keyboard.press("Tab");
+  await expect(group.getByRole("button", {name:"Files"})).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(group).toBeHidden();
+  await expect(more).toBeFocused();
+  await focus.click();
+  await expect(page.getByRole("button", {name:"Exit full screen"})).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(focus).toBeFocused();
 });

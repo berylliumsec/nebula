@@ -17,6 +17,7 @@ export interface ChromeContextValue {
   settingLensOpen: boolean;
   sidebarCollapsed: boolean;
   toolbarHost: HTMLElement | null;
+  workbenchMoreHost?: HTMLElement | null;
   trailingToolbarHost?: HTMLElement | null;
   contextualCommands?: ContextualCommand[];
   openPalette: () => void;
