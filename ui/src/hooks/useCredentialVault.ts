@@ -19,7 +19,7 @@ export function vaultUnavailableNote(state: VaultState, subject = "secret"): str
 }
 
 /** The vault state Core reports, so a dialog never offers a save that fails. */
-export function useCredentialVault(): { state: VaultState; available: boolean; refresh: () => void } {
+export function useCredentialVault(enabled = true): { state: VaultState; available: boolean; refresh: () => void } {
   const { api, coreState } = useWorkspace();
   // Optimistic until Core answers: an unreachable Core changes no dialog.
   const [state, setState] = useState<VaultState>("available");
@@ -35,7 +35,7 @@ export function useCredentialVault(): { state: VaultState; available: boolean; r
     })();
   }, [api, coreState]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => { if (enabled) refresh(); }, [enabled, refresh]);
 
   return { state, available: state === "available", refresh };
 }

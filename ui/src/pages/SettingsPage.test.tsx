@@ -301,7 +301,7 @@ describe("settings page dialogs", () => {
     let reject!: (error: Error) => void;
     workspace.addProvider.mockImplementation(() => new Promise((_resolve, rejectSave) => { reject = rejectSave; }));
     const user = userEvent.setup();
-    renderSettings("/settings");
+    renderSettings("/settings#provider-settings");
 
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     const dialog = screen.getByRole("dialog", { name: "Add model provider" });
@@ -486,7 +486,7 @@ describe("settings page dialogs", () => {
 
   it("describes the output default Core sizes from the model", async () => {
     const user = userEvent.setup();
-    renderSettings("/settings");
+    renderSettings("/settings#provider-settings");
 
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     const dialog = screen.getByRole("dialog", { name: "Add model provider" });
@@ -504,7 +504,7 @@ describe("settings page dialogs", () => {
   it("saves an unattended provider with an opaque systemd credential reference", async () => {
     workspace.addProvider.mockResolvedValue(undefined);
     const user = userEvent.setup();
-    renderSettings("/settings");
+    renderSettings("/settings#provider-settings");
 
     await user.click(screen.getByRole("button", { name: "Add provider" }));
     const dialog = screen.getByRole("dialog", { name: "Add model provider" });
@@ -521,7 +521,7 @@ describe("settings page dialogs", () => {
   it("trims the operator display name and refuses a blank one", async () => {
     workspace.createOperatorProfile.mockResolvedValue(undefined);
     const user = userEvent.setup();
-    renderSettings("/settings");
+    renderSettings("/settings#operator-settings");
 
     await user.click(screen.getByRole("button", { name: "Add operator" }));
     const dialog = screen.getByRole("dialog", { name: "Add operator" });
