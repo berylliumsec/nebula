@@ -805,7 +805,7 @@ body:has(.settings-lens-backdrop) > .dialog-backdrop { z-index: 120; }
 .integration-facts dt { color: var(--muted); font-size: var(--type-secondary); }
 .integration-facts dd { margin: 0; overflow-wrap: anywhere; font-size: var(--type-control); }
 .typesafe-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-.typesafe-form > label:not(.provider-consent) { display: grid; gap: 6px; font-size: var(--type-secondary); font-weight: var(--weight-medium); }
+.typesafe-form > label:not(.provider-consent), .saved-password-field { display: grid; gap: 6px; font-size: var(--type-secondary); font-weight: var(--weight-medium); }
 .typesafe-form .provider-consent { display: flex; align-items: flex-start; gap: 10px; }
 .typesafe-form .provider-consent input { width: 16px; min-height: 16px; margin-top: 2px; }
 .typesafe-form .provider-consent span { display: flex; flex-direction: column; gap: 2px; }
@@ -820,6 +820,10 @@ body:has(.settings-lens-backdrop) > .dialog-backdrop { z-index: 120; }
 }
 /* Saved passwords: TypeSafe panel shell with a list of named passwords. */
 #saved-credential-settings > .section-heading > .button { flex: 0 0 auto; white-space: nowrap; }
+.saved-password-control { position: relative; min-width: 0; }
+#saved-credential-settings .saved-password-control input { width: 100%; min-height: 44px; padding-inline-end: 48px; }
+.saved-password-control input::-ms-reveal { display: none; }
+.saved-password-control .icon-button { position: absolute; inset-inline-end: 0; top: 50%; transform: translateY(-50%); width: 44px; height: 44px; }
 .saved-credential-hint { color: var(--muted); font-weight: var(--weight-regular); }
 .saved-credential-empty { margin: 0; color: var(--muted); font-size: var(--type-secondary); }
 .saved-credential-list { display: grid; margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-control); }

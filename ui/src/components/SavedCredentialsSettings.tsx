@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { KeyRound, Plus } from "lucide-react";
+import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import { Eye, EyeOff, KeyRound, Plus } from "lucide-react";
 import type { SavedCredential } from "../api/types";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { DiagnosticErrorNotice, logCaughtDiagnostic } from "../diagnostics";
@@ -22,6 +22,9 @@ export function SavedCredentialsSettings() {
   const [items, setItems] = useState<SavedCredential[]>([]);
   const [editing, setEditing] = useState<SavedCredential | "new">();
   const [draft, setDraft] = useState<Draft>(EMPTY);
+  const passwordId = useId();
+  const [revealed, setRevealed] = useState(false);
+  const visibilityLabel = revealed ? "Hide password" : "Show password";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
 
@@ -44,6 +47,7 @@ export function SavedCredentialsSettings() {
   const canSave = Boolean(editing) && nameValid && (!isNew || Boolean(draft.secret));
 
   const open = (target: SavedCredential | "new") => {
+    setRevealed(false);
     setEditing(target);
     setDraft(target === "new" ? EMPTY : { name: target.name, description: target.description, secret: "" });
   };
@@ -52,6 +56,7 @@ export function SavedCredentialsSettings() {
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (!api || !editing || !canSave) return;
+    setRevealed(false);
     setBusy(true);
     setError(undefined);
     try {
@@ -115,9 +120,22 @@ export function SavedCredentialsSettings() {
           <small className="saved-credential-hint">{nameValid ? <>Agents write <code>{`{{credential:${draft.name || "name"}}}`}</code> where the password goes.</> : "Use lowercase letters, numbers and dashes."}</small>
         </label>
         <label>What it is for<input value={draft.description} maxLength={500} disabled={disabled} placeholder="macOS login and sudo dialogs" onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>
-        <label>{isNew ? "Password" : "New password"}
-          <input type="password" autoComplete="new-password" value={draft.secret} disabled={disabled} placeholder={isNew ? "Password" : "Leave blank to keep the current password"} onChange={(event) => setDraft({ ...draft, secret: event.target.value })} />
-        </label>
+        <div className="saved-password-field">
+          <label htmlFor={passwordId}>{isNew ? "Password" : "New password"}</label>
+          <div className="saved-password-control" onBlur={event => {
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setRevealed(false);
+          }}>
+            <input id={passwordId} type={revealed ? "text" : "password"} autoComplete="new-password"
+              spellCheck={false} autoCapitalize="none" autoCorrect="off" value={draft.secret} disabled={disabled}
+              placeholder={isNew ? "Password" : "Leave blank to keep the current password"}
+              onChange={event => setDraft({ ...draft, secret: event.target.value })} />
+            <button className="icon-button subtle" type="button" aria-label={visibilityLabel} title={visibilityLabel}
+              aria-controls={passwordId} disabled={disabled} onMouseDown={event => event.preventDefault()}
+              onClick={() => setRevealed(current => !current)}>
+              {revealed ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+            </button>
+          </div>
+        </div>
         <footer>
           <span>Any chat or Butler turn can enter it by name; it never sees the value.</span>
           <span className="typesafe-actions">

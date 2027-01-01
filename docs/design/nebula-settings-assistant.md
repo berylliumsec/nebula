@@ -1320,6 +1320,12 @@ with AES-256-GCM under a 0600 key file in its data directory (`store:`
 references), so it works on a headless Linux Core whose OS keyring stays
 locked. The database holds only the name, description and reference.
 
+Choose Show password (the eye button) to check a new or replacement password
+before saving. Choose Hide password to mask it again. The browser only reveals
+what you type. Editing a saved password starts with an empty field. Leave it
+blank to keep the existing password. Butler can open Saved passwords for you.
+Keep the password in that form and out of chat.
+
 Every chat, Butler and harness turn that has tools gets `credentials.list`,
 which returns names and placeholders, never values. The model writes
 `{{credential:<name>}}` in a tool argument. The tool brokers substitute the

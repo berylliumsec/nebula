@@ -17230,6 +17230,48 @@ test("stabilization evidence keeps selection and provenance readable alongside t
   }
 });
 
+test("stabilization Saved passwords reveals only the current draft and masks it again", async ({ page }) => {
+  let writes = 0;
+  const entry = { name: "sample", description: "", available: true, revision: 1, placeholder: "{{credential:sample}}" };
+  await page.route("**/api/v1/saved-credentials", route => {
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON().secret).toBe("Sample draft!");
+      writes++;
+      return route.fulfill({json: entry});
+    }
+    return route.fulfill({json: writes ? [entry] : []});
+  });
+  await openWorkspace(page, "/settings#saved-credential-settings", "Settings");
+  const section = page.locator("#saved-credential-settings");
+  const button = (name: string) => section.getByRole("button", {name, exact: true});
+  await button("Add password").click();
+  await section.getByPlaceholder("mac-login").fill("sample");
+  const password = section.getByLabel("Password", {exact: true});
+  await expect(password).toHaveAttribute("type", "password");
+  await password.fill("Sample draft!");
+  await button("Show password").click();
+  await expect(password).toHaveAttribute("type", "text");
+  await expect(password).toHaveValue("Sample draft!");
+  await button("Hide password").focus();
+  await page.keyboard.press("Space");
+  await expect(password).toHaveAttribute("type", "password");
+  expect(writes).toBe(0);
+  await button("Show password").click();
+  await button("Save password").click();
+  await button("Edit").click();
+  expect(writes).toBe(1);
+  const replacement = section.getByLabel("New password", {exact: true});
+  await expect(replacement).toHaveValue("");
+  await expect(replacement).toHaveAttribute("type", "password");
+  await replacement.fill("Replacement");
+  await button("Show password").click();
+  await expect(replacement).toHaveAttribute("type", "text");
+  await button("Cancel").click();
+  await button("Add password").click();
+  await expect(password).toHaveAttribute("type", "password");
+  await expect(password).toHaveValue("");
+});
+
 test("stabilization Settings fills the viewport when a deep link scrolls to Automation", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
   await openWorkspace(page, "/settings#butler-check-interval-settings", "Settings");
