@@ -1,0 +1,137 @@
+/* Shared shapes and materials. Specialty palettes keep their semantic colors. */
+:root[data-theme] {
+  --radius-panel: 18px;
+  --radius-dialog: 24px;
+  --radius-sheet: 24px;
+  --type-reading: clamp(16px, 1.25vw, 17px);
+  --navigation-wash: linear-gradient(165deg, color-mix(in srgb, var(--blue) 7%, var(--surface)), var(--surface) 54%, color-mix(in srgb, var(--violet) 6%, var(--surface)));
+  --reading-surface: var(--canvas);
+  --selection-fill: color-mix(in srgb, var(--blue) 16%, var(--surface));
+  --control-lift: 0 4px 16px rgb(0 0 0 / 14%);
+}
+
+:root:is([data-theme="dark"], [data-theme="quiet-lens"]) {
+  --canvas: #11141c;
+  --surface: #191f2b;
+  --surface-muted: #161b26;
+  --surface-raised: #242c3b;
+  --surface-overlay: #242c3b;
+  --surface-hover: #303b50;
+  --border-soft: #303949;
+  --border: #485772;
+  --text: #e2e7f1;
+  --text-strong: #f3f6ff;
+  --muted: #b2bacc;
+  --muted-strong: #c6d0e2;
+  --blue: #8fbfff;
+  --blue-bright: #b9d7ff;
+  --blue-muted: #263b5a;
+  --green: #66dbb3;
+  --orange: #ffc17b;
+  --red: #ff989f;
+  --focus: #9eceff;
+  --action-primary: #1766d9;
+  --action-primary-hover: #186be1;
+  --action-primary-pressed: #1354b4;
+  --action-primary-text: #fff;
+  --selection-fill: #263b5a;
+}
+
+:root[data-theme="light"] {
+  --canvas: #f3f5f9;
+  --surface: #fff;
+  --surface-muted: #f0f3f8;
+  --surface-hover: #e7edf7;
+  --text: #232936;
+  --text-strong: #181c26;
+  --muted: #5a6273;
+  --border: #cdd4e0;
+  --border-soft: #e1e5ed;
+  --blue: #1261ce;
+  --blue-bright: #104fa9;
+  --orange: #994900;
+  --green: #08795d;
+  --reading-surface: #fff;
+  --navigation-wash: linear-gradient(165deg, #e3edfd, #f1f3fa 55%, #e8e3fa);
+  --selection-fill: #ddeaff;
+  --control-lift: 0 5px 18px rgb(29 48 93 / 10%);
+}
+
+:root[data-theme] :is(.page-header h1, .work-head h1, .section-heading h2, .resource-inspector h2, .panel-header h2) {
+  letter-spacing: -.03em;
+  color: var(--text-strong);
+  font-weight: var(--weight-semibold);
+}
+
+:root[data-theme] :is(.nav-item, .settings-tabs a, .project-sections button, .session-tabs button) {
+  border-radius: 12px;
+}
+:root[data-theme] :is(.nav-item.active, .nav-item[aria-current="page"], .settings-tabs a.active, .session-tabs button.active) {
+  background: var(--selection-fill);
+  color: var(--text-strong);
+}
+:root[data-theme] .nav-item svg { color: var(--blue); }
+:root[data-theme] .side-nav:not([data-lens-open="false"]),
+:root[data-theme="quiet-lens"] .quiet-lens-shell > .side-nav[data-lens-open="true"] {
+  background: var(--navigation-wash);
+}
+:root[data-theme] .project-tabs.project-sections {
+  background: var(--surface-muted);
+  border-radius: 16px;
+  border-color: transparent;
+}
+:root[data-theme] .project-tabs.project-sections button.active {
+  box-shadow: var(--control-lift);
+  background: var(--surface-raised);
+  color: var(--text-strong);
+  border-color: transparent;
+}
+:root[data-theme] :is(.button.primary, .button.secondary) { border-radius: 999px; }
+:root[data-theme] :is(.panel, .work-panel, .work-summary, .artifact-card, .storage-section, .settings-section) {
+  border-radius: var(--radius-panel);
+  border-color: var(--border-soft);
+}
+:root[data-theme] :is(.artifact-preview, .resource-inspector, .settings-tabs) {
+  background: var(--surface-muted);
+}
+:root[data-theme] .artifact-preview svg { color: var(--blue); }
+:root[data-theme] .artifact-card:is(:focus-within, :hover) {
+  border-color: var(--blue);
+  background: var(--selection-fill);
+}
+:root[data-theme] .resource-details code { overflow-wrap: anywhere; }
+:root[data-theme] :is(.work-summary strong, .resource-details dd, .activity-ledger summary, .storage-section) {
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme] :is(.provider-dialog, .command-palette, .engagement-menu, .activity-center) {
+  border-radius: var(--radius-dialog);
+  box-shadow: var(--shadow-overlay);
+}
+
+/* The resting lens must remain transparent and the editor keeps its own font metrics. */
+:root[data-theme] .sessions-page .chat-composer {
+  border-radius: 26px;
+  background: var(--surface-raised);
+  box-shadow: var(--control-lift);
+}
+:root[data-theme] .chat-composer textarea { font-size: var(--type-reading); }
+:root[data-theme] .chat-message.operator {
+  background: var(--selection-fill);
+  border-color: transparent;
+  border-radius: 21px;
+}
+:root[data-theme] .chat-message .assistant-markdown {
+  font-size: var(--type-reading);
+  line-height: 1.55;
+}
+:root[data-theme] .assistant-markdown :is(h1, h2, h3) { letter-spacing: -.025em; }
+@media (min-width: 1025px) {
+  :root[data-theme="quiet-lens"] .quiet-lens-shell > .top-bar[data-lens-open="true"] {
+    margin: 10px 16px;
+    min-height: 0;
+    border: 1px solid var(--border);
+    border-radius: 34px;
+    background: var(--surface-raised);
+    box-shadow: var(--control-lift);
+  }
+}

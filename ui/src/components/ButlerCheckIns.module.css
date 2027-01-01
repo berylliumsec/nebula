@@ -70,3 +70,9 @@
   .actions :global(.button) { min-height: 44px; }
   .chip { min-height: 36px; }
 }
+
+.list { border-radius: var(--radius-panel); border-color: var(--border-soft); }
+.row + .row { border-color: var(--border-soft); }
+.group h3 { font-size: var(--type-body); letter-spacing: -.01em; text-transform: none; color: var(--text-strong); }
+.chip[aria-pressed="true"] { background: var(--action-primary); color: var(--action-primary-text); }
+.chip[aria-pressed="true"] span { color: inherit; }

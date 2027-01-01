@@ -1906,3 +1906,49 @@ a.sheetRow { text-decoration: none; }
 /* A filtered board keeps every matching section open, so its headings are plain labels. */
 .groupHead:disabled,
 .sectionHead:disabled { cursor: default; }
+
+/* Differentiate the navigation, reading and monitoring columns by material. */
+.mode .rail { background: var(--navigation-wash); }
+.conversation { background: var(--reading-surface); }
+.threadBar { border-bottom: 1px solid var(--border-soft); }
+.topBar h1, .threadBar h2, .paneHead h2, .railHead h2 {
+  letter-spacing: -.025em;
+  color: var(--text-strong);
+}
+.threadRow:has(.thread[aria-current="true"]) {
+  background: var(--surface-raised);
+  border-radius: 14px;
+  box-shadow: var(--control-lift);
+}
+.threadRow .thread[aria-current="true"] { background: transparent; }
+.threadTitle, .cardTitle { font-size: var(--type-body); letter-spacing: -.012em; }
+.messages { font-size: var(--type-reading); line-height: 1.55; gap: 20px; }
+.question { background: var(--selection-fill); border-radius: 21px; padding: 12px 18px; }
+.composer { border-color: transparent; }
+.inputRow { background: var(--surface-raised); border-radius: 26px; box-shadow: var(--control-lift); }
+.inputRow textarea { font-size: var(--type-reading); }
+.send { border-radius: 50%; }
+.board { background: var(--canvas); }
+.card { border-radius: var(--radius-panel); }
+.card[data-state="waiting"] {
+  background: var(--status-warning-surface);
+  border-color: color-mix(in srgb, var(--orange) 38%, var(--border-soft));
+}
+.sectionLabel { font-size: var(--type-body); font-weight: var(--weight-semibold); }
+.mode[data-compact="true"] .tabs {
+  margin: 4px 8px max(8px, env(safe-area-inset-bottom));
+  padding: 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: 32px;
+  background: var(--surface-raised);
+  box-shadow: var(--control-lift);
+}
+.mode[data-compact="true"] .tabs button[aria-selected="true"] {
+  color: var(--blue);
+  font-weight: var(--weight-semibold);
+}
+@media (min-width: 1100px) {
+  .threadBar h2, .topBar h1 { font-size: var(--type-title-md); }
+  .messages { padding: 20px 28px; }
+  .composer { padding: 16px 24px 22px; }
+}

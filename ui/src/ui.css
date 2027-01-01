@@ -24,6 +24,7 @@
 @import url("./studio-dark.css");
 @import url("./quiet-lens.css");
 @import url("./workspace-redesign.css");
+@import url("./quiet-uplift.css");
 
 /* Focus keeps each work surface in the viewport and restores its mounted state on exit. */
 :root[data-nebula-workbench-focus="true"] .app-shell > :is(.top-bar, .side-nav, .mobile-companion-nav) { display: none !important; }
