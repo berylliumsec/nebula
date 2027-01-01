@@ -2294,7 +2294,10 @@ export function ButlerModePage() {
       </div>}
       {trayUndo && <p className={styles.note} role="status">{trayUndo.message} <button type="button" className={styles.link} onClick={undoTray}>Undo</button></p>}
       {openThreadId && <QueuedMessages key={openThreadId} queue={threadQueue} label="Thread queue" sentWhen="when Butler finishes this answer" className={styles.threadQueue} interrupts={openAnswering} onSendNow={(item) => void (async () => { if (await threadQueue.mutate({ action: "interrupt", item_id: item.id }) && openAnswering) await stopOpenThread(); })()} />}
-      {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} />}
+      {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor}
+        action={target === "reply" && aboutProjects.length <= 1 && (
+          <button type="button" className={styles.monitorPill} aria-expanded={creatingMonitor} title="Butler checks the goal in this thread each time it changes" disabled={!api} onClick={() => setCreatingMonitor((value) => !value)}><Eye size={14} aria-hidden="true" />Monitor a goal</button>
+        )} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
       <div className={`${styles.inputRow} message-frame`}>
         <textarea ref={composerRef} rows={compact ? 2 : 1} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)} aria-label="Message Butler" placeholder={replyQueues ? queuedDraftPlaceholder("reply") : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : compact ? "Ask Butler anything" : "Ask Butler anything — each question runs as its own thread"} />
@@ -2307,13 +2310,12 @@ export function ButlerModePage() {
       {aboutProjects.length > 1 ? <div className={styles.targets}>
         <button type="button" className={styles.target} aria-pressed="true">New threads</button>
         <span className={styles.muted}>Starts {aboutProjects.length} threads — {askTraySummary(about)}. A thread acts only in its own project.</span>
-      </div> : <div className={styles.targets}>
-        {target === "new" && visibleProjects.length > 0 && <label className={styles.projectPick}><span className={styles.muted}>{openThreadSummary ? "Starts a new thread in" : "New thread in"}</span>
+      </div> : target === "new" && visibleProjects.length > 0 && <div className={styles.targets}>
+        <label className={styles.projectPick}><span className={styles.muted}>{openThreadSummary ? "Starts a new thread in" : "New thread in"}</span>
           <select value={newThreadProject ?? ""} onChange={(event) => { setNewThreadProject(event.target.value); const value = event.target.value; const kept = about.filter((item) => item.project.id === value); if (kept.length !== about.length) { const dropped = about.length - kept.length; setTrayUndo({ items: about, message: `Removed ${dropped} ${dropped === 1 ? "goal" : "goals"} in other projects from the question.` }); setAbout(kept); } }} aria-label="Project for the new thread">
             {visibleProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
-        </label>}
-        {openThreadId && target === "reply" && <button type="button" className={styles.monitorPill} aria-expanded={creatingMonitor} title="Butler checks the goal in this thread each time it changes" disabled={!api} onClick={() => setCreatingMonitor((value) => !value)}><Eye size={14} aria-hidden="true" />Monitor a goal</button>}
+        </label>
       </div>}
     </form>
   </section>;

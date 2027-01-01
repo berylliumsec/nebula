@@ -2534,8 +2534,23 @@ test("phone shell Butler thread keeps its heading and actions legible", async ({
   await page.route("**/api/v1/butler/board*", route => route.fulfill({json: {
     counts: {active: 0, idle: 0, completed: 0}, items: [], truncated: false,
   }}));
+  await page.route("**/api/v1/chat/sessions/review-thread/butler-monitors?*", route => route.fulfill({ json: { monitors: [
+    { id: "monitor-1", status: "active", target_label: "Review", created_at: new Date(Date.now() - 10800000).toISOString() },
+  ] } }));
   await page.goto("/butler?project=scratch-project&tab=threads&thread=review-thread");
   const thread = page.getByRole("region", {name: `Thread: ${title}`});
+  const monitor = thread.getByRole("button", { name: "Monitor a goal" });
+  const count = thread.getByRole("button", { name: /^1 active monitor/ });
+  await expect(count).toBeVisible();
+  const row = (await monitor.boundingBox())!;
+  const reply = thread.getByRole("textbox", { name: "Message Butler" });
+  expect(row.y + row.height).toBeLessThanOrEqual((await reply.boundingBox())!.y);
+  expect(await reply.evaluate(node => node.closest("form")!.lastElementChild!.contains(node))).toBe(true);
+  if (info.project.name === "desktop") {
+    const chip = (await count.boundingBox())!;
+    expect(Math.abs(row.y + row.height / 2 - chip.y - chip.height / 2)).toBeLessThan(2);
+    await thread.locator("form").last().screenshot({ path: info.outputPath("monitor-row.png") });
+  }
   const heading = thread.getByRole("heading", {name: title});
   await expect(heading).toBeVisible();
   expect(await heading.evaluate(node => node.scrollWidth <= node.clientWidth + 1
@@ -17736,6 +17751,9 @@ test("Butler desktop keeps long goals compact until opened", async ({ page }, in
   await page.goto("/butler?project=scratch-project&thread=review-thread");
   const heading = page.getByRole("heading", { name: title });
   const field = page.getByRole("textbox", { name: "Message Butler" });
+  const monitor = page.getByRole("button", { name: "Monitor a goal", exact: true });
+  await expect(monitor).toBeVisible();
+  expect((await monitor.boundingBox())!.y).toBeLessThan((await field.boundingBox())!.y);
   const card = page.getByRole("article").filter({ hasText: longGoal }).first();
   const label = card.getByText(longGoal, { exact: true });
   await expect(label).toBeVisible();

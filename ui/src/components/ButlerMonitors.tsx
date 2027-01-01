@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Check, Clock3, Eye, Pencil, X } from "lucide-react";
 import type { ChatMessage } from "../api/types";
 import { ApiError } from "../api/client";
@@ -189,7 +189,8 @@ export function requestKey(): string {
 }
 
 /** Active monitors above the composer, and the form that starts one. */
-export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, disabled }: {
+export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, disabled, action }: {
+  action?: ReactNode;
   api?: Api;
   sessionId?: string;
   creating: boolean;
@@ -258,11 +259,12 @@ export function ButlerMonitorsBar({ api, sessionId, creating, onCreatingChange, 
   }, undefined);
   const timer = longest === undefined ? "" : formatWatching(longest);
   return <>
-    {(monitors.length > 0 || error) && <div className={styles.bar}>
+    {(monitors.length > 0 || error || action) && <div className={styles.bar}>
       {monitors.length > 0 && <button type="button" className={styles.chip} aria-expanded={listOpen} aria-label={`${monitors.length} active ${monitors.length === 1 ? "monitor" : "monitors"}${timer ? `, ${monitors.length === 1 ? "watching for" : "longest"} ${timer}` : ""}`} onClick={() => setListOpen((value) => !value)}>
         <Eye size={14} aria-hidden="true" />{monitors.length} {monitors.length === 1 ? "monitor" : "monitors"}
         {timer && <span className={styles.chipTime}>· {monitors.length === 1 ? timer : `longest ${timer}`}</span>}
       </button>}
+      {action}
       {error && <span className={styles.error} role="alert">{error}</span>}
     </div>}
     {listOpen && monitors.length > 0 && <section className={styles.list} aria-label="Active monitors">
