@@ -6,13 +6,21 @@ const fixture = vi.hoisted(() => ({api: {} as Record<string, ReturnType<typeof v
 vi.mock("../state/WorkspaceContext", () => ({useWorkspace: () => ({api: fixture.api, coreState: "online"})}));
 vi.mock("../diagnostics", () => ({logCaughtDiagnostic: vi.fn()}));
 
-function Probe() {
-  const vault = useCredentialVault();
+function Probe({enabled}: {enabled?: boolean}) {
+  const vault = useCredentialVault(enabled);
   return <p>{`${vault.state} · ${vault.available}`}</p>;
 }
 
 describe("credential vault state", () => {
   beforeEach(() => { fixture.api = {}; });
+
+  it("defers vault discovery until the provider controls open", async () => {
+    fixture.api = {credentialVaultStatus: vi.fn(async () => ({state: "locked", available: false}))};
+    const {rerender} = render(<Probe enabled={false} />);
+    expect(fixture.api.credentialVaultStatus).not.toHaveBeenCalled();
+    rerender(<Probe enabled />);
+    expect(await screen.findByText("locked · false")).toBeInTheDocument();
+  });
 
   it("reports the lock state Core sends", async () => {
     fixture.api = {credentialVaultStatus: vi.fn(async () => ({state: "locked", available: false}))};

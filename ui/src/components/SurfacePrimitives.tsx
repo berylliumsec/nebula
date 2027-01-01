@@ -1,4 +1,4 @@
-import { useEffect, useRef, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
 import { AlertCircle, AlertTriangle, CircleAlert, Info, LoaderCircle, X } from "lucide-react";
 
 /** Stable, quiet placeholder for a surface whose first content is still loading. */
@@ -250,8 +250,18 @@ interface SettingsGroupProps {
   hidden?: boolean;
 }
 
+/** Mount on first open, then keep unsaved form state across section switches. */
+export function useSettingsVisited(open: boolean) {
+  const [visited, setVisited] = useState(open);
+  useEffect(() => {
+    if (open) setVisited(true);
+  }, [open]);
+  return open || visited;
+}
+
 /** A URL-controlled Settings disclosure. Opening one group closes its sibling. */
 export function SettingsGroup({ id, title, summary, open, onOpen, children, bodyClassName = "", hidden = false }: SettingsGroupProps) {
+  const visited = useSettingsVisited(open);
   return (
     <details
       className="settings-group"
@@ -260,7 +270,7 @@ export function SettingsGroup({ id, title, summary, open, onOpen, children, body
       hidden={hidden}
     >
       <summary onClick={(event) => { event.preventDefault(); onOpen(id); }}><span><strong>{title}</strong><small>{summary}</small></span></summary>
-      <div className={`settings-group-body ${bodyClassName}`.trim()}>{children}</div>
+      {visited && <div className={`settings-group-body ${bodyClassName}`.trim()}>{children}</div>}
     </details>
   );
 }
