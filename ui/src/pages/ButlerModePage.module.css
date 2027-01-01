@@ -1916,15 +1916,14 @@ a.sheetRow { text-decoration: none; }
   color: var(--text-strong);
 }
 .threadRow:has(.thread[aria-current="true"]) {
-  background: var(--surface-raised);
-  border-radius: 14px;
-  box-shadow: var(--control-lift);
+  background: var(--selection-fill);
+  border-radius: 10px;
 }
 .threadRow .thread[aria-current="true"] { background: transparent; }
 .threadTitle, .cardTitle { font-size: var(--type-body); font-weight: var(--weight-semibold); letter-spacing: -.012em; }
 .cardHead { width: 100%; align-items: baseline; }
 .cardTitle { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; font-size: 15px; }
-.cardSummary { padding-block: 14px; gap: 6px; }
+.cardSummary { padding-block: 16px; gap: 5px; }
 .cardSummary .cardMeta { font-size: var(--type-secondary); }
 .cardNow { font-size: var(--type-control); }
 .cardDetail .cardMeta { font-size: var(--type-body); line-height: 1.6; overflow-wrap: anywhere; }
@@ -1933,7 +1932,7 @@ a.sheetRow { text-decoration: none; }
 .groupLabel { font-size: var(--type-title-sm); letter-spacing: -.02em; }
 .sectionTab { border-radius: 10px; }
 .sections { border-color: transparent; border-radius: 14px; }
-.sectionTab[aria-current="page"] { box-shadow: 0 1px 4px rgb(0 0 0 / 12%); }
+.sectionTab[aria-current="page"] { background: var(--selection-fill); color: var(--blue-bright); box-shadow: none; }
 .threadRow + .threadRow { margin-block-start: 4px; }
 .threadState { font-size: var(--type-secondary); }
 .messages { font-size: var(--type-reading); line-height: 1.55; gap: 20px; }
@@ -1943,9 +1942,10 @@ a.sheetRow { text-decoration: none; }
 .inputRow textarea { font-size: var(--type-reading); }
 .send { border-radius: 50%; }
 .board { background: var(--canvas); }
-.card { border-radius: var(--radius-panel); }
+.card { border-radius: var(--radius-panel); background: var(--surface); }
+.card:not([data-expanded="true"], [data-selected="true"]):not(:hover) { border-color: transparent; }
 .card[data-state="waiting"] {
-  box-shadow: inset 3px 0 color-mix(in srgb, var(--orange) 75%, transparent);
+  box-shadow: inset 2px 0 color-mix(in srgb, var(--orange) 60%, transparent);
 }
 .sectionLabel { font-size: var(--type-body); font-weight: var(--weight-semibold); }
 .mode[data-compact="true"] .tabs {
@@ -1976,4 +1976,18 @@ a.sheetRow { text-decoration: none; }
   .threadBar h2, .topBar h1 { font-size: var(--type-title-md); }
   .messages { padding: 20px 28px; }
   .composer { padding: 16px 24px 22px; }
+}
+
+/* A resizable desktop conversation can be narrower than a phone. */
+.mode[data-compact="false"] .conversation { container: butler-thread / inline-size; }
+@container butler-thread (max-width: 520px) {
+  .threadBar:has(.threadIdentity) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding: 10px 12px 6px;
+    gap: 2px 8px;
+  }
+  .threadBar .threadIdentity { grid-area: 1 / 2; }
+  .threadBar .panelToggleEnd { grid-area: 1 / 3; }
+  .threadBar > .threadActions { grid-area: 2 / 1 / 3 / -1; }
 }

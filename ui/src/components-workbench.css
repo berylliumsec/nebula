@@ -1786,10 +1786,7 @@ button.harness-status-summary:focus-visible { outline: 2px solid var(--focus); o
 .device-pairing-secret svg { border-radius: var(--radius-control); }
 .device-pairing-secret code { overflow-wrap: anywhere; user-select: all; }
 .device-pairing-secret p { margin: 0; color: var(--muted); font-size: var(--type-meta); }
-.pairing-gate { display: grid; min-height: 100dvh; place-items: center; padding: 18px; background: var(--background); }
-.pairing-gate form { display: grid; width: min(100%, 440px); gap: 14px; padding: 22px; }
-.pairing-gate form label { display: grid; gap: 5px; }
-.pairing-gate form input { min-height: 44px; }
+
 .mobile-companion-nav { display: none; }
 .mobile-more-backdrop { display: none; }
 .mobile-desktop-handoff { display: none; }

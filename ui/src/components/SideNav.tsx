@@ -234,7 +234,6 @@ export function SideNav({ collapsed, open, setOpen, onNavigate, variant = "stand
         </span>
         <span>
           <strong>Nebula</strong>
-          <small>Security workspace</small>
         </span>
         <span className="alpha-label">3.0</span>
       </div>

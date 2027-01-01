@@ -17240,3 +17240,33 @@ test("stabilization Settings keeps pressure values aligned and phone rows concis
     if (index) expect(box.top).toBeGreaterThan(boxes[index - 1].bottom);
   }
 });
+
+test("stabilization pairing keeps instructions grouped and both fields reachable", async ({ page }) => {
+  await page.route("**/api/v1/auth/pairings/redeem", route =>
+    route.fulfill({ status: 409, json: { detail: "Pairing link expired" } }));
+  await page.goto("/#pair=example&code=012345");
+  const code = page.getByLabel("Confirmation code");
+  const name = page.getByLabel("Device name");
+  await expect(code).toHaveValue("012345");
+  await expect(page).toHaveURL(/\/$/);
+  const title = await page.getByRole("heading", { name: "Pair this device" }).boundingBox();
+  const hint = await page.locator(".pairing-gate p").first().boundingBox();
+  expect(hint!.y - title!.y - title!.height).toBeLessThanOrEqual(14);
+  for (const field of [code, name]) {
+    await expect(field).toHaveCSS("border-top-style", "solid");
+    expect(await field.evaluate(input => parseFloat(getComputedStyle(input).fontSize))).toBeGreaterThanOrEqual(16);
+    await field.focus();
+    await expect(field).toBeInViewport({ ratio: 1 });
+  }
+  await name.fill("Office tablet");
+  if (page.viewportSize()!.width <= 430) await page.setViewportSize({ width: 640, height: 320 });
+  const pair = page.getByRole("button", {name: "Pair device"});
+  await pair.click();
+  await expect(page.getByRole("alert")).toHaveText(/^Pairing link expired\b/);
+  await expect(name).toHaveValue("Office tablet");
+  await expect(pair).toBeEnabled();
+  const gate = page.locator(".pairing-gate");
+  expect(await gate.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await gate.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(pair).toBeInViewport({ ratio: 1 });
+});

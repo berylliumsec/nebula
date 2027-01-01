@@ -106,11 +106,11 @@ export function OverviewPage() {
   return (
     <div className={`page overview-page${studioDark ? " studio-overview" : ""}`}>
       <PageHeader
-        eyebrow={engagement?.clientName ?? "Nebula project"}
+        eyebrow={engagement?.clientName ?? undefined}
         title={engagement?.name ?? "No project available"}
         description={run
             ? `${run.title} · ${run.status.replace("_", " ")}`
-            : "Project status at a glance."}
+            : undefined}
         actions={<>{parentProject && <Link className="button quiet" to={projectRoot(parentProject.id)}>{parentProject.name} <ArrowUpRight size={15} aria-hidden="true" /></Link>}<Link className="button quiet" to="/projects">All projects <ArrowUpRight size={15} aria-hidden="true" /></Link><NewMissionButton showSetupGuidance={false} /></>}
       />
 

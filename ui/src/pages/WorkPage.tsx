@@ -695,7 +695,6 @@ export function WorkPage() {
         {projectId && <Link className="work-back" to="/projects"><ArrowLeft size={14} /> All projects</Link>}
         {projectId && <p className="work-eyebrow">{selectedProject?.name ?? "Project"}</p>}
         <h1>{projectId ? "Project work" : "All projects"}</h1>
-        <p className="work-lede">{projectId ? "Plan tasks and follow agent check-ins." : "Track activity across projects."}</p>
       </div>
       <div className="work-head-actions">
         <span className={`work-live-state ${liveState}`} role="status">{liveState === "live" ? "Live" : liveState === "connecting" ? "Connecting…" : liveState === "offline" ? "Offline" : "Reconnecting…"}</span>
