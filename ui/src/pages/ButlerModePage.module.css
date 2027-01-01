@@ -1936,8 +1936,20 @@ a.sheetRow { text-decoration: none; }
 }
 .sectionLabel { font-size: var(--type-body); font-weight: var(--weight-semibold); }
 .mode[data-compact="true"] .tabs {
-  margin: 4px 8px max(8px, env(safe-area-inset-bottom));
-  padding: 4px;
+  /* Keep the hit area at the viewport edge. Only the painted surface floats. */
+  position: relative;
+  isolation: isolate;
+  margin: 0 8px;
+  padding: 9px 5px calc(5px + max(8px, env(safe-area-inset-bottom)));
+  border: 0;
+  background: transparent;
+}
+.mode[data-compact="true"] .tabs::before {
+  content: "";
+  position: absolute;
+  inset: 4px 0 max(8px, env(safe-area-inset-bottom));
+  z-index: -1;
+  pointer-events: none;
   border: 1px solid var(--border-soft);
   border-radius: 32px;
   background: var(--surface-raised);
