@@ -655,7 +655,8 @@
   padding: 8px 0;
   border: 0;
   outline: 0 !important;
-  resize: vertical;
+  border-radius: 0;
+  resize: none;
   background: transparent;
   color: var(--text);
   font: inherit;
@@ -1894,7 +1895,7 @@ a.sheetRow { text-decoration: none; }
 .mode[data-compact="true"] .threadIdentity .muted { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mode[data-compact="true"] .threadBar .threadDelete { display: inline-grid; place-items: center; width: var(--touch-target); padding: 0; border-color: transparent; }
 /* The box grows with a long question instead of scrolling inside two lines. */
-.mode[data-compact="true"] .inputRow textarea { field-sizing: content; resize: none; }
+.mode[data-compact="true"] .inputRow textarea { field-sizing: content; }
 /* Narrow phones: the counts take their own row, so their touch areas never overlap. */
 @media (max-width: 380px) {
   .mode[data-compact="true"] .topBar { flex-wrap: wrap; row-gap: 0; padding-bottom: 6px; }

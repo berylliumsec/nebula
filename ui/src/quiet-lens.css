@@ -596,10 +596,10 @@
 .lens-more-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  width: 44px;
   min-height: 44px;
-  padding: 0 12px;
-  font-size: var(--type-body);
+  padding: 0;
   background: transparent;
   color: var(--text);
   border: none;

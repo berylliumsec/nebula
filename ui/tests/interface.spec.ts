@@ -2360,6 +2360,40 @@ test("phone shell terminal fits on startup and resize without observer errors", 
   expect(errors).toEqual([]);
 });
 
+test("stabilization Butler mode keeps Ask Nebula interactive and wrapped drafts readable", async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: [{
+    session_id: "draft-thread", title: "Review the draft", project: {id: "scratch-project", name: "Scratch Project"},
+    state: "idle", updated_at: entity.updated_at,
+  }]}}));
+  await page.goto("/butler?project=scratch-project&tab=threads&thread=draft-thread");
+  const heading = page.getByRole("region", {name: "Thread: Review the draft"}).getByRole("heading", {name: "Review the draft"});
+  await heading.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    element.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  });
+  await page.getByRole("button", {name: "Ask Nebula", exact: true}).click({timeout: 5000});
+  const popup = page.getByRole("dialog", {name: "Ask Nebula"});
+  await popup.getByRole("textbox").click({timeout: 4000});
+  await popup.getByRole("textbox").fill("Review this");
+  await popup.getByRole("button", {name: "Hide Ask Nebula"}).click();
+  await page.getByRole("button", {name: /Show Ask Nebula/}).click();
+  await expect(popup.getByRole("textbox")).toHaveValue("Review this");
+  await popup.getByRole("button", {name: "Close Ask Nebula"}).click();
+  const field = page.getByRole("textbox", {name: "Message Butler"});
+  await field.fill("fk".repeat(64));
+  await expect(field).toHaveCSS("border-radius", "0px");
+  await expect.poll(() => field.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  await field.fill("Long question ".repeat(100));
+  await expect(field).toHaveCSS("overflow-y", "auto");
+  expect(await field.evaluate(el => el.clientHeight)).toBeLessThanOrEqual(200);
+  await field.clear();
+});
+
 test("phone shell Butler thread keeps its heading and actions legible", async ({page}, info) => {
   const title = "Review the release handoff";
   await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: [{
@@ -17420,6 +17454,8 @@ test("Quiet Lens groups secondary tools and keeps one stable Full screen control
   await top.getByRole("button", { name: "Open top menu" }).hover();
   const more = top.getByRole("button", {name: "More", exact: true});
   await expect(more).toBeVisible();
+  await expect(more).toHaveText("");
+  await expect(more.locator("svg")).toHaveAttribute("width", "26");
   await expect(search).toBeInViewport({ratio: 1});
   await expect(top.getByRole("tab")).toHaveCount(5);
   const after = await focus.boundingBox();

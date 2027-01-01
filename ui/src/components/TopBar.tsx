@@ -230,9 +230,9 @@ export function TopBar({
         }} onMouseDown={event => {
           if (event.target instanceof Element && event.target.closest("button")) event.preventDefault();
         }}>
-          <button type="button" className="lens-more-trigger" aria-expanded={moreOpen} aria-controls="workbench-more" ref={triggerRef}
+          <button type="button" className="lens-more-trigger" aria-label="More" title="More" aria-expanded={moreOpen} aria-controls="workbench-more" ref={triggerRef}
             onClick={event => { event.currentTarget.focus(); setMoreOpen(!moreOpen); }}>
-            <MoreHorizontal size={18} aria-hidden="true" /> More
+            <MoreHorizontal size={26} aria-hidden="true" />
           </button>
           <div hidden={!moreOpen} id="workbench-more" role="group" aria-label="More Workbench tools">
             <div className="lens-more-views" ref={setWorkbenchMoreHost} />

@@ -32,6 +32,7 @@ import { ButlerProjectPicker } from "./ButlerProjectPicker";
 import { ButlerRuntimePanel } from "./ButlerRuntimePanel";
 import { routeGoalRuntime } from "../api/butlerGoalModels";
 import { applyBulkRuntime, bulkRuntimeTally, runtimeLabel, subagentLabel, undoPlans, type BulkRuntimeOutcome, type BulkRuntimePlan } from "./butlerBulkRuntime";
+import { useComposerAutosize } from "./useComposerAutosize";
 import styles from "./ButlerModePage.module.css";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { useButlerColumns } from "./useButlerColumns";
@@ -337,6 +338,7 @@ export function ButlerModePage() {
   const streams = useRef(new Map<string, AbortController>());
   const previousThreadState = useRef(new Map<string, string>());
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  useComposerAutosize(composerRef, draft, 200, `${compact}:${phoneTab}:${openThreadId ?? projectThreadId ?? "new"}`);
   const focusSelectedQuestion = useRef(false);
   useLayoutEffect(() => {
     const composer = composerRef.current;

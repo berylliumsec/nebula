@@ -1,6 +1,7 @@
+/* Both portal states sit above Butler mode (82) and below modal backdrops (84). */
+.popup, .launcher { z-index: 83; }
 .popup {
   position: fixed;
-  z-index: 80;
   box-sizing: border-box;
   width: min(560px, calc(100vw - 24px));
   max-height: min(720px, calc(100dvh - 32px));
@@ -27,7 +28,7 @@
 .responseActions { display: flex; justify-content: flex-end; min-height: 44px; }
 .copyFeedback { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .78rem; min-height: 24px; }
 .composer { display: flex; align-items: flex-end; gap: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
-.composer textarea { width: 100%; min-width: 0; resize: vertical; max-height: 160px; background: transparent; border: 0; color: inherit; font: inherit; padding: 10px 4px; }
+.composer textarea { width: 100%; min-width: 0; resize: vertical; max-height: 160px; background: transparent; border: 0; border-radius: 0; color: inherit; font: inherit; padding: 10px 4px; }
 .error { color: var(--text); font-size: .85rem; padding: 8px 0; }
 .popup :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 @media (max-width: 520px) { .popup { padding: 16px; } .composer textarea { font-size: 16px; } }
@@ -41,7 +42,6 @@
 
 .launcher {
   position: fixed;
-  z-index: 80;
   right: max(12px, env(safe-area-inset-right));
   bottom: max(12px, env(safe-area-inset-bottom));
   box-sizing: border-box;
