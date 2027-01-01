@@ -78,7 +78,7 @@
 .sectionDot[data-section="held"] { border: 2px solid var(--muted); background: transparent; }
 .card[data-section="held"] .cardTitle { color: var(--muted); }
 /* High priority: the operator's chats taken first wherever work waits. */
-.priorityMark { flex: none; color: var(--blue); }
+.cardRow > .iconButton[data-priority="high"] { color: var(--blue); }
 
 .iconButton {
   display: inline-grid;
@@ -962,7 +962,7 @@
 
 .cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 302px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
   gap: 12px;
 }
 
@@ -1545,7 +1545,7 @@ a.sheetRow { text-decoration: none; }
 .selectionBar .link { align-self: center; color: var(--muted); }
 .selectionCount { color: var(--text); font-weight: var(--weight-medium); white-space: nowrap; }
 /* Butler's case about this goal: a stage label under the card's status line. */
-.cardStage { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; align-self: flex-start; }
+.cardStage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; align-self: stretch; }
 
 /* A goal a model refusal paused waits for the operator's review. */
 .refusalBadge {
@@ -1916,26 +1916,25 @@ a.sheetRow { text-decoration: none; }
   border-radius: 10px;
 }
 .threadRow .thread[aria-current="true"] { background: transparent; }
-.threadTitle, .cardTitle { font-size: var(--type-body); font-weight: var(--weight-semibold); letter-spacing: -.012em; }
-.cardHead { width: 100%; align-items: baseline; }
-.cardTitle { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; font-size: 15px; }
-.cardSummary { padding-block: 16px; gap: 5px; }
-.cardSummary .cardMeta { font-size: var(--type-secondary); }
+.cardTitle { font-size: var(--type-control); font-weight: var(--weight-semibold); letter-spacing: -.012em; }
+.cardHead { width: 100%; align-items: flex-start; }
+.cardHead .sectionDot { margin-top: 6px; }
+.cardFooter { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.cardFooter > :nth-child(2) { flex: none; }
+.cardTitle { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
 .cardNow { font-size: var(--type-control); }
 .cardDetail .cardMeta { font-size: var(--type-body); line-height: 1.6; overflow-wrap: anywhere; }
 .card[data-selected="true"] { background: var(--selection-fill); }
 .card[data-expanded="true"] { box-shadow: var(--control-lift); }
-.groupLabel { font-size: var(--type-title-sm); letter-spacing: -.02em; }
+.groupLabel { letter-spacing: -.02em; }
 .sectionTab { border-radius: 10px; }
 .sections { border-color: transparent; border-radius: 14px; }
 .sectionTab[aria-current="page"] { box-shadow: none; }
-.threadRow + .threadRow { margin-block-start: 4px; }
 .threadState { font-size: var(--type-secondary); }
-.messages { font-size: var(--type-reading); line-height: 1.55; gap: 20px; }
-.question { background: var(--selection-fill); border-radius: 21px; padding: 12px 18px; }
+.question { background: var(--selection-fill); }
 .composer { border-color: transparent; }
 .inputRow { background: var(--surface-raised); border-radius: 26px; box-shadow: var(--control-lift); }
-.inputRow textarea { font-size: var(--type-reading); }
+.mode[data-compact="true"] .inputRow textarea { font-size: 16px; }
 .send { border-radius: 50%; }
 .board { background: var(--canvas); }
 .card { border-radius: var(--radius-panel); }
@@ -1968,15 +1967,15 @@ a.sheetRow { text-decoration: none; }
   color: var(--blue);
   font-weight: var(--weight-semibold);
 }
-@media (min-width: 1100px) {
-  .threadBar h2, .topBar h1 { font-size: var(--type-title-md); }
-  .messages { padding: 20px 28px; }
-  .composer { padding: 16px 24px 22px; }
+/* Keep desktop summaries short. Opening the brief reveals the full title. */
+.card[data-expanded="false"] .cardTitle {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
-
 /* A resizable desktop conversation can be narrower than a phone. */
 .mode[data-compact="false"] .conversation { container: butler-thread / inline-size; }
-@container butler-thread (max-width: 520px) {
+@container butler-thread (max-width: 470px) {
   .threadBar:has(.threadIdentity) {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -1986,4 +1985,29 @@ a.sheetRow { text-decoration: none; }
   .threadBar .threadIdentity { grid-area: 1 / 2; }
   .threadBar .panelToggleEnd { grid-area: 1 / 3; }
   .threadBar > .threadActions { grid-area: 2 / 1 / 3 / -1; }
+}
+
+/* Put actions above the title when two cards share a narrow board. */
+.mode[data-compact="false"] .card { container: goal-card / inline-size; }
+@container goal-card (max-width: 340px) {
+  .mode[data-compact="false"] .cardRow {
+    position: relative;
+    display: grid;
+    flex: 1;
+    grid-template-columns: minmax(0, 1fr) repeat(3, auto);
+    grid-template-rows: 44px 1fr;
+    align-items: center;
+
+    &:not(:has(.cardSelect))::before { content: ""; }
+    > .iconButton { margin-top: 0; }
+    .cardSelect { margin-right: auto; padding: 0; align-items: center; }
+    .cardSummary { grid-area: 2 / 1 / 3 / -1; align-self: stretch; padding: 0 11px 10px; }
+    .cardSummary > :not(.cardHead) { margin-right: 0; }
+    .cardHead { flex-wrap: wrap; gap: 4px; }
+    .cardTitle { flex-basis: 100%; }
+    .cardHead > :is(.sectionDot, .muted) { position: absolute; left: 39px; top: 22px; margin: 0; transform: translateY(-50%); }
+    .cardHead > .muted { left: 53px; }
+    .cardStage { gap: 4px 6px; }
+    .cardFooter { margin-top: auto; flex-wrap: wrap; gap: 3px 8px; }
+  }
 }

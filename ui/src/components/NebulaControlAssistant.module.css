@@ -205,9 +205,13 @@
 .ownSettings .subagentToggle { display: flex; }
 .ownSettings select,
 .voiceSettings select { appearance: none; padding: 0 32px 0 12px; border: 1px solid var(--border); border-radius: var(--radius-control); background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%237f898e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") right 12px center no-repeat var(--canvas); text-overflow: ellipsis; color: var(--text); font: inherit; }
-.embeddedPanel .body { max-width: 680px; padding-left: 0; }
-/* A project thread on a phone has no surrounding pane padding, so the lent chat keeps its own gutter. */
-@media (max-width: 760px) { .embeddedPanel[data-embed-view="chat"] .body { padding-left: 16px; padding-right: 16px; } }
+.embeddedPanel[data-embed-view="more"] .body { max-width: 680px; padding-left: 0; }
+.embeddedPanel[data-embed-view="chat"] .transcript { max-width: 72ch; margin-inline: auto; }
+.embeddedPanel[data-embed-view="chat"] .answer :is(ul, ol) { padding-inline-start: 1.4em; }
+@media (min-width: 761px) {
+  .embeddedPanel[data-embed-view="chat"] .body { padding-inline: 20px; font-size: var(--type-body); }
+  .embeddedPanel[data-embed-view="chat"] .composer textarea { padding: 8px 12px; font-size: var(--type-body); resize: none; }
+}
 .messageTime { display: block; margin-bottom: 2px; color: var(--muted); font-size: var(--type-meta); font-variant-numeric: tabular-nums; }
 .messageHeader { display: flex; align-items: center; gap: 4px; }
 .messageHeader > .messageTime { margin-bottom: 0; }
