@@ -1916,7 +1916,7 @@ a.sheetRow { text-decoration: none; }
   color: var(--text-strong);
 }
 .threadRow:has(.thread[aria-current="true"]) {
-  background: var(--selection-fill);
+  background: var(--surface-raised);
   border-radius: 10px;
 }
 .threadRow .thread[aria-current="true"] { background: transparent; }
@@ -1932,7 +1932,7 @@ a.sheetRow { text-decoration: none; }
 .groupLabel { font-size: var(--type-title-sm); letter-spacing: -.02em; }
 .sectionTab { border-radius: 10px; }
 .sections { border-color: transparent; border-radius: 14px; }
-.sectionTab[aria-current="page"] { background: var(--selection-fill); color: var(--blue-bright); box-shadow: none; }
+.sectionTab[aria-current="page"] { box-shadow: none; }
 .threadRow + .threadRow { margin-block-start: 4px; }
 .threadState { font-size: var(--type-secondary); }
 .messages { font-size: var(--type-reading); line-height: 1.55; gap: 20px; }
@@ -1942,10 +1942,10 @@ a.sheetRow { text-decoration: none; }
 .inputRow textarea { font-size: var(--type-reading); }
 .send { border-radius: 50%; }
 .board { background: var(--canvas); }
-.card { border-radius: var(--radius-panel); background: var(--surface); }
+.card { border-radius: var(--radius-panel); }
 .card:not([data-expanded="true"], [data-selected="true"]):not(:hover) { border-color: transparent; }
 .card[data-state="waiting"] {
-  box-shadow: inset 2px 0 color-mix(in srgb, var(--orange) 60%, transparent);
+  box-shadow: inset 2px 0 color-mix(in srgb, var(--orange) 75%, transparent);
 }
 .sectionLabel { font-size: var(--type-body); font-weight: var(--weight-semibold); }
 .mode[data-compact="true"] .tabs {
