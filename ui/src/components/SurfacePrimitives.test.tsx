@@ -20,6 +20,19 @@ describe("shared surface primitives", () => {
     expect(screen.getByRole("button", { name: "Create" }).parentElement).toHaveClass("empty-state-actions");
   });
 
+  it("mounts a Settings group on first use and keeps its draft when closed", async () => {
+    const group = (open: boolean) => <SettingsGroup id="models-settings" title="Models" summary="Optional" open={open} onOpen={vi.fn()}>
+      <input aria-label="Draft" />
+    </SettingsGroup>;
+    const {rerender} = render(group(false));
+    expect(screen.queryByLabelText("Draft")).toBeNull();
+    rerender(group(true));
+    await userEvent.type(screen.getByLabelText("Draft"), "unsaved");
+    rerender(group(false));
+    rerender(group(true));
+    expect(screen.getByLabelText("Draft")).toHaveValue("unsaved");
+  });
+
   it("reports a Settings group only when it is opened", async () => {
     const onOpen = vi.fn();
     render(<SettingsGroup id="models-settings" title="Models" summary="Optional" open={false} onOpen={onOpen}><p>Models body</p></SettingsGroup>);

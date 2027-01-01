@@ -258,6 +258,9 @@ describe("selected Project sections while its worker starts", () => {
     workspace.api = api as unknown as ApiClient;
     const view = renderSettings("/settings#project-policy-settings");
     await vi.waitFor(() => expect(api.holdProjectView).toHaveBeenCalledWith("project-a", expect.stringMatching(/^view-/), expect.any(AbortSignal)));
+    expect(api.getSkillCatalog).not.toHaveBeenCalled();
+    expect(api.discoverLocalProviders).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByText("Models", {selector: "summary strong"}));
     const catalogs = document.querySelector(".settings-skill-catalog")!;
     await vi.waitFor(() => expect(api.getSkillCatalog).toHaveBeenCalledTimes(1));
     // Settings is the open view of this project, so the wait reads as starting, never "idle" or an error.

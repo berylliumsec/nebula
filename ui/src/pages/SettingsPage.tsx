@@ -46,7 +46,7 @@ import { ShowMeHow } from "../guides/ShowMeHow";
 import { InlineValidationNotice } from "../components/InlineValidationNotice";
 import { PushNotificationSettings } from "../components/PushNotificationSettings";
 import { DevicePairingSettings } from "../components/DevicePairingSettings";
-import { ProgressState, SettingsGroup, StandardEmptyState } from "../components/SurfacePrimitives";
+import { ProgressState, SettingsGroup, StandardEmptyState, useSettingsVisited } from "../components/SurfacePrimitives";
 import { isTauriRuntime, isElectronRuntime, shutdownLocalRuntime } from "../api/runtime";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useCompactLayout } from "../hooks/useCompactLayout";
@@ -149,7 +149,6 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   // follow-up, setup): while open, that project is in use, so Core starts its
   // worker instead of answering those reads "idle" for as long as Settings stays open.
   useProjectViewLease(api, engagement && engagement.status !== "archived" ? engagement.id : undefined);
-  const vault = useCredentialVault();
   const [adding, setAdding] = useState(false);
   const [editingProvider, setEditingProvider] = useState<ProviderHealth>();
   const [selected, setSelected] = useState<ProviderCatalogEntry>();
@@ -208,17 +207,6 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     } finally { setCoreConnectionBusy(false); }
   };
 
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    void invoke<{ mode: string; endpoint?: string; tokenAvailable: boolean }>("desktop_core_connection")
-      .then((value) => { setCoreConnection(value); setRemoteEndpoint(value.endpoint ?? ""); })
-      .catch((error) => {
-        void logCaughtDiagnostic("interface.settings_page.core_connection_load_failed", "The UI shell Core connection preference could not be loaded.", error, "settings_page");
-        setCoreConnectionError(error instanceof Error ? error.message : String(error));
-        setCoreConnectionUnreadable(true);
-      });
-  }, []);
-
   const configureRemoteCore = async (event: FormEvent) => {
     event.preventDefault();
     setCoreConnectionBusy(true); setCoreConnectionError(undefined);
@@ -250,6 +238,25 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   const embeddedAdvancedGroup = advancedGroupFromHash(embeddedTarget);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => embedded ? sectionFromTarget(embeddedTarget) : sectionFromHash(locationHash.slice(1)));
   const [openAdvancedGroup, setOpenAdvancedGroup] = useState<AdvancedSettingsGroup>(() => embedded ? embeddedAdvancedGroup : advancedGroupFromHash(locationHash.slice(1)));
+  const showingList = compact && !embedded && !locationHash;
+  const showingSetup = !showingList && settingsSection === "setup-settings";
+  const setupVisited = useSettingsVisited(showingSetup);
+  const diagnosticsVisited = useSettingsVisited(!showingList && settingsSection === "diagnostics-settings");
+  const activeGroup = !showingList && settingsSection === "advanced-settings" ? openAdvancedGroup : undefined;
+  const showingModels = activeGroup === "models-settings";
+  const vault = useCredentialVault(showingModels || adding);
+
+  useEffect(() => {
+    if (!setupVisited || !isTauriRuntime()) return;
+    void invoke<{ mode: string; endpoint?: string; tokenAvailable: boolean }>("desktop_core_connection")
+      .then((value) => { setCoreConnection(value); setRemoteEndpoint(value.endpoint ?? ""); })
+      .catch((error) => {
+        void logCaughtDiagnostic("interface.settings_page.core_connection_load_failed", "The UI shell Core connection preference could not be loaded.", error, "settings_page");
+        setCoreConnectionError(error instanceof Error ? error.message : String(error));
+        setCoreConnectionUnreadable(true);
+      });
+  }, [setupVisited]);
+
   const [checkingTerminal, setCheckingTerminal] = useState(false);
   const [preparationClock, setPreparationClock] = useState(Date.now());
   const [selectingRuntime, setSelectingRuntime] = useState<string>();
@@ -271,7 +278,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
   useEffect(() => {
     setCheckingTerminal(false);
     setSetupError(undefined);
-    if (!api || !engagement?.id || settingsSection !== "setup-settings" || !["ready", "degraded"].includes(workspaceState)) {
+    if (!api || !engagement?.id || !showingSetup || !["ready", "degraded"].includes(workspaceState)) {
       setProjectSetup(undefined);
       return;
     }
@@ -299,10 +306,10 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [api, engagement?.id, projectSetupAttempt, settingsSection, workspaceState]);
+  }, [api, engagement?.id, projectSetupAttempt, showingSetup, workspaceState]);
 
   useEffect(() => {
-    if (!api || !["ready", "degraded"].includes(workspaceState)) {
+    if (!showingSetup || !api || !["ready", "degraded"].includes(workspaceState)) {
       setDetectedLocalProviders([]);
       setDetectingLocalProviders(false);
       return;
@@ -319,10 +326,10 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         if (!controller.signal.aborted) setDetectingLocalProviders(false);
       });
     return () => controller.abort();
-  }, [api, workspaceState]);
+  }, [api, showingSetup, workspaceState]);
 
   useEffect(() => {
-    if (!api || !engagement?.id || !["ready", "degraded"].includes(workspaceState)) {
+    if (!showingModels || !api || !engagement?.id || !["ready", "degraded"].includes(workspaceState)) {
       setSkillCatalog(undefined); setNativeSkills([]); setSkillCatalogError(undefined); setSkillCatalogLoading(false); return;
     }
     const controller = new AbortController();
@@ -345,7 +352,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       if (!controller.signal.aborted) setSkillCatalogLoading(false);
     });
     return () => controller.abort();
-  }, [api, engagement?.id, workspaceState]);
+  }, [api, engagement?.id, showingModels, workspaceState]);
 
   useEffect(() => {
     if (embedded) return;
@@ -966,7 +973,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
     return () => window.clearInterval(timer);
   }, [imagePreparationActive]);
   // Phones start from one grouped list; a deep link (#section) still opens the full page.
-  if (compact && !embedded && !locationHash) return (
+  if (showingList) return (
     <div className="page settings-page compact-settings-page">
       <SettingsSaveFeedback />
       <PageHeader title="Settings" />
@@ -980,7 +987,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       <div className="settings-workspace">
       {!embedded && <nav className="settings-tabs" aria-label="Settings sections">{settingsSections.map(([id, label, accessibleLabel, Icon]) => <a className={settingsSection === id ? "active" : undefined} aria-label={accessibleLabel} aria-current={settingsSection === id ? "page" : undefined} href={`#${id}`} key={id} onClick={(event) => { event.preventDefault(); replaceHash(id === "advanced-settings" ? openAdvancedGroup : id); setSettingsSection(id); }}><Icon size={17} aria-hidden="true" />{label}</a>)}</nav>}
       <div className="settings-detail" data-section={settingsSection}>
-      <section className="settings-section setup-overview" id="setup-settings">
+      {setupVisited && <section className="settings-section setup-overview" id="setup-settings">
         <div className="section-heading"><div><h2>Setup</h2><p>Only Terminal is required. You can connect a model anytime.</p></div></div>
         <HostCpuBudgetSettings api={api} previewMode={previewMode} />
         <HostPressureSettings api={api} previewMode={previewMode} />
@@ -1027,12 +1034,12 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         {setupError && <DiagnosticErrorNotice error={setupError} fallback="Setup could not complete the operation." />}
         {currentProjectSetup?.error && <DiagnosticErrorNotice error={currentProjectSetup.error} fallback="Project Terminal setup could not be loaded. Check again." />}
         {!setupStatus && workspaceState !== "starting" && <p className="setup-footnote">Setup details are unavailable.</p>}
-      </section>
-      <DiagnosticsPanel hidden={settingsSection !== "diagnostics-settings"} />
-      <SettingsGroup id="usage-settings" title="Usage" summary="Provider and harness balances, limits, and activity" open={openAdvancedGroup === "usage-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "usage-settings"}>
-        <RuntimeUsagePanel api={api} active={openAdvancedGroup === "usage-settings" && settingsSection === "advanced-settings"} />
+      </section>}
+      {diagnosticsVisited && <DiagnosticsPanel hidden={settingsSection !== "diagnostics-settings"} />}
+      <SettingsGroup id="usage-settings" title="Usage" summary="Provider and harness balances, limits, and activity" open={activeGroup === "usage-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "usage-settings"}>
+        <RuntimeUsagePanel api={api} active={activeGroup === "usage-settings"} />
       </SettingsGroup>
-      <SettingsGroup id="models-settings" title="Models" summary={providers.length ? `${providers.filter((provider) => provider.enabled).length} enabled provider${providers.filter((provider) => provider.enabled).length === 1 ? "" : "s"}` : "Optional · no provider configured"} open={openAdvancedGroup === "models-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "models-settings"}>
+      <SettingsGroup id="models-settings" title="Models" summary={providers.length ? `${providers.filter((provider) => provider.enabled).length} enabled provider${providers.filter((provider) => provider.enabled).length === 1 ? "" : "s"}` : "Optional · no provider configured"} open={activeGroup === "models-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "models-settings"}>
       <section className="settings-section" id="provider-settings">
         <div className="section-heading"><div><h2>Model providers</h2><p>Models and capabilities</p></div><a className="button quiet" href="#usage-settings">Usage</a><ShowMeHow guide="provider-env-key" label="Keys from environment" /><button className="button primary" type="button" data-guide="add-provider" disabled={previewMode || providerCatalog.length === 0} onClick={openProviderDialog}><Plus size={16} /> Add provider</button></div>
         {providerActionError && <DiagnosticErrorNotice error={providerActionError} fallback="The provider operation could not be completed." />}
@@ -1041,7 +1048,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         ) : (
           <StandardEmptyState compact icon={<Server size={23} />} title="No provider profiles" explanation="Add a provider here, then choose its discovered model for chat or missions." />
         )}
-        {openAdvancedGroup === "models-settings" && settingsSection === "advanced-settings" && providers.some((provider) => provider.providerType === "openrouter") && <div className="runtime-usage-grid" aria-label="OpenRouter account credits">{providers.filter((provider) => provider.providerType === "openrouter").map((provider) => <OpenRouterCreditsPanel key={provider.id} api={api} providerId={provider.id} providerName={provider.name} disabled={previewMode} onConfigure={() => openProviderEdit(provider)} />)}</div>}
+        {showingModels && providers.some((provider) => provider.providerType === "openrouter") && <div className="runtime-usage-grid" aria-label="OpenRouter account credits">{providers.filter((provider) => provider.providerType === "openrouter").map((provider) => <OpenRouterCreditsPanel key={provider.id} api={api} providerId={provider.id} providerName={provider.name} disabled={previewMode} onConfigure={() => openProviderEdit(provider)} />)}</div>}
       </section>
       <section className="settings-section" id="native-skill-settings" data-guide="shared-skills">
         <div className="section-heading"><div><h2>Shared skills</h2><p>Folders in <code>.agents/skills</code>, for every provider</p></div><ShowMeHow guide="project-skills" /></div>
@@ -1054,7 +1061,7 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         </div>
       </section>
       </SettingsGroup>
-      <SettingsGroup id="automation-settings" title="Automation" summary="Harnesses, follow-up, and isolated runtimes" open={openAdvancedGroup === "automation-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "automation-settings"}>
+      <SettingsGroup id="automation-settings" title="Automation" summary="Harnesses, follow-up, and isolated runtimes" open={activeGroup === "automation-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "automation-settings"}>
       <ButlerCheckIntervalSettings api={api} previewMode={previewMode} />
       <ButlerNightModeSettings api={api} previewMode={previewMode} />
       <ButlerInstructionsSettings api={api} previewMode={previewMode} openEditorOnLoad={embeddedTarget === "butler-instructions-settings"} />
@@ -1066,10 +1073,10 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       <RunnerSettings />
       <MemoryBudgetSettings api={api} previewMode={previewMode} projects={engagements} />
       </SettingsGroup>
-      <SettingsGroup id="environments-settings" title="Environments" summary="SSH hosts from ~/.ssh/config" open={openAdvancedGroup === "environments-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "environments-settings"}>
+      <SettingsGroup id="environments-settings" title="Environments" summary="SSH hosts from ~/.ssh/config" open={activeGroup === "environments-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "environments-settings"}>
       <EnvironmentSettings />
       </SettingsGroup>
-      <SettingsGroup id="integrations-settings" title="Integrations" summary="Storage, saved passwords, tool suggestions, and web search" open={openAdvancedGroup === "integrations-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "integrations-settings"}>
+      <SettingsGroup id="integrations-settings" title="Integrations" summary="Storage, saved passwords, tool suggestions, and web search" open={activeGroup === "integrations-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "integrations-settings"}>
       <StorageIntegrations />
       <SavedCredentialsSettings />
       {/* Web search loads asynchronously and grows when it lands. Keeping it
@@ -1078,11 +1085,11 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
       <TypeSafeIntegrationSettings />
       <WebSearchRuntimeSettings />
       </SettingsGroup>
-      <SettingsGroup id="project-policy-settings" title="Project Policy" summary={engagement ? `${engagement.name} · deny network unless scoped` : "Select a project"} open={openAdvancedGroup === "project-policy-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "project-policy-settings"}>
+      <SettingsGroup id="project-policy-settings" title="Project Policy" summary={engagement ? `${engagement.name} · deny network unless scoped` : "Select a project"} open={activeGroup === "project-policy-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "project-policy-settings"}>
       <EngagementPolicySettings />
       <ReportTemplateSettings />
       </SettingsGroup>
-      <SettingsGroup id="identity-security-settings" title="Identity & Security" summary={operatorProfiles.find((profile) => profile.active)?.displayName ?? "Operator attribution and local credentials"} open={openAdvancedGroup === "identity-security-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "identity-security-settings"}>
+      <SettingsGroup id="identity-security-settings" title="Identity & Security" summary={operatorProfiles.find((profile) => profile.active)?.displayName ?? "Operator attribution and local credentials"} open={activeGroup === "identity-security-settings"} onOpen={openSettingsGroup} hidden={embedded && embeddedAdvancedGroup !== "identity-security-settings"}>
       <section className="settings-section" id="operator-settings">
         <div className="section-heading"><div><h2>Operator profiles</h2><p>Local activity attribution</p></div><button className="button primary" type="button" disabled={previewMode} onClick={() => openOperator()}><Plus size={16} /> Add operator</button></div>
         {operatorError && <DiagnosticErrorNotice error={operatorError} fallback="The operator profile operation could not be completed." />}
@@ -1111,9 +1118,9 @@ export function SettingsPage({ embeddedTarget }: SettingsPageProps = {}) {
         <header className="panel-header compact"><div><h2>Code editor preferences</h2><p>Wrapping, auto save, font size, and keybindings on this device</p></div><button className="button secondary" type="button" onClick={() => setEditorPreferencesOpen(true)}>Open editor preferences</button></header>
       </section>
       {editorPreferencesOpen && <EditorPreferencesDialog preferences={editorPreferences} onApply={saveEditorPreferences} onClose={() => setEditorPreferencesOpen(false)} />}
-      <PushNotificationSettings api={api} disabled={previewMode} active={openAdvancedGroup === "identity-security-settings"} />
+      <PushNotificationSettings api={api} disabled={previewMode} active={activeGroup === "identity-security-settings"} />
       </SettingsGroup>
-      <SettingsGroup id="release-settings-group" title="Release" summary="Version and update channel" open={openAdvancedGroup === "release-settings-group"} onOpen={openSettingsGroup} bodyClassName="settings-release-body" hidden={embedded && embeddedAdvancedGroup !== "release-settings-group"}><ReleaseSettingsPanel /></SettingsGroup>
+      <SettingsGroup id="release-settings-group" title="Release" summary="Version and update channel" open={activeGroup === "release-settings-group"} onOpen={openSettingsGroup} bodyClassName="settings-release-body" hidden={embedded && embeddedAdvancedGroup !== "release-settings-group"}><ReleaseSettingsPanel /></SettingsGroup>
       </div>
       </div>
       {adding && (selected || editingProvider) && (
