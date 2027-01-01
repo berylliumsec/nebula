@@ -2537,6 +2537,9 @@ test("phone shell Butler thread keeps its heading and actions legible", async ({
   await page.route("**/api/v1/chat/sessions/review-thread/butler-monitors?*", route => route.fulfill({ json: { monitors: [
     { id: "monitor-1", status: "active", target_label: "Review", created_at: new Date(Date.now() - 10800000).toISOString() },
   ] } }));
+  await page.route("**/api/v1/chat/sessions/review-thread/butler-monitors/targets", route => route.fulfill({ json: {
+    project_id: "scratch-project", projects: [],
+  } }));
   await page.goto("/butler?project=scratch-project&tab=threads&thread=review-thread");
   const thread = page.getByRole("region", {name: `Thread: ${title}`});
   const monitor = thread.getByRole("button", { name: "Monitor a goal" });
@@ -2551,6 +2554,12 @@ test("phone shell Butler thread keeps its heading and actions legible", async ({
     expect(Math.abs(row.y + row.height / 2 - chip.y - chip.height / 2)).toBeLessThan(2);
     await thread.locator("form").last().screenshot({ path: info.outputPath("monitor-row.png") });
   }
+  // The HTTP LAN preview lacks the secure-context UUID method.
+  await page.evaluate(() => Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true }));
+  await monitor.click();
+  await expect(thread.getByRole("searchbox", { name: "Search goals" })).toBeVisible();
+  await thread.getByRole("button", { name: "Close monitor", exact: false }).click();
+  await expect(reply).toBeInViewport();
   const heading = thread.getByRole("heading", {name: title});
   await expect(heading).toBeVisible();
   expect(await heading.evaluate(node => node.scrollWidth <= node.clientWidth + 1

@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Check, Clock3, Eye, Pencil, X } from "lucide-react";
 import type { ChatMessage } from "../api/types";
+import { randomId } from "../randomId";
 import { ApiError } from "../api/client";
 import { startVisiblePoll } from "../api/visiblePoll";
 import { logDiagnostic } from "../diagnostics";
@@ -185,7 +186,7 @@ function errorText(caught: unknown, fallback: string): string {
 }
 
 export function requestKey(): string {
-  return `monitor-${crypto.randomUUID()}`;
+  return `monitor-${randomId()}`;
 }
 
 /** Active monitors above the composer, and the form that starts one. */
