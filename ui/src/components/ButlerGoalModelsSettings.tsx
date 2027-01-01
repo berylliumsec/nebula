@@ -1,3 +1,4 @@
+import { ContextHelp } from "./ContextHelp";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Copy, Network, Plus, RotateCcw, X } from "lucide-react";
 import type { ApiClient } from "../api/client";
@@ -441,7 +442,7 @@ export function ButlerGoalModelsSettings({ api, previewMode = false }: { api?: A
     <div className="section-heading">
       <div>
         <h2 id="butler-goal-models-title">Goal models</h2>
-        <p>The models each goal may run on, by its Work stage, first preferred. A goal on any listed model stays there, so Butler can move goals between them by quota and credits. Butler applies a change at its next check-in; a goal on none of them switches to the first after its running turn.</p>
+        <ContextHelp label="How Butler chooses a model"><p>The models each goal may run on, by its Work stage, first preferred. A goal on any listed model stays there, so Butler can move goals between them by quota and credits. Butler applies a change at its next check-in; a goal on none of them switches to the first after its running turn.</p></ContextHelp>
       </div>
       <div className={styles.actions}>
         <button type="button" className="icon-button subtle" disabled={!(edited || changedElsewhere) || saving} onClick={() => data && adopt(data)} aria-label="Discard goal model changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>

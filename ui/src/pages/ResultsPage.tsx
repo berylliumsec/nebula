@@ -1,3 +1,4 @@
+import { ContextHelp } from "../components/ContextHelp";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
@@ -136,7 +137,10 @@ export function ResultsPage() {
       <section className="results-detail" aria-label="Result explorer">
         {!resourceId && items.length === 0 && <StandardEmptyState
           title="Nothing published yet"
-          explanation="A running goal publishes here as it works, and any client can POST to /api/v1/projects/{project}/structured-results. Any JSON-compatible value works — no schema is registered."
+          explanation="Running goals publish results here."
+          secondaryAction={<ContextHelp label="Publish through the API">
+            <p>Send any JSON value with <code>{"POST /api/v1/projects/{project}/structured-results"}</code>. No schema registration is required.</p>
+          </ContextHelp>}
         />}
         {!resourceId && items.length > 0 && <StandardEmptyState
           title="Choose a result"

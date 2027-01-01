@@ -1,3 +1,4 @@
+import { ContextHelp } from "./ContextHelp";
 import {useCallback, useEffect, useMemo, useState, type FormEvent} from "react";
 import type {ApiClient} from "../api/client";
 import {BUTLER_NIGHT_MODE_CHANGED_EVENT, deviceTimeZone, getButlerNightMode, nightClock, nightModeDraft, saveButlerNightMode, setButlerAsleep, type ButlerNightMode, type ButlerNightModeDraft} from "../api/butlerNightMode";
@@ -122,9 +123,9 @@ export function ButlerNightModeSettings({api, previewMode = false}: {api?: ApiCl
   };
 
   const status = saved?.status;
-  return <section className="settings-section" id="butler-night-mode-settings" aria-labelledby="butler-night-mode-title">
-    <div className="section-heading"><div><h2 id="butler-night-mode-title">Butler night mode</h2><p>While you sleep, Butler keeps working without waiting on you, and saves questions for the morning</p></div></div>
-    {status && saved && <p role="status" className="butler-night-status" data-asleep={status.asleep}>
+  return <section className="settings-section butler-preferences" id="butler-night-mode-settings" aria-labelledby="butler-night-mode-title">
+    <div className="section-heading"><div><h2 id="butler-night-mode-title">Butler night mode</h2></div></div>
+    {status && saved && <p role="status" className="butler-night-status preference-row" data-asleep={status.asleep}>
       {status.asleep
         ? <>{`Asleep until ${nightClock(status.until, saved.timezone)} (${saved.timezone}) · ${status.source === "manual" ? "by hand" : "scheduled"}`}{" "}
           <button className="button secondary" type="button" disabled={disabled} onClick={() => void toggle("awake")}>{busy === "toggle" ? "Waking…" : "I'm awake"}</button></>
@@ -132,24 +133,35 @@ export function ButlerNightModeSettings({api, previewMode = false}: {api?: ApiCl
           <button className="button secondary" type="button" disabled={disabled} onClick={() => void toggle("asleep")}>{busy === "toggle" ? "Saving…" : "Go to sleep now"}</button></>}
     </p>}
     {draft && <form onSubmit={(event) => void save(event)}>
-      <p><label><input type="checkbox" checked={draft.schedule_enabled} disabled={disabled} onChange={(event) => update({schedule_enabled: event.target.checked})} /> Sleep on a schedule</label></p>
-      <p>
-        <label htmlFor="butler-night-start">From</label>{" "}
-        <input id="butler-night-start" type="time" value={draft.start} disabled={disabled} onChange={(event) => update({start: event.target.value})} style={{minHeight: 44}} />{" "}
-        <label htmlFor="butler-night-end">to</label>{" "}
-        <input id="butler-night-end" type="time" value={draft.end} disabled={disabled} onChange={(event) => update({end: event.target.value})} style={{minHeight: 44}} />{" "}
-        <select aria-label="Time zone" value={draft.timezone} disabled={disabled} onChange={(event) => update({timezone: event.target.value})} style={{minHeight: 44, maxWidth: "100%"}}>
-          {zoneOptions.map((zone) => <option key={zone} value={zone}>{zone === deviceTimeZone() ? `${zone} (this device)` : zone}</option>)}
-        </select>
-      </p>
-      <p><label><input type="checkbox" checked={draft.hold_alerts} disabled={disabled} onChange={(event) => update({hold_alerts: event.target.checked})} /> Hold iPhone alerts until morning</label></p>
-      <label htmlFor="butler-night-instructions">Instructions for Butler while you sleep (optional)</label>
-      <textarea id="butler-night-instructions" rows={3} maxLength={2000} value={draft.instructions} disabled={disabled} placeholder="For example: keep high-priority goals moving; don't start new projects." onChange={(event) => update({instructions: event.target.value})} style={{width: "100%"}} />
-      <p>
-        <button className="button primary" type="submit" disabled={disabled || !dirty || !valid}>{busy === "save" ? "Saving…" : "Save night mode"}</button>{" "}
-        <button className="button quiet" type="button" disabled={disabled} onClick={() => setRefresh((current) => ({key: current.key + 1, discard: true}))}>Reload</button>
-      </p>
-      <p>Alerts that open overnight and are still open at wake time arrive together in the morning. "Go to sleep now" lasts until the next {draft.end}.</p>
+      <label className="preference-row preference-toggle"><input type="checkbox" checked={draft.schedule_enabled} disabled={disabled} onChange={(event) => update({schedule_enabled: event.target.checked})} /> Sleep on a schedule</label>
+      <details className="preference-detail" open={draft.schedule_enabled || !valid}>
+        <summary>Sleep hours <span>{draft.start}–{draft.end} · {draft.timezone.replaceAll("_", " ")}</span></summary>
+        <div className="preference-fields">
+          <label htmlFor="butler-night-start">From</label>{" "}
+          <input id="butler-night-start" type="time" value={draft.start} disabled={disabled} onChange={(event) => update({start: event.target.value})} style={{minHeight: 44}} />{" "}
+          <label htmlFor="butler-night-end">to</label>{" "}
+          <input id="butler-night-end" type="time" value={draft.end} disabled={disabled} onChange={(event) => update({end: event.target.value})} style={{minHeight: 44}} />{" "}
+          <select aria-label="Time zone" value={draft.timezone} disabled={disabled} onChange={(event) => update({timezone: event.target.value})} style={{minHeight: 44, maxWidth: "100%"}}>
+            {zoneOptions.map((zone) => <option key={zone} value={zone}>{zone === deviceTimeZone() ? `${zone} (this device)` : zone}</option>)}
+          </select>
+        </div>
+      </details>
+      <label className="preference-row preference-toggle"><input type="checkbox" checked={draft.hold_alerts} disabled={disabled} onChange={(event) => update({hold_alerts: event.target.checked})} /> Hold iPhone alerts until morning</label>
+      <details className="preference-detail" open={Boolean(saved?.instructions)}>
+        <summary>Overnight instructions <span>{draft.instructions ? "Added" : "Optional"}</span></summary>
+        <label className="sr-only" htmlFor="butler-night-instructions">Instructions for Butler while you sleep (optional)</label>
+        <textarea id="butler-night-instructions" rows={3} maxLength={2000} value={draft.instructions} disabled={disabled} placeholder="For example: keep high-priority goals moving; don't start new projects." onChange={(event) => update({instructions: event.target.value})} style={{width: "100%"}} />
+      </details>
+      <div className="preference-footer">
+        <div className="preference-actions">
+          {dirty && <button className="button primary" type="submit" disabled={disabled || !valid}>{busy === "save" ? "Saving…" : "Save night mode"}</button>}
+          <button className="button quiet" type="button" disabled={disabled} onClick={() => setRefresh((current) => ({key: current.key + 1, discard: true}))}>Reload</button>
+        </div>
+        <ContextHelp label="How night mode works">
+          <p>Butler keeps working and saves questions for the morning. “Go to sleep now” lasts until the next {draft.end}.</p>
+          <p>If you hold alerts, only those still open when you wake arrive together in the morning.</p>
+        </ContextHelp>
+      </div>
     </form>}
     {previewMode && <p role="status">Connect to Core to change night mode.</p>}
     {loading && !saved && <p role="status">Loading night mode…</p>}

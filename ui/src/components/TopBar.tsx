@@ -1,7 +1,7 @@
 import {
   Check,
   ChevronLeft,
-  Command,
+  Search,
   Compass,
   Copy,
   MoreHorizontal,
@@ -191,17 +191,10 @@ export function TopBar({
       <span>{useOverflow ? "Terminal IP" : "IP"}</span><code>{publicIp?.address ?? "—"}</code>{publicIp && (publicIpCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />)}
     </button>
   );
-  const utilities = <>
-    {guides && <button className="command-trigger guides-trigger" type="button" data-guide="guides-button" onClick={guides.openHub} aria-haspopup="dialog" aria-expanded={guides.hubOpen} aria-label="Guides" title="Interactive guides">
-      <Compass size={15} aria-hidden="true" />
-      <span>Guides</span>
-    </button>}
-    <button className="command-trigger" type="button" data-guide="command-palette" onClick={onOpenPalette} aria-label="Search pages, actions, and settings">
-      <Command size={15} aria-hidden="true" />
-      <span>Commands</span>
-      <kbd>⌘K</kbd>
-    </button>
-  </>;
+  const guideButton = guides && <button className="command-trigger guides-trigger" type="button" data-guide="guides-button" onClick={guides.openHub} aria-haspopup="dialog" aria-expanded={guides.hubOpen} aria-label="Guides" title="Interactive guides">
+    <Compass size={15} aria-hidden="true" />
+    <span>Guides</span>
+  </button>;
 
   return (
     <><header className={`top-bar${variant === "zero" ? " zero-status-band" : ""}`} data-shell="shared" data-lens-open={lensOpen ? "true" : "false"} onMouseLeave={(event) => { if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return; if (event.currentTarget.contains(document.activeElement)) return; if (window.matchMedia(QUIET_LENS_HOVER_QUERY).matches) onLeaveLens?.(); }} onBlur={(event) => { if (handleHidSelf(event.target)) return; if (window.matchMedia("(hover: hover) and (pointer: fine)").matches && !event.currentTarget.contains(event.relatedTarget)) onLeaveLens?.(); }}>
@@ -243,12 +236,17 @@ export function TopBar({
           </button>
           <div hidden={!moreOpen} id="workbench-more" role="group" aria-label="More Workbench tools">
             <div className="lens-more-views" ref={setWorkbenchMoreHost} />
-            {utilities}
+            {guideButton}
             {networkAddress}
             {workspaceState === "ready" && connection}
           </div>
-        </div> : <>{networkAddress}{utilities}</>}
+        </div> : <>{networkAddress}{guideButton}</>}
         <NebulaAssistantLauncherButton />
+        <button className="command-trigger search-trigger" type="button" data-guide="command-palette" onClick={onOpenPalette}
+          aria-label="Search pages, actions, and settings" aria-haspopup="dialog" title="Search (⌘K or Ctrl+K)">
+          <Search size={17} aria-hidden="true" />
+          <span>Search</span>
+        </button>
         {approvalsCount > 0 && <button
           className={`icon-button approval-trigger${approvalsCount > 0 ? " has-approvals" : ""}`}
           type="button"

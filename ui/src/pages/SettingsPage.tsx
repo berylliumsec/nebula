@@ -85,7 +85,7 @@ function elapsedLabel(startedAt: string | undefined, now: number): string | unde
 
 function advancedGroupFromHash(hash = window.location.hash.slice(1)): AdvancedSettingsGroup {
   if (["usage-settings", "runtime-usage"].includes(hash)) return "usage-settings";
-  if (["automation-settings", "memory-budget-settings", "host-command-settings", "butler-check-interval-settings", "butler-instructions-settings", "butler-goal-models-settings", "butler-reviewer-models-settings", "post-tool-assistant-settings", "harness-settings", "mcp-settings", "automation-runtime-settings", "runtime-settings"].includes(hash)) return "automation-settings";
+  if (["automation-settings", "memory-budget-settings", "host-command-settings", "butler-check-interval-settings", "butler-night-mode-settings", "butler-instructions-settings", "butler-goal-models-settings", "butler-reviewer-models-settings", "post-tool-assistant-settings", "harness-settings", "mcp-settings", "automation-runtime-settings", "runtime-settings"].includes(hash)) return "automation-settings";
   if (["environments-settings", "ssh-environment-settings"].includes(hash)) return "environments-settings";
   if (["integrations-settings", "storage-integration-settings", "saved-credential-settings", "typesafe-integration-settings", "web-search-runtime-settings"].includes(hash)) return "integrations-settings";
   if (["project-policy-settings", "engagement-policy-settings", "report-template-settings"].includes(hash)) return "project-policy-settings";

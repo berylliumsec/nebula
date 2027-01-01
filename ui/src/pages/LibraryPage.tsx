@@ -1,3 +1,4 @@
+import { ContextHelp } from "../components/ContextHelp";
 import { IconAction } from "../components/IconAction";
 import { Eye } from "lucide-react";
 import { useMemo, useRef, useState, type ChangeEvent } from "react";
@@ -197,7 +198,7 @@ export function LibraryPage() {
       />
       <section className="knowledge-model-status" role="note">
         <span className="metric-icon"><BookMarked size={18} /></span>
-        <div><strong>Workspace-wide, local by design</strong><p>Files are stored as immutable artifacts. Chroma indexes bounded text chunks on this device; scripts are never executed.</p></div>
+        <div><strong>Workspace-wide, local by design</strong><ContextHelp label="How files are stored"><p>Files are stored as immutable artifacts. Chroma indexes bounded text chunks on this device; scripts are never executed.</p></ContextHelp></div>
       </section>
       {(added.status || message) && <div className="knowledge-status" role="status">{added.count > 0 && <LoaderCircle className="spin" size={15} />}{added.status ?? message}</div>}
       {error && <DiagnosticErrorNotice error={error} fallback="The Library operation could not be completed." />}

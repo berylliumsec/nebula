@@ -1,3 +1,4 @@
+import { ContextHelp } from "./ContextHelp";
 import {useEffect, useRef, useState, type FormEvent} from "react";
 import type {ApiClient} from "../api/client";
 import {BUTLER_INTERVAL_CHANGED_EVENT, getButlerCheckInterval, getButlerSummaryChats, updateButlerCheckInterval, updateButlerSummaryTarget, type ButlerCheckInterval, type ButlerSummaryTargetChoice} from "../api/butlerInstructions";
@@ -154,21 +155,24 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
 
   const change = !choosing && <>{" "}<button className="button quiet" type="button" aria-label="Change where check summaries post" onClick={loadChats} disabled={!api || previewMode || loading || saving}>Change</button></>;
 
-  return <section className="settings-section" id="butler-check-interval-settings" aria-labelledby="butler-check-interval-title">
-    <div className="section-heading"><div><h2 id="butler-check-interval-title">Butler check interval</h2><p>Nebula-wide scheduled checks, including idle projects, and where their summaries post</p></div></div>
-    <form onSubmit={(event) => void save(event)}>
-      <label htmlFor="butler-check-interval-minutes">Check every</label>{" "}
-      <input id="butler-check-interval-minutes" type="number" min="1" max="1440" step="1" inputMode="numeric" value={draft} onChange={(event) => setDraft(event.target.value)} disabled={!api || previewMode || loading || saving} style={{width: 90, minHeight: 44}} />{" "}minutes{" "}
-      <button className="button primary" type="submit" disabled={!canSave}>{saving ? "Saving…" : "Save interval"}</button>{" "}
-      <button className="button quiet" type="button" onClick={() => void reload()} disabled={!api || previewMode || loading || saving}>Reload</button>
+  return <section className="settings-section butler-preferences" id="butler-check-interval-settings" aria-labelledby="butler-check-interval-title">
+    <div className="section-heading"><div><h2 id="butler-check-interval-title">Butler check interval</h2></div></div>
+    <form className="preference-row" onSubmit={(event) => void save(event)}>
+      <span className="preference-fields">
+        <label htmlFor="butler-check-interval-minutes">Check every</label>{" "}
+        <input id="butler-check-interval-minutes" type="number" min="1" max="1440" step="1" inputMode="numeric" value={draft} onChange={(event) => setDraft(event.target.value)} disabled={!api || previewMode || loading || saving} style={{width: 90, minHeight: 44}} />{" "}minutes
+      </span>
+      <span className="preference-actions">
+        {saved && minutes !== saved.check_interval_minutes && <button className="button primary" type="submit" disabled={!canSave}>{saving ? "Saving…" : "Save interval"}</button>}
+        <button className="button quiet" type="button" onClick={() => void reload()} disabled={!api || previewMode || loading || saving}>Reload</button>
+      </span>
     </form>
-    <p>Default: 5 minutes. Applies to the next due check; a check already in progress keeps running.</p>
     {previewMode && <p role="status">Connect to Core to change Butler's interval.</p>}
     {loading && <p role="status">Loading Butler's interval…</p>}
     {saved?.next_check_at && <p>Next due: <Timestamp value={saved.next_check_at} /></p>}
     {summaryTarget && <div className="butler-summary-target">
       {summaryTarget.effective
-        ? <p>Check summaries post to <a href={summaryTarget.effective.url}>{summaryTarget.effective.title}</a>{summaryTarget.effective.source === "configured" ? "." : " (default)."}{change}</p>
+        ? <p className="preference-row"><span>Summaries</span><span><a href={summaryTarget.effective.url}>{summaryTarget.effective.title}</a>{summaryTarget.effective.source === "configured" ? "" : " (default)"}</span>{change}</p>
         : <p>No Butler chat can receive summaries yet; each check posts to its own project's Butler chat.{change}</p>}
       {choosing && !chats && !chatsError && <p role="status">Loading Butler chats…</p>}
       {choosing && chatsError && <p role="alert">{chatsError} <button className="button secondary" type="button" onClick={loadChats}>Retry</button>{" "}<button className="button quiet" type="button" onClick={stopChoosing}>Cancel</button></p>}
@@ -182,13 +186,16 @@ export function ButlerCheckIntervalSettings({api, previewMode = false}: {api?: A
         <button className="button secondary" type="button" onClick={() => void saveTarget()} disabled={!canSaveTarget}>{savingTarget ? "Saving…" : "Save summary chat"}</button>{" "}
         <button className="button quiet" type="button" onClick={stopChoosing} disabled={savingTarget}>Cancel</button>
       </div>}
-      <p>Each finished Butler check posts one summary with a link to its check chat. Checks whose result is "No change" post nothing.</p>
       {summaryTarget.unavailable.length > 0 && <p role="status">{`Unavailable: ${summaryTarget.unavailable.map((item) => item.reason).join("; ")}.`}</p>}
       {summaryTarget.last_fallback && <p>Last fallback: <Timestamp value={summaryTarget.last_fallback.at} />{` · ${summaryTarget.last_fallback.fallbacks.map((item) => item.reason).join("; ")}`}</p>}
     </div>}
     {saved && !valid && <p role="alert">Choose a whole number from 1 to 1440 minutes.</p>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
+    <ContextHelp label="How checks work">
+      <p>Butler checks all projects, including idle ones, every 5 minutes by default. Changes apply to the next check. A check in progress keeps running.</p>
+      <p>Each summary links to its check chat. Butler skips the summary when nothing changes.</p>
+    </ContextHelp>
   </section>;
 }
 

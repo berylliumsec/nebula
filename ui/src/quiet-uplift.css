@@ -567,3 +567,91 @@
   :root[data-theme] .settings-page .host-cpu-form label > span { font-size: 15px; }
   :root[data-theme] .settings-page .setup-card small { font-size: 13px; }
 }
+
+/* Reference text stays with the control it explains. */
+.heading-help { display: flex; align-items: center; gap: 2px; }
+.heading-help .icon-button { flex: none; width: 44px; height: 44px; color: var(--muted); }
+.heading-help .icon-button[aria-expanded="true"] { color: var(--blue); }
+.settings-lens-header:has(.heading-description:not([hidden])) { max-height: 42dvh; overflow: auto; }
+:root[data-theme] :is(.heading-description, .context-help > div) > p {
+  display: block;
+  max-width: 64ch;
+  margin: 4px 0 10px;
+  color: var(--muted);
+  font-size: max(14px, .875rem);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.context-help > summary, .preference-detail > summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+}
+:is(.context-help, .preference-detail) > summary::-webkit-details-marker { display: none; }
+.context-help > summary {
+  width: fit-content;
+  color: var(--muted-strong);
+  font-size: max(14px, .875rem);
+  font-weight: 500;
+}
+.context-help > summary:hover { color: var(--text-strong); }
+.context-help[open] > summary svg { transform: rotate(90deg); }
+:is(.context-help, .preference-detail) > summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+.butler-preferences { min-width: 0; overflow-wrap: anywhere; }
+.butler-preferences .section-heading { margin-bottom: 4px; }
+.butler-preferences :is(.preference-row, .preference-fields, .preference-actions) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  margin: 0;
+}
+.butler-preferences :is(.preference-row, .preference-detail) {
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: max(15px, .9375rem);
+}
+.butler-preferences .preference-row { justify-content: space-between; min-height: 54px; }
+.butler-preferences .preference-actions { margin-inline-start: auto; justify-content: flex-end; }
+.preference-footer { display: flex; flex-flow: row-reverse wrap; align-items: start; gap: 4px; padding-top: 6px; }
+.preference-footer .context-help { margin-right: auto; }
+.butler-preferences .butler-summary-target .preference-row span:first-child { margin-inline-end: auto; }
+.butler-preferences .preference-toggle { flex-flow: row-reverse nowrap; cursor: pointer; }
+.butler-preferences .preference-toggle input { flex: none; width: 20px; height: 20px; margin: 0 6px; accent-color: var(--blue); }
+.preference-detail > summary span { flex: 1; text-align: end; color: var(--muted); font-size: max(14px, .875rem); }
+.preference-detail > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border: solid var(--muted);
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+  margin: 0 6px;
+}
+.preference-detail[open] > summary::after { transform: rotate(135deg); }
+.preference-detail[open] > summary span { visibility: hidden; }
+.butler-preferences .preference-fields { padding-block: 4px; }
+.butler-preferences :is(input:not([type="checkbox"]), textarea, select) {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--surface-muted);
+  color: var(--text);
+  padding: 8px 10px;
+  font: inherit;
+}
+.butler-preferences input[type="time"] { flex: 1 1 100px; }
+.butler-preferences select { flex: 2 1 210px; }
+.butler-preferences .preference-actions .primary:disabled {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}

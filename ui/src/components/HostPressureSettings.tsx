@@ -1,3 +1,4 @@
+import { ContextHelp } from "./ContextHelp";
 import {useEffect, useRef, useState, type FormEvent} from "react";
 import {RefreshCw} from "lucide-react";
 import type {ApiClient} from "../api/client";
@@ -98,7 +99,7 @@ export function HostPressureSettings({api, previewMode = false}: {api?: ApiClien
       <div className="host-cpu-actions"><button type="submit" className="button primary" disabled={!saved || !valid || !dirty || saving || conflict || previewMode}>{saving ? "Saving…" : "Save pressure thresholds"}</button>
         <button type="button" className="button quiet" aria-label="Reload host pressure" title="Reload host pressure" disabled={saving} onClick={() => setReload(value => value + 1)}><RefreshCw size={16} /></button></div>
     </form>
-    <p>Core I/O measures how long tasks wait for input or output. Host load and host I/O are for reference only.</p>
+    <ContextHelp label="What the I/O readings mean"><p>Core I/O measures how long tasks wait for input or output. Host load and host I/O are for reference only.</p></ContextHelp>
     {saved && <><p role="status">{saved.reason ?? "Host pressure allows new starts."}</p><p>Host load average: {percent(saved.sample?.load_average_ratio)} · Host I/O stalls: {percent(saved.sample?.host_io_pressure_ratio)} (read only)</p><p>Provider limit: {saved.concurrency.provider_limit} · Background limit: {saved.concurrency.background_limit}</p></>}
     {!saved && <p role="status">{previewMode ? "Connect to Core to configure host pressure." : "Loading host pressure…"}</p>}
     {error && <p role="alert">{error}</p>}

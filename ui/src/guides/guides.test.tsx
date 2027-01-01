@@ -222,7 +222,7 @@ describe("GuideProvider", () => {
     const user = userEvent.setup();
     renderGuides("/settings");
     await user.click(screen.getByRole("button", { name: "Open hub" }));
-    await user.click(within(await screen.findByRole("dialog", { name: "Guides" })).getByRole("button", { name: /^Shortcuts and the command palette\./ }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Guides" })).getByRole("button", { name: /^Shortcuts and Search\./ }));
     await waitFor(() => expect(workspace.api.saveGuideProgress).toHaveBeenLastCalledWith("shortcuts", { status: "in_progress", stepIndex: 0, expectedRevision: 5 }));
   });
 
@@ -250,8 +250,8 @@ describe("GuideProvider", () => {
     target.getBoundingClientRect = () => ({ top: 10, left: 900, width: 120, height: 32, right: 1020, bottom: 42, x: 900, y: 10, toJSON: () => ({}) });
     container.appendChild(target);
     await user.click(screen.getByRole("button", { name: "Open hub" }));
-    await user.click(within(await screen.findByRole("dialog", { name: "Guides" })).getByRole("button", { name: /^Shortcuts and the command palette\./ }));
-    await screen.findByRole("dialog", { name: "Open the command palette" });
+    await user.click(within(await screen.findByRole("dialog", { name: "Guides" })).getByRole("button", { name: /^Shortcuts and Search\./ }));
+    await screen.findByRole("dialog", { name: "Open Search" });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)); });
     const spotlight = document.querySelector<HTMLElement>(".guide-spotlight");
     expect(spotlight?.style.left).toBe("894px");

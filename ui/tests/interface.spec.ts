@@ -3555,7 +3555,7 @@ test("universal search opens within the viewport and keeps the keyboard selectio
   await openWorkspace(page, "/findings", "Findings");
   const trigger = page.getByRole("button", {name: "Search pages, actions, and settings"});
   await activateControl(trigger);
-  const palette = page.getByRole("dialog", {name: "Command palette"});
+  const palette = page.getByRole("dialog", {name: "Search"});
   const input = palette.getByRole("textbox");
   await expect(input).toBeFocused();
   const list = palette.getByRole("listbox");
@@ -11491,7 +11491,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
 
   if ((page.viewportSize()?.width ?? 1_000) <= 760) {
     await page.keyboard.press("Control+Shift+P");
-    const palette = page.getByRole("dialog", { name: "Command palette" });
+    const palette = page.getByRole("dialog", { name: "Search" });
     await palette.getByRole("textbox", { name: "Search pages, actions, and settings" }).fill("Editor: Workspace Environment");
     await palette.getByRole("option").filter({ hasText: /^Editor: Workspace Environment/ }).click();
   } else {
@@ -11673,7 +11673,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
   await expect.poll(() => page.locator(".code-mirror-host").evaluate((host) => getComputedStyle(host.shadowRoot!.querySelector(".cm-editor")!).fontSize)).toBe("16px");
 
   await page.keyboard.press("Control+Shift+P");
-  const editorPalette = page.getByRole("dialog", { name: "Command palette" });
+  const editorPalette = page.getByRole("dialog", { name: "Search" });
   await expect(editorPalette).toBeVisible();
     await editorPalette.getByRole("textbox", { name: "Search pages, actions, and settings" }).fill("Editor: Debug Saved Python");
   const unavailableDebugger = editorPalette.getByRole("option").filter({ hasText: /^Editor: Debug Saved Python/ });
@@ -12221,9 +12221,9 @@ test("Zero keeps its themed shell without the removed context deck", async ({ pa
   await expect(page.getByRole("region", { name: "Zero Layer context" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Search pages, actions, and settings" }).click();
-  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Search" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "Search" })).toBeHidden();
   await setTheme(page, "light");
   await expect(page.locator(".app-shell.zero-layer-shell")).toHaveCount(0);
   await expect(page.locator(".zero-route-flare, .zero-anchor-dock, .zero-status-band")).toHaveCount(0);
@@ -12360,7 +12360,7 @@ test("Zero Dark preserves representative desktop overlays", async ({ page }, tes
   await openWorkspace(page, "/", "Workbench");
   await expectZeroDarkShellMaterials(page);
   await page.getByRole("button", { name: "Search pages, actions, and settings" }).click();
-  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Search" })).toBeVisible();
   await expectZeroDarkBackground(page, ".command-palette", "--surface-raised");
   await testInfo.attach("workbench-zero-dark-command-palette.png", { body: await page.screenshot({ fullPage: true }), contentType: "image/png" });
 
@@ -12606,6 +12606,13 @@ test("stabilization audit every primary workspace view", async ({ page }, testIn
         .filter((element) => {
           const rect = element.getBoundingClientRect();
           const style = getComputedStyle(element);
+          // The phone project tabs scroll horizontally. Check the viewport and the selected tab.
+          if (innerWidth <= 760 && element.matches("nav.project-tabs.project-sections") && rect.width > 0) {
+            const active = element.querySelector('[aria-current="page"]')?.getBoundingClientRect();
+            return rect.left < -1 || rect.right > innerWidth + 1
+              || (element.scrollWidth > element.clientWidth + 2 && !["auto", "scroll"].includes(style.overflowX))
+              || !active || active.width === 0 || active.left < rect.left - 1 || active.right > rect.right + 1;
+          }
           return rect.width > 0
             && rect.height > 0
             && style.display !== "none"
@@ -17223,6 +17230,58 @@ test("stabilization evidence keeps selection and provenance readable alongside t
   }
 });
 
+test("stabilization Butler settings reveal help and keep drafts accessible", async ({ page }, testInfo) => {
+  await page.route("**/api/v1/butler/check-interval", route => route.fulfill({ json: {
+    check_interval_minutes: 5, revision: 1, last_check_at: null, next_check_at: null,
+  }}));
+  await openWorkspace(page, "/settings#butler-check-interval-settings", "Settings");
+  const checks = page.locator("#butler-check-interval-settings");
+  await expect(checks.getByLabel("Check every")).toHaveValue("5");
+  const help = checks.getByText(/Butler checks all projects/);
+  await expect(help).toBeHidden();
+  await checks.locator("summary").focus();
+  await page.keyboard.press("Enter");
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(help).toBeHidden();
+  const night = page.locator("#butler-night-mode-settings");
+  await expect(night.getByText("Sleep hours")).toBeVisible();
+  await checks.evaluate(el => el.scrollIntoView({block: "start"}));
+  await page.screenshot({ path: testInfo.outputPath("butler-settings.png") });
+  await expect(night.getByLabel("From")).toBeHidden();
+  await night.getByLabel("Sleep on a schedule").check();
+  await expect(night.getByLabel("From")).toBeVisible();
+  await night.getByText("Overnight instructions").click();
+  const instructions = night.locator("textarea");
+  await instructions.fill("Keep goals moving");
+  await night.getByText("How night mode works").click();
+  await expect(instructions).toHaveValue("Keep goals moving");
+  await expect(night.getByRole("button", { name: "Save night mode" })).toBeEnabled();
+  expect(await night.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+});
+
+test("stabilization Search opens night mode and page help keeps the current view", async ({ page }) => {
+  await openWorkspace(page, "/findings", "Findings");
+  const about = page.getByRole("button", { name: "About Findings" });
+  const description = page.getByText("Review findings, track fixes, and retest.");
+  await expect(description).toBeHidden();
+  await about.click();
+  await expect(description).toBeVisible();
+  await about.click();
+  await page.getByRole("button", { name: "Search pages, actions, and settings" }).click();
+  await page.getByRole("textbox", { name: "Search pages, actions, and settings" }).fill("Butler night mode");
+  await page.getByRole("option", { name: /^Butler night mode/ }).click();
+  const lens = page.getByRole("dialog", { name: "Butler night mode" });
+  await expect(lens.getByLabel("Sleep on a schedule")).toBeVisible();
+  await lens.getByRole("button", { name: "Done" }).click();
+  await expect(about).toBeVisible();
+});
+
+test("stabilization night mode opens from its settings destination", async ({ page }) => {
+  await openWorkspace(page, "/settings#butler-night-mode-settings", "Settings");
+  await expect(page.locator("#butler-night-mode-settings").getByLabel("Sleep on a schedule")).toBeVisible();
+});
+
 test("stabilization Settings keeps pressure values aligned and phone rows concise", async ({ page }) => {
   await openWorkspace(page, "/settings", "Settings");
   if ((page.viewportSize()?.width ?? 1440) <= 760) {
@@ -17230,6 +17289,7 @@ test("stabilization Settings keeps pressure values aligned and phone rows concis
     await expect(group.getByRole("button").first()).toBeVisible();
     await expect(group.locator(".compact-settings-label small")).toHaveCount(0);
     await activateControl(group.getByRole("button", { name: "Host pressure admission" }));
+    await activateControl(page.getByRole("button", { name: "About this setting" }));
     await expect(page.locator(".settings-lens-header p").first()).toContainText("100%");
     return;
   }
@@ -17278,10 +17338,19 @@ test("Quiet Lens groups secondary tools and keeps one stable Full screen control
   const top = page.locator(".top-bar");
   const focus = page.getByRole("button", {name: "Full screen", exact: true});
   await expect(focus).toBeVisible();
+  const search = top.getByRole("button", {name: "Search pages, actions, and settings"});
+  await expect(search.getByText("Search", {exact: true})).toBeVisible();
+  await expect(top).toHaveAttribute("data-lens-open", "false");
+  await search.click();
+  const dialog = page.getByRole("dialog", {name: "Search", exact: true});
+  await expect(dialog.getByRole("textbox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
   const before = await focus.boundingBox();
   await top.getByRole("button", { name: "Open top menu" }).hover();
   const more = top.getByRole("button", {name: "More", exact: true});
   await expect(more).toBeVisible();
+  await expect(search).toBeInViewport({ratio: 1});
   await expect(top.getByRole("tab")).toHaveCount(5);
   const after = await focus.boundingBox();
   expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(2);
@@ -17290,7 +17359,7 @@ test("Quiet Lens groups secondary tools and keeps one stable Full screen control
   await more.click();
   await page.screenshot({path: testInfo.outputPath("workbench-more.png")});
   const group = top.getByRole("group", {name:"More Workbench tools"});
-  for (const name of ["Files", "Notes", "Missions", "Activity", "Guides", "Search pages, actions, and settings"]) {
+  for (const name of ["Files", "Notes", "Missions", "Activity", "Guides"]) {
     await expect(group.getByRole("button", {name, exact:true})).toBeVisible();
   }
   await page.keyboard.press("Tab");

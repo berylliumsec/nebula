@@ -111,7 +111,7 @@
   box-shadow: 0 14px 38px rgb(0 0 0 / 18%);
 }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > :is(.top-bar-leading, .top-bar-page-actions) { display: none; }
-:root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions > :not(.approval-trigger):not(.connection-chip) { display: none; }
+:root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions > :not(.approval-trigger, .connection-chip, .search-trigger) { display: none; }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions > .connection-chip.ready { display: none; }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions { position: relative; z-index: 4; margin-left: auto; }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="true"] > .top-bar-leading { min-width: 145px; }
@@ -152,7 +152,7 @@
 :root[data-theme="quiet-lens"] .quiet-lens-top-handle {
   top: 21px;
   left: 50%;
-  width: clamp(300px, 67vw, 930px);
+  width: min(67vw, 930px, calc(100% - 440px));
   height: 44px;
   transform: translateX(-50%);
 }
@@ -290,7 +290,7 @@
   }
   :root[data-theme="quiet-lens"] .quiet-lens-top-handle {
     top: calc(4px + env(safe-area-inset-top, 0px));
-    width: min(62vw, 275px);
+    width: min(55vw, 275px);
   }
   :root[data-theme="quiet-lens"] .top-bar[data-lens-open="true"] > .quiet-lens-top-handle { display: none; }
   :root[data-theme="quiet-lens"] .top-bar[data-lens-open="true"] > .top-bar-leading { min-width: 0; }
@@ -664,4 +664,15 @@
 @media (min-width: 1025px) {
   /* Match the revealed bar's inline margin and border so New and Full screen stay put. */
   :root[data-theme="quiet-lens"] .workbench-route > .top-bar[data-lens-open="false"] { padding-right: 39px; }
+}
+
+@media (min-width: 761px) {
+  :root[data-theme="quiet-lens"] .top-bar-actions > .search-trigger {
+    display: inline-flex;
+    width: auto;
+    min-height: 44px;
+    padding: 0 10px;
+    font-size: var(--type-body);
+  }
+  :root[data-theme="quiet-lens"] .top-bar-actions > .search-trigger span { display: inline; }
 }

@@ -1,3 +1,4 @@
+import { ContextHelp } from "../components/ContextHelp";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronRight, CircleAlert, Clock3, Columns3, ListTodo, LoaderCircle, Plus, RefreshCw, X } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -703,7 +704,9 @@ export function WorkPage() {
         <button className="button primary" type="button" disabled={!api || coreState !== "online" || (!projectId && !activeProjects.length)} onClick={() => setShowCreate(true)}><Plus size={16} /> New item</button>
       </div>
     </header>
-    {projectId && <p className="work-setting-note">{enabled ? "Agents can update this project through Nebula's built-in MCP. New updates appear live." : "Agent tools are off. Existing Work records remain visible. Enable them when agents should post updates."}</p>}
+    {projectId && (enabled
+      ? <ContextHelp label="How agents update Work"><p>Agents can update this project through Nebula's built-in MCP. New updates appear live.</p></ContextHelp>
+      : <p className="work-setting-note">Agent tools are off. Existing Work records remain visible. Enable them when agents should post updates.</p>)}
     {projectId && selectedProject?.parentEngagementId && projectById.has(selectedProject.parentEngagementId) && <Link className="work-parent-link" to={projectSurface(selectedProject.parentEngagementId, "work")}><ArrowLeft size={14} /> {projectById.get(selectedProject.parentEngagementId)?.name}</Link>}
     {shownError && <div className="work-error" role="alert"><CircleAlert size={17} /><span>{shownError}</span><button type="button" className="button quiet" onClick={() => { setActionError(undefined); void reloadView(); }}>Retry</button></div>}
     {loading ? <div className="work-loading" role="status">Loading Work…</div> : <>

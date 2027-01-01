@@ -108,7 +108,7 @@ export function OverviewPage() {
       <PageHeader
         eyebrow={engagement?.clientName ?? undefined}
         title={engagement?.name ?? "No project available"}
-        description={run
+        status={run
             ? `${run.title} · ${run.status.replace("_", " ")}`
             : undefined}
         actions={<>{parentProject && <Link className="button quiet" to={projectRoot(parentProject.id)}>{parentProject.name} <ArrowUpRight size={15} aria-hidden="true" /></Link>}<Link className="button quiet" to="/projects">All projects <ArrowUpRight size={15} aria-hidden="true" /></Link><NewMissionButton showSetupGuidance={false} /></>}

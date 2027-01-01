@@ -1,3 +1,4 @@
+import { ContextHelp } from "./ContextHelp";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, RotateCcw, X } from "lucide-react";
 import { ApiError, type ApiClient } from "../api/client";
@@ -221,7 +222,7 @@ export function ButlerReviewerSettings({ api, previewMode = false }: { api?: Api
     <div className="section-heading">
       <div>
         <h2 id="butler-reviewer-models-title">Independent reviewer</h2>
-        <p>Before Butler closes a goal, a reviewer checks its proposal and evidence. Core tries the goal's stage reviewers in order and skips one that can't run, such as one out of usage. A saved change applies to the next review.</p>
+        <ContextHelp label="How reviewers are selected"><p>Before Butler closes a goal, a reviewer checks its proposal and evidence. Core tries the goal's stage reviewers in order and skips one that can't run, such as one out of usage. A saved change applies to the next review.</p></ContextHelp>
       </div>
       <div className={styles.actions}>
         <button type="button" className="icon-button subtle" disabled={(!dirty && !newer) || saving} onClick={discard} aria-label="Discard reviewer changes" title="Discard changes"><RotateCcw size={16} aria-hidden="true" /></button>

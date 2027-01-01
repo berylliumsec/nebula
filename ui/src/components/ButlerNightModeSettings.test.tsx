@@ -21,6 +21,7 @@ describe("ButlerNightModeSettings", () => {
     const start = await screen.findByLabelText("From");
     await user.clear(start);
     await user.type(start, "22:30");
+    await user.click(await screen.findByText("Overnight instructions"));
     await user.type(screen.getByLabelText("Instructions for Butler while you sleep (optional)"), "Keep goals moving.");
     await user.click(screen.getByRole("button", {name: "Save night mode"}));
     await waitFor(() => expect(request).toHaveBeenNthCalledWith(2, "butler/night-mode", expect.objectContaining({method: "PUT"})));
@@ -59,6 +60,7 @@ describe("ButlerNightModeSettings unsaved edits", () => {
     const user = userEvent.setup();
     const {core, request, api} = fakeCore(awake);
     render(<ButlerNightModeSettings api={api} />);
+    await user.click(await screen.findByText("Overnight instructions"));
     await user.type(await screen.findByLabelText(instructions), "Do not start new projects.");
     await user.click(screen.getByRole("button", {name: "Go to sleep now"}));
     expect(await screen.findByRole("button", {name: "I'm awake"})).toBeVisible();
@@ -75,6 +77,7 @@ describe("ButlerNightModeSettings unsaved edits", () => {
     const user = userEvent.setup();
     const {core, request, api} = fakeCore(awake);
     render(<ButlerNightModeSettings api={api} />);
+    await user.click(await screen.findByText("Overnight instructions"));
     await user.type(await screen.findByLabelText(instructions), "Mine");
     core.value = {...core.value, end: "05:00", revision: 3};
     act(() => window.dispatchEvent(new Event(BUTLER_NIGHT_MODE_CHANGED_EVENT)));
