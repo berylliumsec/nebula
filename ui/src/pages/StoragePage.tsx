@@ -81,7 +81,7 @@ export function StoragePage() {
   const devices = useMemo(() => data?.devices ?? [], [data]);
   const open = data?.incidents.filter((item) => !item.resolved_at) ?? [];
   return <section className="page storage-page">
-    <PageHeader title="Storage" description="Current capacity, report freshness, incidents, and approved source actions."
+    <PageHeader title="Storage" description="Check available space and review storage incidents."
       actions={<><button className="button quiet" type="button" disabled={loading} onClick={() => void refresh()} aria-label="Refresh storage"><RefreshCw size={16} /> Refresh</button><Link className="button secondary" to="/settings#storage-integration-settings">Manage sources</Link></>} />
     {error && <p className="storage-error" role="alert">Storage could not refresh. Existing data may be old. <button className="button quiet" onClick={() => void refresh()}>Retry</button><span>{error}</span></p>}
     {!data && loading && <p role="status">Loading storage…</p>}

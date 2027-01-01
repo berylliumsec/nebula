@@ -645,8 +645,6 @@
   background: var(--surface);
 }
 
-.inputRow:focus-within { border-color: var(--focus); }
-
 .inputRow textarea {
   flex: 1;
   min-width: 0;
@@ -654,8 +652,7 @@
   max-height: 200px;
   padding: 8px 0;
   border: 0;
-  outline: 0 !important;
-  resize: vertical;
+  resize: none;
   background: transparent;
   color: var(--text);
   font: inherit;
@@ -828,7 +825,6 @@
 }
 
 .boardSearch input::-webkit-search-cancel-button { display: none; }
-.boardSearch:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
 
 .clearSearch {
   display: inline-grid;
@@ -966,7 +962,7 @@
 
 .cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 302px), 1fr));
   gap: 12px;
 }
 
@@ -1894,7 +1890,7 @@ a.sheetRow { text-decoration: none; }
 .mode[data-compact="true"] .threadIdentity .muted { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mode[data-compact="true"] .threadBar .threadDelete { display: inline-grid; place-items: center; width: var(--touch-target); padding: 0; border-color: transparent; }
 /* The box grows with a long question instead of scrolling inside two lines. */
-.mode[data-compact="true"] .inputRow textarea { field-sizing: content; resize: none; }
+.mode[data-compact="true"] .inputRow textarea { field-sizing: content; }
 /* Narrow phones: the counts take their own row, so their touch areas never overlap. */
 @media (max-width: 380px) {
   .mode[data-compact="true"] .topBar { flex-wrap: wrap; row-gap: 0; padding-bottom: 6px; }
@@ -1906,3 +1902,88 @@ a.sheetRow { text-decoration: none; }
 /* A filtered board keeps every matching section open, so its headings are plain labels. */
 .groupHead:disabled,
 .sectionHead:disabled { cursor: default; }
+
+/* Differentiate the navigation, reading and monitoring columns by material. */
+.mode .rail { background: var(--navigation-wash); }
+.conversation { background: var(--reading-surface); }
+.threadBar { border-bottom: 1px solid var(--border-soft); }
+.topBar h1, .threadBar h2, .paneHead h2, .railHead h2 {
+  letter-spacing: -.025em;
+  color: var(--text-strong);
+}
+.threadRow:has(.thread[aria-current="true"]) {
+  background: var(--surface-raised);
+  border-radius: 10px;
+}
+.threadRow .thread[aria-current="true"] { background: transparent; }
+.threadTitle, .cardTitle { font-size: var(--type-body); font-weight: var(--weight-semibold); letter-spacing: -.012em; }
+.cardHead { width: 100%; align-items: baseline; }
+.cardTitle { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; font-size: 15px; }
+.cardSummary { padding-block: 16px; gap: 5px; }
+.cardSummary .cardMeta { font-size: var(--type-secondary); }
+.cardNow { font-size: var(--type-control); }
+.cardDetail .cardMeta { font-size: var(--type-body); line-height: 1.6; overflow-wrap: anywhere; }
+.card[data-selected="true"] { background: var(--selection-fill); }
+.card[data-expanded="true"] { box-shadow: var(--control-lift); }
+.groupLabel { font-size: var(--type-title-sm); letter-spacing: -.02em; }
+.sectionTab { border-radius: 10px; }
+.sections { border-color: transparent; border-radius: 14px; }
+.sectionTab[aria-current="page"] { box-shadow: none; }
+.threadRow + .threadRow { margin-block-start: 4px; }
+.threadState { font-size: var(--type-secondary); }
+.messages { font-size: var(--type-reading); line-height: 1.55; gap: 20px; }
+.question { background: var(--selection-fill); border-radius: 21px; padding: 12px 18px; }
+.composer { border-color: transparent; }
+.inputRow { background: var(--surface-raised); border-radius: 26px; box-shadow: var(--control-lift); }
+.inputRow textarea { font-size: var(--type-reading); }
+.send { border-radius: 50%; }
+.board { background: var(--canvas); }
+.card { border-radius: var(--radius-panel); }
+.card:not([data-expanded="true"], [data-selected="true"]):not(:hover) { border-color: transparent; }
+.card[data-state="waiting"] {
+  box-shadow: inset 2px 0 color-mix(in srgb, var(--orange) 75%, transparent);
+}
+.sectionLabel { font-size: var(--type-body); font-weight: var(--weight-semibold); }
+.mode[data-compact="true"] .tabs {
+  /* Keep the hit area at the viewport edge. Only the painted surface floats. */
+  position: relative;
+  isolation: isolate;
+  margin: 0 8px;
+  padding: 9px 5px calc(5px + max(8px, env(safe-area-inset-bottom)));
+  border: 0;
+  background: transparent;
+}
+.mode[data-compact="true"] .tabs::before {
+  content: "";
+  position: absolute;
+  inset: 4px 0 max(8px, env(safe-area-inset-bottom));
+  z-index: -1;
+  pointer-events: none;
+  border: 1px solid var(--border-soft);
+  border-radius: 32px;
+  background: var(--surface-raised);
+  box-shadow: var(--control-lift);
+}
+.mode[data-compact="true"] .tabs button[aria-selected="true"] {
+  color: var(--blue);
+  font-weight: var(--weight-semibold);
+}
+@media (min-width: 1100px) {
+  .threadBar h2, .topBar h1 { font-size: var(--type-title-md); }
+  .messages { padding: 20px 28px; }
+  .composer { padding: 16px 24px 22px; }
+}
+
+/* A resizable desktop conversation can be narrower than a phone. */
+.mode[data-compact="false"] .conversation { container: butler-thread / inline-size; }
+@container butler-thread (max-width: 520px) {
+  .threadBar:has(.threadIdentity) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding: 10px 12px 6px;
+    gap: 2px 8px;
+  }
+  .threadBar .threadIdentity { grid-area: 1 / 2; }
+  .threadBar .panelToggleEnd { grid-area: 1 / 3; }
+  .threadBar > .threadActions { grid-area: 2 / 1 / 3 / -1; }
+}

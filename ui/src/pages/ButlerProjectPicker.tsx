@@ -58,7 +58,7 @@ export function ButlerProjectPicker<T extends PickerProject>({ groups, value, on
       <span data-placeholder={selected ? undefined : "true"}>{selected?.name ?? "Choose a project…"}</span><ChevronDown size={15} aria-hidden="true" />
     </button>
     {open && <div className={styles.panel}>
-      <div className={styles.search}>
+      <div className={`${styles.search} compound-search`}>
         <Search size={15} aria-hidden="true" />
         <input ref={inputRef} type="search" role="combobox" aria-label="Search projects" aria-autocomplete="list" aria-expanded="true" aria-controls={listId}
           aria-activedescendant={active ? optionId(options.indexOf(active)) : undefined} placeholder="Search projects" value={query}

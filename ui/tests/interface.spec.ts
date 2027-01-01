@@ -1,3 +1,4 @@
+import { THEME_OPTIONS, type ThemePreference } from "../src/state/ThemeContext";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 
@@ -40,6 +41,8 @@ async function openConversationGoal(page: Page) {
     }
   }
   await expect(panel).toBeVisible();
+  const expand = panel.getByRole("button", { name: "Expand goal controls" });
+  if (await expand.isVisible()) await expand.click();
   return panel;
 }
 
@@ -802,7 +805,7 @@ async function openWorkspace(page: Page, route: string, heading: string) {
   await page.waitForTimeout(120);
 }
 
-async function setTheme(page: Page, theme: "light" | "dark" | "zero-dark" | "studio-dark" | "quiet-lens") {
+async function setTheme(page: Page, theme: ThemePreference) {
   await page.evaluate((value) => {
     const oldValue = localStorage.getItem("nebula.theme");
     localStorage.setItem("nebula.theme", value);
@@ -2360,6 +2363,168 @@ test("phone shell terminal fits on startup and resize without observer errors", 
   expect(errors).toEqual([]);
 });
 
+async function expectSingleFieldFocus(field: Locator) {
+  await field.focus();
+  await expect(field).toBeFocused();
+  await expect.poll(() => field.evaluate(element => {
+    const style = getComputedStyle(element);
+    return [style.outlineStyle, style.outlineWidth, style.outlineOffset, style.boxShadow];
+  })).toEqual(["solid", "2px", "-2px", "none"]);
+}
+
+test("stabilization standalone fields keep one focus edge across themes in Search memory", async ({ page }) => {
+  await page.goto("/butler?project=scratch-project&section=memory");
+  const memory = page.getByRole("searchbox", { name: "Search Butler memory" });
+  for (const {value} of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expectSingleFieldFocus(memory);
+    await memory.press("Tab");
+    await expect(page.getByRole("region", { name: "Butler memory" }).getByRole("button", { name: "Search", exact: true })).toBeFocused();
+  }
+});
+
+test("stabilization standalone fields keep one focus edge across themes in Note title", async ({ page }) => {
+  await page.goto("/butler?project=scratch-project&section=notes");
+  await page.getByRole("button", { name: "Create note" }).click();
+  const title = page.getByRole("textbox", { name: "Note title" });
+  for (const {value} of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expectSingleFieldFocus(title);
+  }
+});
+
+test("stabilization standalone fields keep one focus edge across themes in Settings", async ({ page }) => {
+  await openWorkspace(page, "/settings#butler-night-mode-settings", "Settings");
+  const night = page.locator("#butler-night-mode-settings");
+  await night.getByText("Sleep hours").click();
+  await night.getByText("Overnight instructions").click();
+  for (const {value} of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expectSingleFieldFocus(night.getByLabel("Time zone"));
+    await expectSingleFieldFocus(night.locator("textarea"));
+    await expectSingleFieldFocus(page.getByLabel("Check every", {exact: true }));
+  }
+});
+
+test("stabilization message fields use a single focus indicator in every theme", async ({page}) => {
+  test.setTimeout(90_000);
+  await installReasoningProvider(page);
+  const checkComposer = async (field: Locator, framed: boolean) => {
+    for (const {value} of THEME_OPTIONS) {
+      await setTheme(page, value);
+      for (const text of ["", "First line\nSecond line\nThird line"]) {
+        await field.fill(text, {timeout: 5000});
+        await expect(field).toBeFocused();
+        await expect(field, value).toHaveCSS("box-shadow", "none");
+        await expect(field, value).toHaveCSS("outline-style", framed ? "none" : "solid");
+        if (!framed) continue;
+        await expect(field, value).toHaveCSS("border-radius", "0px");
+        await expect(field, value).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+        await expect.poll(() => field.evaluate(el => {
+          const frame = el.closest(".message-frame, .chat-composer")!;
+          const style = getComputedStyle(frame);
+          const focus = style.getPropertyValue("--focus").trim();
+          const probe = document.createElement("span");
+          probe.style.color = focus;
+          frame.append(probe);
+          const expected = getComputedStyle(probe).color;
+          probe.remove();
+          return style.borderTopWidth !== "0px" && style.borderTopColor === expected;
+        }), {message: value}).toBe(true);
+      }
+    }
+    await field.clear();
+    await setTheme(page, "zero-dark");
+  };
+  await page.goto("/butler?project=scratch-project&tab=threads");
+  await checkComposer(page.getByRole("textbox", {name: "Message Butler"}), true);
+  await openWorkspace(page, "/?view=chat", "Workbench");
+  await page.getByRole("button", {name: "New chat", exact: true}).click({timeout: 6000});
+  await checkComposer(page.getByRole("textbox", {name: "Message the analyst assistant"}), true);
+  await openWorkspace(page, "/project", "Scratch Project");
+  await page.getByRole("heading", {name: "Scratch Project", exact: true}).evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    element.dispatchEvent(new PointerEvent("pointerup", {bubbles: true}));
+  });
+  await page.getByRole("button", {name: "Ask Nebula", exact: true}).click({timeout: 5000});
+  await checkComposer(page.getByRole("dialog", {name: "Ask Nebula"}).getByRole("textbox"), false);
+});
+
+test("stabilization compound searches show one focus indicator and keep clear buttons focusable", async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  const checkField = async (field: Locator) => {
+    await field.focus();
+    await expect(field).toBeFocused();
+    await expect(field).toHaveCSS("outline-style", "none");
+    await expect(field).toHaveCSS("box-shadow", "none");
+    await expect(field).toHaveCSS("border-radius", "0px");
+    await expect(field.locator("..")).toHaveCSS("box-shadow", /inset/);
+    await expect(field.locator("..")).toHaveCSS("outline-style", "none");
+  };
+  await page.goto("/butler?project=scratch-project&section=projects");
+  await checkField(page.getByRole("searchbox", {name: "Search projects", exact: true}));
+  await page.goto("/butler?project=scratch-project&tab=board");
+  const board = page.getByRole("searchbox", {name: "Search projects and chats"});
+  await checkField(board);
+  await board.fill("draft");
+  const clear = page.getByRole("button", {name: "Clear search", exact: true});
+  await board.press("Tab");
+  await expect(clear).toBeFocused();
+  await expect(clear).toHaveCSS("outline-style", "solid");
+  await clear.press("Enter");
+  await expect(board).toHaveValue("");
+  await page.goto("/butler?project=scratch-project&tab=threads");
+  await page.getByRole("button", {name: /^Project thread:/}).click();
+  await checkField(page.getByRole("combobox", {name: "Search projects"}));
+  await page.keyboard.press("Escape");
+  await openWorkspace(page, "/findings", "Findings");
+  const search = page.getByRole("searchbox", {name: "Search findings"});
+  for (const theme of ["quiet-lens", "zero-dark", "light"] as const) {
+    await setTheme(page, theme);
+    await checkField(search);
+  }
+  await page.getByRole("button", {name: "Search pages, actions, and settings"}).click();
+  await checkField(page.getByRole("textbox", {name: "Search pages, actions, and settings"}));
+});
+
+test("stabilization Butler mode keeps Ask Nebula interactive and wrapped drafts readable", async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: [{
+    session_id: "draft-thread", title: "Review the draft", project: {id: "scratch-project", name: "Scratch Project"},
+    state: "idle", updated_at: entity.updated_at,
+  }]}}));
+  await page.goto("/butler?project=scratch-project&tab=threads&thread=draft-thread");
+  const heading = page.getByRole("region", {name: "Thread: Review the draft"}).getByRole("heading", {name: "Review the draft"});
+  await heading.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    element.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  });
+  await page.getByRole("button", {name: "Ask Nebula", exact: true}).click({timeout: 5000});
+  const popup = page.getByRole("dialog", {name: "Ask Nebula"});
+  await popup.getByRole("textbox").click({timeout: 4000});
+  await popup.getByRole("textbox").fill("Review this");
+  await popup.getByRole("button", {name: "Hide Ask Nebula"}).click();
+  await page.getByRole("button", {name: /Show Ask Nebula/}).click();
+  await expect(popup.getByRole("textbox")).toHaveValue("Review this");
+  await popup.getByRole("button", {name: "Close Ask Nebula"}).click();
+  const field = page.getByRole("textbox", {name: "Message Butler"});
+  await field.fill("fk".repeat(64));
+  await expect(field).toHaveCSS("border-radius", "0px");
+  await expect.poll(() => field.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+  await field.fill("Long question ".repeat(100));
+  await expect(field).toHaveCSS("overflow-y", "auto");
+  expect(await field.evaluate(el => el.clientHeight)).toBeLessThanOrEqual(200);
+  await field.clear();
+});
+
 test("phone shell Butler thread keeps its heading and actions legible", async ({page}, info) => {
   const title = "Review the release handoff";
   await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: [{
@@ -3403,7 +3568,8 @@ test("theme picker Quiet Lens first click after the top menu reaches its control
   await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
   await page.goto("/?view=chat");
   await page.getByRole("button", { name: "Open top menu" }).click();
-  await page.getByRole("tab", { name: "Project notes" }).click();
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("button", { name: "Notes", exact: true }).click();
   // The press closes the menu; the page must not move under the pointer before the release.
   await page.getByRole("button", { name: "Create note" }).click();
   await expect(page.locator(".top-bar")).toHaveAttribute("data-lens-open", "false");
@@ -3554,7 +3720,7 @@ test("universal search opens within the viewport and keeps the keyboard selectio
   await openWorkspace(page, "/findings", "Findings");
   const trigger = page.getByRole("button", {name: "Search pages, actions, and settings"});
   await activateControl(trigger);
-  const palette = page.getByRole("dialog", {name: "Command palette"});
+  const palette = page.getByRole("dialog", {name: "Search"});
   const input = palette.getByRole("textbox");
   await expect(input).toBeFocused();
   const list = palette.getByRole("listbox");
@@ -11490,7 +11656,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
 
   if ((page.viewportSize()?.width ?? 1_000) <= 760) {
     await page.keyboard.press("Control+Shift+P");
-    const palette = page.getByRole("dialog", { name: "Command palette" });
+    const palette = page.getByRole("dialog", { name: "Search" });
     await palette.getByRole("textbox", { name: "Search pages, actions, and settings" }).fill("Editor: Workspace Environment");
     await palette.getByRole("option").filter({ hasText: /^Editor: Workspace Environment/ }).click();
   } else {
@@ -11672,7 +11838,7 @@ test("the code editor keeps its caret and syntax layers aligned while typing", a
   await expect.poll(() => page.locator(".code-mirror-host").evaluate((host) => getComputedStyle(host.shadowRoot!.querySelector(".cm-editor")!).fontSize)).toBe("16px");
 
   await page.keyboard.press("Control+Shift+P");
-  const editorPalette = page.getByRole("dialog", { name: "Command palette" });
+  const editorPalette = page.getByRole("dialog", { name: "Search" });
   await expect(editorPalette).toBeVisible();
     await editorPalette.getByRole("textbox", { name: "Search pages, actions, and settings" }).fill("Editor: Debug Saved Python");
   const unavailableDebugger = editorPalette.getByRole("option").filter({ hasText: /^Editor: Debug Saved Python/ });
@@ -11831,7 +11997,10 @@ test("phone shell project notes fill the Workbench writing area", async ({ page 
   if (mobile) {
     await page.getByRole("button", { name: "More workbench views" }).click();
     await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Notes", exact: true }).click();
-  } else await page.getByRole("tab", { name: "Project notes", exact: true }).click();
+  } else {
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("button", { name: "Notes", exact: true }).click();
+  }
 
   const assertGeometry = async () => {
     const bounds = await page.locator(".notes-panel").evaluate((panel) => {
@@ -11890,7 +12059,8 @@ test("terminal and notes keep a visible focused caret", async ({ page }, testInf
     await page.getByRole("button", { name: "More workbench views" }).click();
     await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Notes", exact: true }).click();
   } else {
-    await page.getByRole("tab", { name: "Project notes", exact: true }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("button", { name: "Notes", exact: true }).click();
   }
   await page.getByRole("button", { name: "New note", exact: true }).click();
   const noteBody = page.getByRole("textbox", { name: "Note body" });
@@ -12220,9 +12390,9 @@ test("Zero keeps its themed shell without the removed context deck", async ({ pa
   await expect(page.getByRole("region", { name: "Zero Layer context" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Search pages, actions, and settings" }).click();
-  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Search" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "Search" })).toBeHidden();
   await setTheme(page, "light");
   await expect(page.locator(".app-shell.zero-layer-shell")).toHaveCount(0);
   await expect(page.locator(".zero-route-flare, .zero-anchor-dock, .zero-status-band")).toHaveCount(0);
@@ -12359,7 +12529,7 @@ test("Zero Dark preserves representative desktop overlays", async ({ page }, tes
   await openWorkspace(page, "/", "Workbench");
   await expectZeroDarkShellMaterials(page);
   await page.getByRole("button", { name: "Search pages, actions, and settings" }).click();
-  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Search" })).toBeVisible();
   await expectZeroDarkBackground(page, ".command-palette", "--surface-raised");
   await testInfo.attach("workbench-zero-dark-command-palette.png", { body: await page.screenshot({ fullPage: true }), contentType: "image/png" });
 
@@ -12605,6 +12775,13 @@ test("stabilization audit every primary workspace view", async ({ page }, testIn
         .filter((element) => {
           const rect = element.getBoundingClientRect();
           const style = getComputedStyle(element);
+          // The phone project tabs scroll horizontally. Check the viewport and the selected tab.
+          if (innerWidth <= 760 && element.matches("nav.project-tabs.project-sections") && rect.width > 0) {
+            const active = element.querySelector('[aria-current="page"]')?.getBoundingClientRect();
+            return rect.left < -1 || rect.right > innerWidth + 1
+              || (element.scrollWidth > element.clientWidth + 2 && !["auto", "scroll"].includes(style.overflowX))
+              || !active || active.width === 0 || active.left < rect.left - 1 || active.right > rect.right + 1;
+          }
           return rect.width > 0
             && rect.height > 0
             && style.display !== "none"
@@ -14576,6 +14753,13 @@ test("stabilization transcript search has a compact field and usable filters", a
   const input = panel.getByRole("searchbox", {name: "Search transcript"});
   await expect(input).toBeFocused();
   await expect(input).toHaveAttribute("placeholder", "Find a message…");
+  await expect(input).toHaveCSS("outline-style", "none");
+  await expect(input).toHaveCSS("box-shadow", "none");
+  await expect(panel.locator(".assistant-search-field")).toHaveCSS("box-shadow", /inset/);
+  const filter = panel.getByRole("checkbox", {name: "This conversation"});
+  await filter.focus();
+  await expect(filter).toHaveCSS("outline-style", "none");
+  await expect(filter.locator("..")).toHaveCSS("outline-style", "solid");
   await expect(panel.getByRole("checkbox", {name: "This conversation"})).toBeChecked();
   await panel.getByRole("checkbox", {name: "Bookmarks only"}).check();
   await input.fill("a message worth finding");
@@ -17191,4 +17375,320 @@ test("Butler mode opens each thread at its latest message and keeps a reader's p
   await expect(page).toHaveURL(/thread=butler-thread-b/);
   await expect(log.getByText("Paragraph 6 of Butler answer 40.")).toBeInViewport();
   expect(await distanceFromLatest()).toBeLessThanOrEqual(2);
+});
+
+test("stabilization evidence keeps selection and provenance readable alongside the file grid", async ({ page }) => {
+  const files = Array.from({ length: 6 }, (_, index) => ({
+    ...entity, id: `capture-${index}`, engagement_id: "scratch-project", evidence_type: "operator_upload",
+    title: `Capture ${index}`, description: "Release comparison", asset_ids: [], sha256: "abcd".repeat(16),
+    captured_at: entity.created_at, metadata: {},
+  }));
+  await page.route("**/api/v1/evidence?*", route => route.fulfill({ json: files }));
+  await openWorkspace(page, "/projects/scratch-project/evidence", "Evidence");
+  await setTheme(page, "light");
+  const cards = page.locator(".artifact-card");
+  await expect(cards).toHaveCount(files.length);
+  await cards.last().getByRole("button", { name: "Inspect", exact: true }).click();
+  const inspector = page.locator(".resource-inspector");
+  await expect(inspector).toBeVisible();
+  await inspector.getByRole("button", { name: /Close evidence/ }).focus();
+  await expect(cards.last()).toHaveAttribute("aria-current", "true");
+  const digest = inspector.locator("dd code");
+  await expect(digest).toHaveText(files[5].sha256);
+  expect(await digest.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  if (page.viewportSize()!.width >= 1024) {
+    await expect(page.locator(".side-nav")).toHaveCSS("background-image", /linear-gradient/);
+    await expect(digest).toHaveCSS("display", "block");
+    expect(await digest.evaluate(node => node.clientWidth)).toBeGreaterThan(300);
+    const left = (await inspector.boundingBox())!.x;
+    expect(await cards.evaluateAll(nodes => Math.max(...nodes.map(node => node.getBoundingClientRect().right)))).toBeLessThanOrEqual(left);
+  }
+});
+
+test("stabilization Saved passwords reveals only the current draft and masks it again", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  let writes = 0;
+  const entry = { name: "sample", description: "", available: true, revision: 1, placeholder: "{{credential:sample}}" };
+  await page.route("**/api/v1/saved-credentials", route => {
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON().secret).toBe("Sample draft!");
+      writes++;
+      return route.fulfill({json: entry});
+    }
+    return route.fulfill({json: writes ? [entry] : []});
+  });
+  await openWorkspace(page, "/settings#saved-credential-settings", "Settings");
+  const section = page.locator("#saved-credential-settings");
+  const button = (name: string) => section.getByRole("button", {name, exact: true});
+  await button("Add password").click();
+  await section.getByPlaceholder("mac-login").fill("sample");
+  const password = section.getByLabel("Password", {exact: true});
+  await expect(password).toHaveAttribute("type", "password");
+  await password.fill("Sample draft!");
+  await button("Show password").click();
+  await expect(password).toHaveAttribute("type", "text");
+  await expect(password).toHaveValue("Sample draft!");
+  await button("Hide password").hover();
+  await expect.poll(() => password.evaluate(input => {
+    const button = input.parentElement!.querySelector("button")!.getBoundingClientRect();
+    const field = input.getBoundingClientRect();
+    return Math.max(field.top - button.top, button.bottom - field.bottom,
+      field.right - button.left - parseFloat(getComputedStyle(input).paddingInlineEnd));
+  })).toBeLessThanOrEqual(1);
+  await button("Hide password").focus();
+  await page.keyboard.press("Space");
+  await expect(password).toHaveAttribute("type", "password");
+  expect(writes).toBe(0);
+  await button("Show password").click();
+  await button("Save password").click();
+  await button("Edit").click();
+  expect(writes).toBe(1);
+  const replacement = section.getByLabel("New password", {exact: true});
+  await expect(replacement).toHaveValue("");
+  await expect(replacement).toHaveAttribute("type", "password");
+  await replacement.fill("Replacement");
+  await button("Show password").click();
+  await expect(replacement).toHaveAttribute("type", "text");
+  await button("Cancel").click();
+  await button("Add password").click();
+  await expect(password).toHaveAttribute("type", "password");
+  await expect(password).toHaveValue("");
+});
+
+test("stabilization Settings fills the viewport when a deep link scrolls to Automation", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await openWorkspace(page, "/settings#butler-check-interval-settings", "Settings");
+  const main = page.locator(".main-content");
+  const verifyWindow = async () => {
+    await expect.poll(() => main.evaluate(el => {
+      const shell = el.closest(".app-shell")!.getBoundingClientRect();
+      return Math.max(Math.abs(shell.top), Math.abs(innerHeight - shell.bottom),
+        Math.abs(innerHeight - el.getBoundingClientRect().bottom), document.documentElement.scrollHeight - innerHeight);
+    })).toBeLessThanOrEqual(1);
+  };
+  await expect(page.locator("#butler-check-interval-title")).toBeInViewport();
+  await verifyWindow();
+  await page.locator("#butler-night-mode-settings").getByText("Overnight instructions").click();
+  await verifyWindow();
+  await main.evaluate(el => el.scrollTo({top: el.scrollHeight, behavior: "instant"}));
+  await expect(page.locator(".settings-group > summary").last()).toBeInViewport({ratio: 0.95});
+  await verifyWindow();
+});
+
+test("stabilization Butler settings reveal help and keep drafts accessible", async ({ page }, testInfo) => {
+  await page.route("**/api/v1/butler/check-interval", route => route.fulfill({ json: {
+    check_interval_minutes: 5, revision: 1, last_check_at: null, next_check_at: null,
+  }}));
+  await openWorkspace(page, "/settings#butler-check-interval-settings", "Settings");
+  const checks = page.locator("#butler-check-interval-settings");
+  await expect(checks.getByLabel("Check every")).toHaveValue("5");
+  const help = checks.getByText(/Butler checks all projects/);
+  await expect(help).toBeHidden();
+  await checks.locator("summary").focus();
+  await page.keyboard.press("Enter");
+  await expect(help).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(help).toBeHidden();
+  const night = page.locator("#butler-night-mode-settings");
+  await expect(night.getByText("Sleep hours")).toBeVisible();
+  await checks.evaluate(el => el.scrollIntoView({block: "start"}));
+  await page.screenshot({ path: testInfo.outputPath("butler-settings.png") });
+  await expect(night.getByLabel("From")).toBeHidden();
+  await night.getByLabel("Sleep on a schedule").check();
+  await expect(night.getByLabel("From")).toBeVisible();
+  await night.getByText("Overnight instructions").click();
+  const instructions = night.locator("textarea");
+  await instructions.fill("Keep goals moving");
+  await night.getByText("How night mode works").click();
+  await expect(instructions).toHaveValue("Keep goals moving");
+  await expect(night.getByRole("button", { name: "Save night mode" })).toBeEnabled();
+  expect(await night.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+});
+
+test("stabilization Search opens night mode and page help keeps the current view", async ({ page }) => {
+  await openWorkspace(page, "/findings", "Findings");
+  const about = page.getByRole("button", { name: "About Findings" });
+  const description = page.getByText("Review findings, track fixes, and retest.");
+  await expect(description).toBeHidden();
+  await about.click();
+  await expect(description).toBeVisible();
+  await about.click();
+  await page.getByRole("button", { name: "Search pages, actions, and settings" }).click();
+  await page.getByRole("textbox", { name: "Search pages, actions, and settings" }).fill("Butler night mode");
+  await page.getByRole("option", { name: /^Butler night mode/ }).click();
+  const lens = page.getByRole("dialog", { name: "Butler night mode" });
+  await expect(lens.getByLabel("Sleep on a schedule")).toBeVisible();
+  await lens.getByRole("button", { name: "Done" }).click();
+  await expect(about).toBeVisible();
+});
+
+test("stabilization night mode opens from its settings destination", async ({ page }) => {
+  await openWorkspace(page, "/settings#butler-night-mode-settings", "Settings");
+  await expect(page.locator("#butler-night-mode-settings").getByLabel("Sleep on a schedule")).toBeVisible();
+});
+
+test("stabilization Settings keeps pressure values aligned and phone rows concise", async ({ page }) => {
+  await openWorkspace(page, "/settings", "Settings");
+  if ((page.viewportSize()?.width ?? 1440) <= 760) {
+    const group = page.locator(".compact-settings-group").first();
+    await expect(group.getByRole("button").first()).toBeVisible();
+    await expect(group.locator(".compact-settings-label small")).toHaveCount(0);
+    await activateControl(group.getByRole("button", { name: "Host pressure admission" }));
+    await activateControl(page.getByRole("button", { name: "About this setting" }));
+    await expect(page.locator(".settings-lens-header p").first()).toContainText("100%");
+    return;
+  }
+  const fields = page.getByRole("region", {name: "Host pressure"}).getByRole("spinbutton");
+  await expect(fields).toHaveCount(4);
+  const boxes = await fields.evaluateAll(inputs => inputs.map(input => input.getBoundingClientRect()));
+  for (const [index, box] of boxes.entries()) {
+    expect(box.right).toBeCloseTo(boxes[0].right, 0);
+    if (index) expect(box.top).toBeGreaterThan(boxes[index - 1].bottom);
+  }
+});
+
+test("stabilization pairing keeps instructions grouped and both fields reachable", async ({ page }) => {
+  await page.route("**/api/v1/auth/pairings/redeem", route =>
+    route.fulfill({ status: 409, json: { detail: "Pairing link expired" } }));
+  await page.goto("/#pair=example&code=012345");
+  const code = page.getByLabel("Confirmation code");
+  const name = page.getByLabel("Device name");
+  await expect(code).toHaveValue("012345");
+  await expect(page).toHaveURL(/\/$/);
+  const title = await page.getByRole("heading", { name: "Pair this device" }).boundingBox();
+  const hint = await page.locator(".pairing-gate p").first().boundingBox();
+  expect(hint!.y - title!.y - title!.height).toBeLessThanOrEqual(14);
+  for (const field of [code, name]) {
+    await expect(field).toHaveCSS("border-top-style", "solid");
+    expect(await field.evaluate(input => parseFloat(getComputedStyle(input).fontSize))).toBeGreaterThanOrEqual(16);
+    await field.focus();
+    await expect(field).toBeInViewport({ ratio: 1 });
+  }
+  await name.fill("Office tablet");
+  if (page.viewportSize()!.width <= 430) await page.setViewportSize({ width: 640, height: 320 });
+  const pair = page.getByRole("button", {name: "Pair device"});
+  await pair.click();
+  await expect(page.getByRole("alert")).toHaveText(/^Pairing link expired\b/);
+  await expect(name).toHaveValue("Office tablet");
+  await expect(pair).toBeEnabled();
+  const gate = page.locator(".pairing-gate");
+  expect(await gate.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await gate.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(pair).toBeInViewport({ ratio: 1 });
+});
+
+test("Quiet Lens groups secondary tools and keeps one stable Full screen control", async ({ page }, testInfo) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  await page.goto("/?view=chat");
+  const top = page.locator(".top-bar");
+  const focus = page.getByRole("button", {name: "Full screen", exact: true});
+  await expect(focus).toBeVisible();
+  const search = top.getByRole("button", {name: "Search pages, actions, and settings"});
+  await expect(search.getByText("Search", {exact: true})).toBeVisible();
+  await expect(top).toHaveAttribute("data-lens-open", "false");
+  await search.click();
+  const dialog = page.getByRole("dialog", {name: "Search", exact: true});
+  await expect(dialog.getByRole("textbox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  const before = await focus.boundingBox();
+  await top.getByRole("button", { name: "Open top menu" }).hover();
+  const more = top.getByRole("button", {name: "More", exact: true});
+  await expect(more).toBeVisible();
+  await expect(more).toHaveText("");
+  await expect(more.locator("svg")).toHaveAttribute("width", "26");
+  await expect(search).toBeInViewport({ratio: 1});
+  await expect(top.getByRole("tab")).toHaveCount(5);
+  const after = await focus.boundingBox();
+  expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(2);
+  expect(Math.abs(after!.x - before!.x)).toBeLessThanOrEqual(2);
+  await page.screenshot({path: testInfo.outputPath("workbench-open.png")});
+  await more.click();
+  await page.screenshot({path: testInfo.outputPath("workbench-more.png")});
+  const group = top.getByRole("group", {name:"More Workbench tools"});
+  for (const name of ["Files", "Notes", "Missions", "Activity", "Guides"]) {
+    await expect(group.getByRole("button", {name, exact:true})).toBeVisible();
+  }
+  await page.keyboard.press("Tab");
+  await expect(group.getByRole("button", {name:"Files"})).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(group).toBeHidden();
+  await expect(more).toBeFocused();
+  await focus.click();
+  await expect(page.getByRole("button", {name:"Exit full screen"})).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(focus).toBeFocused();
+});
+
+test("Workbench keeps secondary tools under More across themes", async ({ page }, testInfo) => {
+  test.setTimeout(90_000);
+  await page.goto("/?view=terminal");
+  const bar = page.locator(".top-bar");
+  const more = bar.getByRole("button", { name: "More", exact: true });
+  for (const { value } of THEME_OPTIONS) {
+    await setTheme(page, value);
+    if (value === "quiet-lens") await bar.getByRole("button", { name: "Open top menu" }).click();
+    await expect(bar.getByText("Search", { exact: true })).toBeInViewport();
+    await expect(bar.getByRole("tab")).toHaveCount(5);
+    const focus = bar.getByRole("button", { name: "Full screen", exact: true });
+    await expect(focus).toBeInViewport({ ratio: 1 });
+    await expect(focus.locator("span")).toBeHidden();
+    await more.click();
+    const group = bar.getByRole("group", { name: "More Workbench tools" });
+    await group.getByRole("button", { name: "Files", exact: true }).click({ trial: true, timeout: 3000 });
+    await group.getByRole("button", { name: "Guides" }).click({ trial: true, timeout: 3000 });
+    await expect(group.getByText("Terminal IP")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    if (value === "zero-dark") await bar.screenshot({ path: testInfo.outputPath("terminal.png") });
+  }
+});
+
+test("stabilization running goals fold activity without hiding the message field", async ({ page }, testInfo) => {
+  await installReasoningProvider(page);
+  const session = { ...entity, id: "subagent-chat", engagement_id: "scratch-project", title: "Review release",
+    backend: "provider", provider_profile_id: reasoningProvider.id, model: "model-a", metadata: {} };
+  const goal = { ...entity, id: "review", session_id: session.id, engagement_id: session.engagement_id,
+    objective: "Review the current release and document outstanding issues for the team", status: "running",
+    current_step: 3, usage: { total_tokens: 1200 }, elapsed_seconds: 2623, children_started: 1, revision: 2,
+    plan: [], completion_criteria: [], linked_turn_ids: [], completion_evidence: [], skill_snapshots: [] };
+  await page.route("**/api/v1/chat-sessions", route => route.fulfill({ json: [session] }));
+  await page.route("**/api/v1/chat-sessions/subagent-chat", route => route.fulfill({ json: session }));
+  await page.route("**/api/v1/chat/sessions/subagent-chat/goal", route => route.fulfill({ json: goal }));
+  await page.route("**/api/v1/chat/sessions/subagent-chat/subagents", route => route.fulfill({
+    json: { session_id: session.id, subagents: [delegated[0]] },
+  }));
+  await page.route("**/api/v1/chat/sessions/subagent-chat/messages", route => route.fulfill({ json: [] }));
+  await page.goto("/?view=chat&session=subagent-chat");
+  const form = page.locator("form.chat-composer");
+  // The wide layout already shows the goal beside the transcript.
+  if (testInfo.project.name === "desktop") await page.getByRole("button", { name: "Full screen", exact: true }).click();
+  const toggle = form.getByRole("button", { name: "Expand goal controls" });
+  await expect(toggle).toBeVisible();
+  await expect(form.getByText("1 agent", { exact: true })).toBeVisible();
+  await expect(form.getByText("43m 43s")).toBeVisible();
+  const field = form.getByRole("textbox", { name: "Message the analyst assistant" });
+  await field.fill("Keep this draft");
+  const context = form.locator(".chat-composer-context");
+  const height = await context.evaluate(node => node.clientHeight);
+  expect(height).toBeLessThanOrEqual(52);
+  for (const { value } of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expect(toggle).toBeVisible();
+    expect(await context.evaluate(node => node.clientHeight)).toBeLessThanOrEqual(52);
+    expect(await context.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    if (value === "zero-dark") await form.screenshot({ path: testInfo.outputPath("folded.png") });
+  }
+  await setTheme(page, "zero-dark");
+  await toggle.click();
+  await expect(form.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(form.getByRole("status", { name: "Subagents" })).toBeVisible();
+  expect(await context.evaluate(node => node.clientHeight)).toBeGreaterThan(height);
+  await form.getByRole("button", { name: "Collapse goal controls" }).press("Enter");
+  await expect(toggle).toBeFocused();
+  await expect(field).toHaveValue("Keep this draft");
+  await expect(field).toBeInViewport();
+  expect(await context.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  expect((await new AxeBuilder({ page }).include(".chat-goal-panel").analyze()).violations).toEqual([]);
 });

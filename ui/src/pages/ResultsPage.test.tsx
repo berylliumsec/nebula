@@ -82,8 +82,9 @@ describe("the project's published results", () => {
     render(<Harness entry="/projects/project-1/results" />);
     expect(await screen.findByText(/Nothing published yet/)).toBeInTheDocument();
     // Both ways in: a running goal, and any client over the API.
-    expect(screen.getByText(/A running goal publishes here/)).toBeInTheDocument();
-    expect(screen.getByText(/structured-results/)).toBeInTheDocument();
+    expect(screen.getByText(/Running goals publish results here/)).toBeVisible();
+    await userEvent.click(screen.getByText("Publish through the API"));
+    expect(screen.getByText(/structured-results/)).toBeVisible();
   });
 
   it("keeps the snapshots of one piece of work together, newest step first", async () => {

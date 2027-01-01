@@ -96,10 +96,9 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
       ...settingCatalog.map((entry) => ({
         id: entry.id,
         label: entry.label,
-        description: entry.description,
+        description: `Settings · ${entry.category} · ${entry.scope}`,
         icon: SlidersHorizontal,
         keywords: settingCatalogText(entry),
-        meta: `${entry.category} · ${entry.scope}`,
         kind: "setting" as const,
         run: () => onOpenSetting(entry, returnFocusRef.current),
       })),
@@ -289,7 +288,7 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
         data-guide="palette"
         role="dialog"
         aria-modal="true"
-        aria-label="Command palette"
+        aria-label="Search"
         onKeyDown={trapFocus}
         onMouseDown={(event) => event.stopPropagation()}
       >
@@ -349,7 +348,7 @@ export function CommandPalette({ open, onClose, onToggleActivity, onToggleSideba
             onClick={() => execute(results.find((item) => item.resource === actionResult))}
           >{descriptor.id.replaceAll("_", " ")}<small>{descriptor.authority}</small></button>)}
         </div>}
-        <div ref={listRef} id="palette-results" className="palette-results" role="listbox" aria-label="Commands">
+        <div ref={listRef} id="palette-results" className="palette-results" role="listbox" aria-label="Search results">
           {results.map((action, index) => {
             const Icon = action.icon;
             return (

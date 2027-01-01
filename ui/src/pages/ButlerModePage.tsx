@@ -32,6 +32,7 @@ import { ButlerProjectPicker } from "./ButlerProjectPicker";
 import { ButlerRuntimePanel } from "./ButlerRuntimePanel";
 import { routeGoalRuntime } from "../api/butlerGoalModels";
 import { applyBulkRuntime, bulkRuntimeTally, runtimeLabel, subagentLabel, undoPlans, type BulkRuntimeOutcome, type BulkRuntimePlan } from "./butlerBulkRuntime";
+import { useComposerAutosize } from "./useComposerAutosize";
 import styles from "./ButlerModePage.module.css";
 import { ButlerMarkdown } from "../components/ButlerMarkdown";
 import { useButlerColumns } from "./useButlerColumns";
@@ -337,6 +338,7 @@ export function ButlerModePage() {
   const streams = useRef(new Map<string, AbortController>());
   const previousThreadState = useRef(new Map<string, string>());
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  useComposerAutosize(composerRef, draft, 200, `${compact}:${phoneTab}:${openThreadId ?? projectThreadId ?? "new"}`);
   const focusSelectedQuestion = useRef(false);
   useLayoutEffect(() => {
     const composer = composerRef.current;
@@ -1854,7 +1856,7 @@ export function ButlerModePage() {
       </>}
     </div>;
   };
-  const boardSearch = <label className={styles.boardSearch}>
+  const boardSearch = <label className={`${styles.boardSearch} compound-search`}>
         <Search size={15} aria-hidden="true" />
         <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && search) { event.preventDefault(); setSearch(""); } }} placeholder="Search projects and chats" aria-label="Search projects and chats" />
         {searching && <button type="button" className={styles.clearSearch} aria-label="Clear search" title="Clear search" onClick={() => setSearch("")}><X size={14} aria-hidden="true" /></button>}
@@ -2013,13 +2015,13 @@ export function ButlerModePage() {
     </div>
     {threadsError && <div className={styles.error} role="alert">{threadsError}</div>}
     {threads.length === 0 && !threadsError && <p className={styles.empty}>Ask Butler something below. Each question runs as its own thread, so you can ask the next one right away.</p>}
-    {compact && threads.length > THREAD_SEARCH_FROM && <label className={`${styles.boardSearch} ${styles.threadSearch}`}>
+    {compact && threads.length > THREAD_SEARCH_FROM && <label className={`${styles.boardSearch} ${styles.threadSearch} compound-search`}>
       <Search size={15} aria-hidden="true" />
       <input type="search" value={threadSearch} onChange={(event) => setThreadSearch(event.target.value)} placeholder="Search threads" aria-label="Search threads" />
       {threadSearch && <button type="button" className={styles.clearSearch} aria-label="Clear thread search" title="Clear" onClick={() => setThreadSearch("")}><X size={14} aria-hidden="true" /></button>}
     </label>}
     {/* Select all reaches every thread, so it steps aside while a search hides some. */}
-    {threads.length > 0 && !threadQuery && <label className={styles.threadSelectAll}>
+    {threads.length > 0 && !threadQuery && <label className={`${styles.threadSelectAll} focus-option`}>
       <input type="checkbox" checked={allThreadsPicked} disabled={pickableThreads.length === 0 || Boolean(bulkBusy)}
         ref={(input) => { if (input) input.indeterminate = pickedThreads.length > 0 && !allThreadsPicked; }}
         onChange={() => { setThreadPicks(allThreadsPicked ? new Set() : new Set(pickableThreads.map((thread) => thread.sessionId))); setBulkConfirm(false); setBulkNote(undefined); }}
@@ -2294,7 +2296,7 @@ export function ButlerModePage() {
       {openThreadId && <QueuedMessages key={openThreadId} queue={threadQueue} label="Thread queue" sentWhen="when Butler finishes this answer" className={styles.threadQueue} interrupts={openAnswering} onSendNow={(item) => void (async () => { if (await threadQueue.mutate({ action: "interrupt", item_id: item.id }) && openAnswering) await stopOpenThread(); })()} />}
       {openThreadId && <ButlerMonitorsBar api={api ?? undefined} sessionId={openThreadId} creating={creatingMonitor} onCreatingChange={setCreatingMonitor} />}
       {composerError && <div className={styles.error} role="alert">{composerError}</div>}
-      <div className={styles.inputRow}>
+      <div className={`${styles.inputRow} message-frame`}>
         <textarea ref={composerRef} rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onComposerKey} onFocus={() => setComposerFocused(true)} onBlur={() => setComposerFocused(false)} aria-label="Message Butler" placeholder={replyQueues ? queuedDraftPlaceholder("reply") : about.length > 1 ? "Ask Butler about these goals" : target === "reply" && openThreadSummary ? "Reply in this thread" : compact ? "Ask Butler anything" : "Ask Butler anything — each question runs as its own thread"} />
         {replyQueues && hasMessage && <button type="button" className={styles.sendNow} aria-label="Send now" aria-keyshortcuts={sendNowShortcutLabel() === "⌘↵" ? "Meta+Enter" : "Control+Enter"} title={`Stop Butler's answer and send this now (${sendNowShortcutLabel()})`} disabled={starting || stopping || !api || replyEditBusy} onClick={() => void send(undefined, true)}><Send size={14} aria-hidden="true" /><span>Send now</span></button>}
         {showStop

@@ -469,3 +469,20 @@ async def test_saved_password_keeps_its_edge_whitespace(tmp_path):
     # A tool that echoes the password trimmed still never shows it.
     echoed = {"text": "typed synthetic pass", "again": " synthetic pass "}
     assert "synthetic" not in json.dumps(scrub(echoed, {"mac": " synthetic pass "}))
+
+
+def test_saved_password_visibility_guidance_syncs_to_core(tmp_path, monkeypatch):
+    from scripts.build_product_knowledge import ensure, source_digest, source_paths
+    from nebula.v3.knowledge_index import ChromaKnowledgeIndex
+    from nebula.v3.product_knowledge import search_product_knowledge
+
+    ensure()
+    monkeypatch.setattr("nebula.v3.product_knowledge._dense_query", lambda _: None)
+    passages = search_product_knowledge("Saved passwords show password eye button before saving")
+    text = " ".join(str(row["text"]) for row in passages)
+    assert "Choose Show password" in text
+    assert "setting_id=saved-credentials" in text
+    index = ChromaKnowledgeIndex(tmp_path / "chroma")
+    synced = index.sync_product_knowledge()
+    assert synced["source_digest"] == source_digest(source_paths())
+    assert index._product_collection.metadata["source_digest"] == synced["source_digest"]

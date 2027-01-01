@@ -1,3 +1,4 @@
+import { HeadingHelp } from "./ContextHelp";
 import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ExternalLink, SlidersHorizontal, X } from "lucide-react";
 import { useNavigate } from "react-router-dom";
@@ -103,8 +104,10 @@ export function SettingsLens({ entry, onClose, returnFocus, refreshKey = 0, stat
           <span className="settings-lens-icon"><SlidersHorizontal size={18} aria-hidden="true" /></span>
           <div>
             <small>{entry.category} · {entry.scope}</small>
-            <h2 id="settings-lens-title">{entry.label}</h2>
-            <p>{entry.description}</p>
+            <HeadingHelp key={entry.id} heading={<h2 id="settings-lens-title">{entry.label}</h2>} label="About this setting">
+              <p>{entry.description}</p>
+              <p>Changes use the same validation and storage as Settings.</p>
+            </HeadingHelp>
             {status && statusReady && <p className="settings-lens-assistant-status" role="status">{status}</p>}
           </div>
           <button className="icon-button subtle" type="button" aria-label="Close setting" onClick={onClose}><X size={18} /></button>
@@ -115,7 +118,6 @@ export function SettingsLens({ entry, onClose, returnFocus, refreshKey = 0, stat
           </Suspense>
         </div>
         <footer>
-          <span>Changes use the same validation and storage as Settings.</span>
           <button className="button secondary" type="button" onClick={openFullSettings}><ExternalLink size={14} /> Open full settings</button>
           <button className="button primary" type="button" onClick={onClose}>Done</button>
         </footer>

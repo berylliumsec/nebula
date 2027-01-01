@@ -562,21 +562,21 @@ export const guideCatalog: GuideDefinition[] = [
   },
   {
     id: "shortcuts",
-    title: "Shortcuts and the command palette",
+    title: "Shortcuts and Search",
     summary: "⌘K, ⌘, and ⌘1, selection actions, Ask Nebula, composer tricks.",
     category: "keyboard",
     pages: ["workbench", "settings", "project"],
     keywords: "keyboard shortcuts hotkeys palette command ctrl cmd",
     steps: [
       {
-        title: "Open the command palette",
+        title: "Open Search",
         body: [
-          "Press ⌘K (Ctrl+K on Windows and Linux) anywhere, or choose Commands. The palette finds pages, settings, project records and guides.",
+          "Press ⌘K (Ctrl+K on Windows and Linux) anywhere, or choose Search. Find pages, settings, project records and guides.",
         ],
         target: "command-palette",
         check: () => onScreen('[data-guide="palette"]')
-          ? { state: "done", message: "Palette open. Try typing “vpn” or “mcp”." }
-          : { state: "waiting", message: "Waiting for the palette…" },
+          ? { state: "done", message: "Search is open. Try typing “vpn” or “mcp”." }
+          : { state: "waiting", message: "Waiting for Search…" },
       },
       {
         title: "Search settings and files",

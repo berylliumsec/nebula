@@ -111,7 +111,7 @@
   box-shadow: 0 14px 38px rgb(0 0 0 / 18%);
 }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > :is(.top-bar-leading, .top-bar-page-actions) { display: none; }
-:root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions > :not(.approval-trigger):not(.connection-chip) { display: none; }
+:root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions > :not(.approval-trigger, .connection-chip, .search-trigger) { display: none; }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions > .connection-chip.ready { display: none; }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="false"] > .top-bar-actions { position: relative; z-index: 4; margin-left: auto; }
 :root[data-theme="quiet-lens"] .top-bar[data-lens-open="true"] > .top-bar-leading { min-width: 145px; }
@@ -152,7 +152,7 @@
 :root[data-theme="quiet-lens"] .quiet-lens-top-handle {
   top: 21px;
   left: 50%;
-  width: clamp(300px, 67vw, 930px);
+  width: min(67vw, 930px, calc(100% - 440px));
   height: 44px;
   transform: translateX(-50%);
 }
@@ -290,7 +290,7 @@
   }
   :root[data-theme="quiet-lens"] .quiet-lens-top-handle {
     top: calc(4px + env(safe-area-inset-top, 0px));
-    width: min(62vw, 275px);
+    width: min(55vw, 275px);
   }
   :root[data-theme="quiet-lens"] .top-bar[data-lens-open="true"] > .quiet-lens-top-handle { display: none; }
   :root[data-theme="quiet-lens"] .top-bar[data-lens-open="true"] > .top-bar-leading { min-width: 0; }
@@ -517,7 +517,7 @@
   :root[data-theme="quiet-lens"] :is(.panel, .settings-page, .work-page) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="search"]), select) { min-height: 44px; }
 }
 :root[data-theme="quiet-lens"] :is(.panel, .settings-page, .work-page) :is(input, select):is(:hover) { border-color: var(--border); }
-:root[data-theme="quiet-lens"] :is(.panel, .settings-page, .work-page) :is(input, select):focus-visible { border-color: var(--focus); outline: 0; box-shadow: 0 0 0 3px rgb(196 221 224 / 18%); }
+:root[data-theme="quiet-lens"] :is(.panel, .settings-page, .work-page) :is(input, select):focus-visible { border-color: var(--focus); }
 :root[data-theme="quiet-lens"] .host-cpu-form label > span { font-size: 12px; font-weight: var(--weight-medium); }
 :root[data-theme="quiet-lens"] .host-cpu-form small { color: var(--muted); font-size: 11px; }
 
@@ -569,22 +569,6 @@
 :root[data-theme="quiet-lens"] .work-column { min-height: 0; }
 :root[data-theme="quiet-lens"] .work-column-empty { padding: 6px 4px 8px; text-align: left; }
 
-@media (max-width: 430px) {
-  :root[data-theme="quiet-lens"] .work-summary { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  :root[data-theme="quiet-lens"] .work-summary > button {
-    min-height: 62px;
-    align-items: center;
-    gap: 4px;
-    padding: 10px 2px;
-    border: 0;
-    text-align: center;
-  }
-  :root[data-theme="quiet-lens"] .work-summary > button,
-  :root[data-theme="quiet-lens"] .work-summary > button:nth-child(n) { grid-column: auto; border: 0; }
-  :root[data-theme="quiet-lens"] .work-summary strong { font-size: 18px; }
-  :root[data-theme="quiet-lens"] .work-summary span { font-size: 10px; line-height: 1.2; }
-}
-
 @media (max-width: 760px) {
   /* Status stays beside the project name instead of stretching under it. */
   :root[data-theme="quiet-lens"] .work-project-list a.work-project-primary { flex-wrap: nowrap; }
@@ -607,15 +591,88 @@
   :root[data-theme="quiet-lens"] .project-tabs.project-sections button { flex: 0 0 auto; border-radius: 999px; }
 }
 
-.quiet-workbench-focus-entry { display: none; }
+/* Workbench tools share one disclosure, with the focus toggle beside New. */
+.lens-more { position: relative; }
+.lens-more-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+  border: none;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.lens-more-trigger:is(:hover, [aria-expanded="true"]) { background: var(--surface-hover); }
+#workbench-more {
+  position: absolute;
+  top: calc(100% + 12px);
+  right: 0;
+  width: 252px;
+  max-height: calc(100dvh - 108px);
+  overflow: auto;
+  padding: 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 16px;
+  color: var(--text);
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-overlay);
+}
+.lens-more-views {
+  padding-bottom: 5px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--border-soft);
+}
+#workbench-more button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+  font-size: 14px;
+  text-align: left;
+}
+#workbench-more button:not(:disabled) { color: var(--text); cursor: pointer; }
+#workbench-more button:is(:hover, :focus-visible):not(:disabled) { background: var(--surface-hover); }
+#workbench-more button[aria-current="page"] { color: var(--blue-bright); background: var(--selection-fill); }
+#workbench-more button span, #workbench-more button kbd { display: inline; }
+#workbench-more button kbd { margin-left: auto; }
+#workbench-more .top-bar-public-ip { border-top: 1px solid var(--border-soft); border-radius: 0; margin-top: 4px; }
+#workbench-more .top-bar-public-ip code { display: inline; min-width: 0; }
+#workbench-more .top-bar-public-ip > span { flex: none; text-transform: none; letter-spacing: normal; font-size: 13px; font-weight: 400; }
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle {
+  display: inline-flex;
+  height: 44px;
+  width: 44px;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted-strong);
+}
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle:hover { background: var(--surface-hover); }
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle span { display: none; }
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle svg { width: 19px; height: 19px; }
+
+@media (min-width: 1025px) {
+  /* Match the revealed bar's inline margin and border so New and Full screen stay put. */
+  :root[data-theme="quiet-lens"] .workbench-route > .top-bar[data-lens-open="false"] { padding-right: 39px; }
+}
+
 @media (min-width: 761px) {
-  /* The row keeps its space while the open top menu shows its own control.
-     Pressing the page closes that menu; a row that appeared then would move
-     the page between press and release, and the click would be lost. */
-  :root[data-theme="quiet-lens"] .quiet-lens-shell:has(> .top-bar[data-lens-open]) .quiet-workbench-focus-entry {
-    display: flex;
-    justify-content: flex-end;
-    padding: 0 12px 8px;
+  :root[data-theme] .top-bar-actions > .search-trigger {
+    display: inline-flex;
+    width: auto;
+    min-height: 44px;
+    padding: 0 10px;
+    font-size: var(--type-body);
   }
-  :root[data-theme="quiet-lens"] .quiet-lens-shell:has(> .top-bar[data-lens-open="true"]) .quiet-workbench-focus-entry { visibility: hidden; }
+  :root[data-theme] .top-bar-actions > .search-trigger span { display: inline; }
 }

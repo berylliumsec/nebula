@@ -1,9 +1,10 @@
 import {
   Check,
   ChevronLeft,
-  Command,
+  Search,
   Compass,
   Copy,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
@@ -12,7 +13,8 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCompactLayout } from "../hooks/useCompactLayout";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { isProjectRuntimeUnavailable } from "../api/projectRuntime";
 import { sameJson, startVisiblePoll } from "../api/visiblePoll";
@@ -35,6 +37,7 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   onOpenPalette: () => void;
   setToolbarHost: (element: HTMLDivElement | null) => void;
+  setWorkbenchMoreHost?: (element: HTMLDivElement | null) => void;
   setTrailingToolbarHost?: (element: HTMLDivElement | null) => void;
   sidebarCollapsed: boolean;
   variant?: "standard" | "zero";
@@ -63,6 +66,7 @@ export function TopBar({
   onToggleSidebar,
   onOpenPalette,
   setToolbarHost,
+  setWorkbenchMoreHost,
   setTrailingToolbarHost,
   sidebarCollapsed,
   variant = "standard",
@@ -130,6 +134,68 @@ export function TopBar({
     }
   };
 
+  const compact = useCompactLayout();
+  const useOverflow = Boolean(setWorkbenchMoreHost) && !compact;
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dismissMore = useCallback(() => {
+    setMoreOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  }, []);
+  useEffect(() => {
+    // Secondary views render from SessionsPage through a portal. Listen on
+    // the shared DOM parent so those buttons and the local tools close alike.
+    const group = moreRef.current;
+    if (!group || !moreOpen) return;
+    const close = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest("#workbench-more button")) dismissMore();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissMore();
+    };
+    group.addEventListener("click", close);
+    group.addEventListener("keydown", escape);
+    return () => {
+      group.removeEventListener("click", close);
+      group.removeEventListener("keydown", escape);
+    };
+  }, [moreOpen, dismissMore]);
+  useEffect(() => {
+    if (!lensOpen || !useOverflow) setMoreOpen(false);
+  }, [lensOpen, useOverflow]);
+  const connection = (
+    <button
+      className={`connection-chip ${workspaceState}`}
+      type="button"
+      onClick={canRetry ? reconnect : undefined}
+      disabled={!canRetry}
+      title={coreError}
+      aria-label={canRetry ? `Nebula Core ${workspaceState}. Retry connection` : `Nebula Core ${workspaceState}`}
+    >
+      {workspaceState === "starting" ? (
+        <RefreshCw className="spin" size={14} aria-hidden="true" />
+      ) : workspaceState === "ready" ? (
+        <Wifi size={14} aria-hidden="true" />
+      ) : (
+        <WifiOff size={14} aria-hidden="true" />
+      )}
+      <span>{workspaceState === "degraded" ? "Limited" : workspaceState}</span>
+    </button>
+  );
+  const networkAddress = (
+    <button className={`top-bar-public-ip${publicIp?.stale ? " stale" : ""}`} type="button" disabled={!publicIp} onClick={() => { setCopyError(""); setPublicIpCopied(false); setAddressOpen(true); }} aria-haspopup="dialog" title={publicIp ? `Terminal container public IP ${publicIp.address} · observed ${new Date(publicIp.observedAt).toLocaleString()}` : "Start a terminal to observe its container public IP"} aria-label={publicIp ? `Terminal container public IP ${publicIp.address}. Show details` : "Terminal container public IP unavailable"}>
+      <span>{useOverflow ? "Terminal IP" : "IP"}</span><code>{publicIp?.address ?? "—"}</code>{publicIp && (publicIpCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />)}
+    </button>
+  );
+  const guideButton = guides && <button className="command-trigger guides-trigger" type="button" data-guide="guides-button" onClick={guides.openHub} aria-haspopup="dialog" aria-expanded={guides.hubOpen} aria-label="Guides" title="Interactive guides">
+    <Compass size={15} aria-hidden="true" />
+    <span>Guides</span>
+  </button>;
+
   return (
     <><header className={`top-bar${variant === "zero" ? " zero-status-band" : ""}`} data-shell="shared" data-lens-open={lensOpen ? "true" : "false"} onMouseLeave={(event) => { if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return; if (event.currentTarget.contains(document.activeElement)) return; if (window.matchMedia(QUIET_LENS_HOVER_QUERY).matches) onLeaveLens?.(); }} onBlur={(event) => { if (handleHidSelf(event.target)) return; if (window.matchMedia("(hover: hover) and (pointer: fine)").matches && !event.currentTarget.contains(event.relatedTarget)) onLeaveLens?.(); }}>
       {onToggleLens && <button className="quiet-lens-handle quiet-lens-top-handle" type="button" aria-label="Open top menu" aria-expanded={lensOpen} title="Open top menu" onMouseEnter={() => { if (window.matchMedia(QUIET_LENS_HOVER_QUERY).matches) onRevealLens?.(); }} onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) onRevealLens?.(); }} onClick={onToggleLens}>
@@ -158,36 +224,29 @@ export function TopBar({
       </div>
       <div className="top-bar-page-actions" ref={setToolbarHost} role="group" aria-label={`${page.label} actions`} />
       <div className="top-bar-actions">
-        <button
-          className={`connection-chip ${workspaceState}`}
-          type="button"
-          onClick={canRetry ? reconnect : undefined}
-          disabled={!canRetry}
-          title={coreError}
-          aria-label={canRetry ? `Nebula Core ${workspaceState}. Retry connection` : `Nebula Core ${workspaceState}`}
-        >
-          {workspaceState === "starting" ? (
-            <RefreshCw className="spin" size={14} aria-hidden="true" />
-          ) : workspaceState === "ready" ? (
-            <Wifi size={14} aria-hidden="true" />
-          ) : (
-            <WifiOff size={14} aria-hidden="true" />
-          )}
-          <span>{workspaceState === "degraded" ? "Limited" : workspaceState}</span>
-        </button>
-        <button className={`top-bar-public-ip${publicIp?.stale ? " stale" : ""}`} type="button" disabled={!publicIp} onClick={() => { setCopyError(""); setPublicIpCopied(false); setAddressOpen(true); }} aria-haspopup="dialog" title={publicIp ? `Terminal container public IP ${publicIp.address} · observed ${new Date(publicIp.observedAt).toLocaleString()}` : "Start a terminal to observe its container public IP"} aria-label={publicIp ? `Terminal container public IP ${publicIp.address}. Show details` : "Terminal container public IP unavailable"}>
-          <span>IP</span><code>{publicIp?.address ?? "—"}</code>{publicIp && (publicIpCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />)}
-        </button>
-        {guides && <button className="command-trigger guides-trigger" type="button" data-guide="guides-button" onClick={guides.openHub} aria-haspopup="dialog" aria-expanded={guides.hubOpen} aria-label="Guides" title="Interactive guides">
-          <Compass size={15} aria-hidden="true" />
-          <span>Guides</span>
-        </button>}
-        <button className="command-trigger" type="button" data-guide="command-palette" onClick={onOpenPalette} aria-label="Search pages, actions, and settings">
-          <Command size={15} aria-hidden="true" />
-          <span>Commands</span>
-          <kbd>⌘K</kbd>
-        </button>
+        {(!useOverflow || workspaceState !== "ready") && connection}
+        {useOverflow ? <div className="lens-more" ref={moreRef} onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setMoreOpen(false);
+        }} onMouseDown={event => {
+          if (event.target instanceof Element && event.target.closest("button")) event.preventDefault();
+        }}>
+          <button type="button" className="lens-more-trigger" aria-label="More" title="More" aria-expanded={moreOpen} aria-controls="workbench-more" ref={triggerRef}
+            onClick={event => { event.currentTarget.focus(); setMoreOpen(!moreOpen); }}>
+            <MoreHorizontal size={26} aria-hidden="true" />
+          </button>
+          <div hidden={!moreOpen} id="workbench-more" role="group" aria-label="More Workbench tools">
+            <div className="lens-more-views" ref={setWorkbenchMoreHost} />
+            {guideButton}
+            {networkAddress}
+            {workspaceState === "ready" && connection}
+          </div>
+        </div> : <>{networkAddress}{guideButton}</>}
         <NebulaAssistantLauncherButton />
+        <button className="command-trigger search-trigger" type="button" data-guide="command-palette" onClick={onOpenPalette}
+          aria-label="Search pages, actions, and settings" aria-haspopup="dialog" title="Search (⌘K or Ctrl+K)">
+          <Search size={17} aria-hidden="true" />
+          <span>Search</span>
+        </button>
         {approvalsCount > 0 && <button
           className={`icon-button approval-trigger${approvalsCount > 0 ? " has-approvals" : ""}`}
           type="button"

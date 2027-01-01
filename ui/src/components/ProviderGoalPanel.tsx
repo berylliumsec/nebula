@@ -3,6 +3,7 @@ import { Check, ChevronDown, CirclePause, CirclePlay, Copy, Flag, LoaderCircle, 
 import { ApiError, type ApiClient } from "../api/client";
 import type { ChatGoal, GoalGuidanceDelivery, HarnessSkillSummary } from "../api/types";
 import { logCaughtDiagnostic } from "../diagnostics";
+import { elapsedLabel } from "./chat-subagents/useChatSubagents";
 import { BlockReason } from "./BlockReason";
 import { useConfirmation } from "./DialogSystem";
 
@@ -125,7 +126,7 @@ function reachedLimit(goal: ChatGoal): string | undefined {
   return undefined;
 }
 
-export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstimate, tokenBudgetAvailable = true, settingsBusy = false, showFullGoal = false, onCreate, onClone, onChange, onWorkDispatched }: {
+export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstimate, tokenBudgetAvailable = true, settingsBusy = false, showFullGoal = false, compactActivity = false, runningAgents = 0, onCreate, onClone, onChange, onWorkDispatched }: {
   api: ApiClient;
   sessionId?: string;
   goal?: ChatGoal;
@@ -134,6 +135,8 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   tokenBudgetAvailable?: boolean;
   settingsBusy?: boolean;
   showFullGoal?: boolean;
+  compactActivity?: boolean;
+  runningAgents?: number;
   onCreate?(draft: ProviderGoalDraft): Promise<ChatGoal>;
   /** Start a copy of this goal in a new conversation; this one is untouched. */
   onClone?(draft: ProviderGoalDraft): Promise<void>;
@@ -141,9 +144,12 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   onWorkDispatched?(): Promise<void>;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(true);
+  const [disclosure, setDisclosure] = useState<{ id: string; open: boolean }>();
+  const compact = compactActivity && !showFullGoal && goal?.status === "running" && !goal.executionWaiting;
+  const detailsOpen = disclosure && disclosure.id === goal?.id ? disclosure.open : !compact;
+  const setDetailsOpen = (open: boolean) => { if (goal) setDisclosure({ id: goal.id, open }); };
   const [objectiveOpen, setObjectiveOpen] = useState(false);
-  useEffect(() => { if (showFullGoal) setObjectiveOpen(true); }, [showFullGoal]);
+  useEffect(() => { if (showFullGoal) { setObjectiveOpen(true); setDisclosure(undefined); } }, [showFullGoal]);
   const [objective, setObjective] = useState("");
   const [criteria, setCriteria] = useState("");
   const [plan, setPlan] = useState("");
@@ -537,8 +543,12 @@ export function ProviderGoalPanel({ api, sessionId, goal, skills, liveTokenEstim
   const handoffUrl = handoffSessionId
     ? `/projects/${encodeURIComponent(goal.engagementId)}/workbench?view=chat&session=${encodeURIComponent(handoffSessionId)}`
     : undefined;
-  return <section className={`chat-goal-panel${detailsOpen ? "" : " is-collapsed"}`} aria-label="Conversation goal" data-guide="goal-panel">
-    <header><button className="chat-goal-toggle" type="button" aria-expanded={detailsOpen} aria-controls="chat-goal-details" aria-label={`${detailsOpen ? "Collapse" : "Expand"} goal controls`} title={`${detailsOpen ? "Collapse" : "Expand"} goal controls`} onClick={() => setDetailsOpen(value => !value)}><ChevronDown size={17} aria-hidden="true" /></button><span className="chat-goal-heading"><Flag size={15} aria-hidden="true" /><strong title={goal.objective}>{goal.objective}</strong></span><small><span className={`chat-goal-status ${waiting ? "waiting" : goal.status}`} title={waiting?.detail}>{waiting ? (waiting.reason === "held" ? "held" : "waiting") : goal.heldByProject && goal.status === "paused" ? "paused by update" : proposal ? "awaiting review" : goal.status.replaceAll("_", " ")}</span><span className="chat-goal-step">step {goal.currentStep}{goal.stepBudget ? `/${goal.stepBudget}` : ""}</span><span title={liveTokens > 0 ? "Estimated while this turn streams; Core replaces it with reported usage when the turn settles." : undefined}>{tokenLabel}</span><span>{Math.floor(activeSeconds(goal, tick))}s active</span>{goal.timeBudgetSeconds !== undefined && <span>{Math.max(0, Math.ceil((goal.timeBudgetSeconds - activeSeconds(goal, tick)) / 60))}m left</span>}{goal.childBudget !== undefined && <span>{goal.childrenStarted}/{goal.childBudget} children</span>}<span>{goal.skillSnapshots.length} skills</span></small></header>
+  const folded = compact && !detailsOpen && !error;
+  return <section data-folded={folded || undefined} className={`chat-goal-panel${detailsOpen ? "" : " is-collapsed"}`} aria-label="Conversation goal" data-guide="goal-panel">
+    <header><button className="chat-goal-toggle" type="button" aria-expanded={detailsOpen} aria-controls="chat-goal-details" aria-label={`${detailsOpen ? "Collapse" : "Expand"} goal controls`} title={`${detailsOpen ? "Collapse" : "Expand"} goal controls`} onClick={() => setDetailsOpen(!detailsOpen)}><ChevronDown size={17} aria-hidden="true" /></button><span className="chat-goal-heading"><Flag size={15} aria-hidden="true" /><strong title={goal.objective}>{goal.objective}</strong></span><small><span className={`chat-goal-status ${waiting ? "waiting" : goal.status}`} title={waiting?.detail}>{waiting ? (waiting.reason === "held" ? "held" : "waiting") : goal.heldByProject && goal.status === "paused" ? "paused by update" : proposal ? "awaiting review" : goal.status.replaceAll("_", " ")}</span><span className="chat-goal-step">step {goal.currentStep}{goal.stepBudget ? `/${goal.stepBudget}` : ""}</span>{folded ? <>
+      <span>{elapsedLabel(activeSeconds(goal, tick))}</span>
+      {runningAgents > 0 && <span>{runningAgents} {runningAgents === 1 ? "agent" : "agents"}</span>}
+    </> : <><span title={liveTokens > 0 ? "Estimated while this turn streams; Core replaces it with reported usage when the turn settles." : undefined}>{tokenLabel}</span><span>{Math.floor(activeSeconds(goal, tick))}s active</span>{goal.timeBudgetSeconds !== undefined && <span>{Math.max(0, Math.ceil((goal.timeBudgetSeconds - activeSeconds(goal, tick)) / 60))}m left</span>}{goal.childBudget !== undefined && <span>{goal.childrenStarted}/{goal.childBudget} children</span>}<span>{goal.skillSnapshots.length} skills</span></>}</small></header>
     {waiting && <p role="status" className="chat-goal-waiting">{waiting.detail}</p>}
     {goal.heldByProject && goal.status === "paused"
       ? <p role="status" className="chat-goal-held">Goal paused by update · resumes automatically</p>

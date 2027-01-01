@@ -24,6 +24,7 @@
 @import url("./studio-dark.css");
 @import url("./quiet-lens.css");
 @import url("./workspace-redesign.css");
+@import url("./quiet-uplift.css");
 
 /* Focus keeps each work surface in the viewport and restores its mounted state on exit. */
 :root[data-nebula-workbench-focus="true"] .app-shell > :is(.top-bar, .side-nav, .mobile-companion-nav) { display: none !important; }
@@ -114,15 +115,62 @@
   .sessions-page.chat-focus .chat-studio .chat-composer { width: calc(100% - 24px); }
 }
 
-/* The surrounding search field owns its fill and focus ring in every theme. */
-:root[data-theme] .session-list-search input,
-:root[data-theme] .session-list-search input:focus,
-:root[data-theme] .session-list-search input:focus-visible {
-  border: 0;
-  border-radius: 0;
-  outline: 0;
+/* Align the keyboard outline with the field border instead of painting a second perimeter. */
+:root[data-theme] :where(
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="button"], [type="submit"], [type="reset"]),
+  select, textarea
+):focus-visible {
+  outline-width: 2px;
+  outline-offset: -2px;
   box-shadow: none;
+}
+
+/* Butler and Workbench share one focus boundary, outside the text and send controls. */
+:root[data-theme] :is(.message-frame, .chat-composer):has(> textarea:focus, > .chat-composer-input > textarea:focus) {
+  border-color: var(--focus);
+  @media (forced-colors: active) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+:root[data-theme] :is(.message-frame, .chat-composer-input) > textarea {
+  border-radius: 0;
   background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+
+/* The entire search field owns focus. Clear and submit buttons retain their own indicators. */
+:root[data-theme] :is(
+  .compound-search, .search-field, .engagement-search, .compact-settings-search,
+  .session-list-search, .assistant-search-field, .editor-search-input, .host-folder-filter,
+  .guides-search, .history-search label, .palette-search, .chat-model-picker-search
+) {
+  & input,
+  & input:focus {
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+  }
+
+  &:has(input:focus-visible) {
+    border-color: var(--focus);
+    box-shadow: inset 0 0 0 1px var(--focus);
+
+    & input:focus-visible { outline: none; }
+
+    @media (forced-colors: active) {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
+}
+
+/* These labels already show keyboard focus around the entire option. */
+:root[data-theme] :is(.focus-option, .assistant-search-filter):has(> input:focus-visible) > input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 /* The shell allocates notice height before the bounded workbench. A 100%-height
@@ -464,4 +512,40 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
 
 @media (prefers-reduced-motion: reduce) {
   .chat-settings-actions .spin { animation: none; }
+}
+
+/* Keep the active goal in one row until the operator opens its controls. */
+.chat-composer-context .chat-goal-panel[data-folded] {
+  display: block;
+  padding: 0 10px 0 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.chat-goal-panel[data-folded] > header {
+  position: relative;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 44px;
+}
+.chat-goal-panel[data-folded] .chat-goal-toggle {
+  width: 44px;
+  height: 44px;
+  cursor: pointer;
+}
+.chat-goal-panel[data-folded] .chat-goal-toggle::after { content: ""; position: absolute; inset: 0; }
+.chat-goal-panel[data-folded] .chat-goal-heading { flex: 1 1 0; }
+.chat-goal-panel[data-folded] .chat-goal-heading svg { display: none; }
+.chat-goal-panel[data-folded] > header small { width: auto; padding: 0; flex-wrap: nowrap; font-size: 12px; }
+.chat-goal-panel[data-folded] .chat-goal-heading strong { font-weight: 500; }
+.chat-goal-panel[data-folded] > header:hover { background: var(--surface-hover); border-radius: 12px; }
+
+/* The wide studio already presents the goal in its side rail. */
+.chat-studio[data-rail="false"] .chat-studio-goal-editor:has([data-folded]) ~ :is(.chat-subagent-rail, .harness-status-rail) { display: none; }
+@container chat-workspace (max-width: 979px) {
+  .chat-studio-goal-editor:has([data-folded]) ~ :is(.chat-subagent-rail, .harness-status-rail) { display: none; }
+}
+@container chat-workspace (max-width: 520px) {
+  .chat-goal-panel[data-folded] .chat-goal-heading { display: none; }
+  .chat-goal-panel[data-folded] > header small { flex: 1 1 auto; flex-wrap: wrap; gap: 4px; }
 }

@@ -434,8 +434,11 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 20px;
-  max-inline-size: 64ch;
-  padding-block-start: 12px;
+  max-inline-size: 68ch;
+  padding: 16px;
+  border-radius: var(--radius-panel);
+  background: var(--reading-surface);
+  line-height: 1.65;
   color: var(--text);
   font-size: var(--type-reading);
 }
@@ -469,7 +472,7 @@
   padding: 12px;
   border-radius: var(--radius-control);
   background: var(--surface-muted);
-  font: var(--type-secondary) / 1.55 var(--font-mono);
+  font: var(--type-control) / 1.6 var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

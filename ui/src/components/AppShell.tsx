@@ -79,6 +79,7 @@ export function AppShell() {
   const quietSideRevealSuppressed = useRef(false);
   const quietTopRevealSuppressed = useRef(false);
   const [toolbarHost, setToolbarHost] = useState<HTMLElement | null>(null);
+  const [workbenchMoreHost, setWorkbenchMoreHost] = useState<HTMLElement | null>(null);
   const [trailingToolbarHost, setTrailingToolbarHost] = useState<HTMLElement | null>(null);
   const [contextualCommands, setContextualCommands] = useState<ContextualCommand[]>([]);
   const authorizationRecovery = runtime?.reason === "browser_session_token_missing"
@@ -289,6 +290,7 @@ export function AppShell() {
     sidebarCollapsed,
     toolbarHost,
     trailingToolbarHost,
+    workbenchMoreHost,
     openPalette,
     openSetting,
     openProjectPicker,
@@ -298,7 +300,7 @@ export function AppShell() {
     setToolbarHost,
     toggleActivity,
     toggleSidebar,
-  }), [activityOpen, contextualCommands, openPalette, openProjectPicker, openSetting, paletteOpen, settingLens, sidebarCollapsed, toggleActivity, toggleSidebar, toolbarHost, trailingToolbarHost]);
+  }), [activityOpen, contextualCommands, openPalette, openProjectPicker, openSetting, paletteOpen, settingLens, sidebarCollapsed, toggleActivity, toggleSidebar, toolbarHost, trailingToolbarHost, workbenchMoreHost]);
   return (
     <ReleaseUpdateProvider>
       <WorkbenchEditorProvider>
@@ -332,6 +334,7 @@ export function AppShell() {
                 onToggleSidebar={toggleSidebar}
                 onOpenPalette={openPalette}
                 setToolbarHost={setToolbarHost}
+                setWorkbenchMoreHost={workbenchRoute ? setWorkbenchMoreHost : undefined}
                 setTrailingToolbarHost={setTrailingToolbarHost}
                 sidebarCollapsed={sidebarCollapsed && !quietLens}
                 variant={zero ? "zero" : "standard"}

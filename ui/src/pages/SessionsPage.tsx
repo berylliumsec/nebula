@@ -1298,7 +1298,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const refreshProjectCatalog = useCallback(() => setProjectCatalogKey(key => key + 1), [setProjectCatalogKey]);
   const [mcpContextMode, setMcpContextMode] = useState<"on_demand" | "always_loaded">("on_demand");
   const confirm = useConfirmation();
-  const { openSetting } = useChrome();
+  const { openSetting, workbenchMoreHost } = useChrome();
   const shellOnly = isNebulaShell() && !embeddedSideChat;
   const compactLayout = useCompactLayout();
   const compact = compactLayout || shellOnly;
@@ -7274,7 +7274,7 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   const FullScreenIcon = fullScreen ? Minimize2 : Maximize2;
   const focusLabel = fullScreen ? "Exit full screen" : "Full screen";
   const focusAction = <button className="button secondary workbench-full-screen-toggle" type="button"
-            aria-label={focusLabel} title={fullScreen ? "Exit full screen (Esc)" : focusLabel}
+            aria-label={focusLabel} title={fullScreen ? "Exit full screen (Esc)" : "Full screen within Nebula"}
             aria-pressed={fullScreen} onClick={() => setFullScreen((value) => !value)}>
             <FullScreenIcon size={16} aria-hidden="true" /><span>{focusLabel}</span>
             {fullScreen && !compact && <kbd aria-hidden="true">Esc</kbd>}
@@ -7293,6 +7293,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   useProjectRuntimeRecovery(api, goalRuntimeWait, () => { setGoalRuntimeWait(0); reloadGoal(); });
   const goalEditor = api && !embeddedSideChat && <ProviderGoalPanel
     api={api} sessionId={sessionId || undefined} goal={providerGoal} skills={harnessSkills}
+    compactActivity={!shellOnly && !pendingHarnessRequests && !decisionNotice && !harnessActivityError
+      && !harnessActivity?.plan?.some(step => step.status === "blocked")
+      && (!harnessActivity?.turnStatus || ["running", "complete"].includes(harnessActivity.turnStatus))
+      && subagentState.subagents.every(agent => agent.status === "running" || agent.status === "completed")}
+    runningAgents={subagentState.subagents.filter(agent => agent.status === "running").length}
     liveTokenEstimate={liveGoalTokenEstimate}
     tokenBudgetAvailable={runtimeKind === "provider" || selectedHarness?.capabilities?.detailedUsage === true}
     settingsBusy={assistantSettingsBusy} showFullGoal={studioGoalOpen}
@@ -7724,6 +7729,12 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
 
   const newChatAction = view === "chat" ? <PageHeaderAction className="button primary compact-new-chat" label="New chat" icon={<Plus size={18} />} disabled={!engagement} title={!engagement ? "Create or select a project before starting chat" : "New chat"} onClick={newConversation} /> : undefined;
   const workbenchTitle = ({ chat: "Assistant", terminal: "Terminal", code: "Code editor", notebook: "Notebook", browser: "Browser", workspace: "Files", notes: "Notes", missions: "Missions", activity: "Activity" } as const)[view];
+  const secondaryViews = [
+    { id: "workspace", label: "Files", ariaLabel: "Workspace files", iconOnly: true, className: "workbench-resource-start", icon: <FolderOpen size={18} /> },
+    { id: "notes", label: "Notes", ariaLabel: "Project notes", iconOnly: true, icon: <NotebookPen size={18} /> },
+    { id: "missions", label: "Missions", ariaLabel: "Autonomous missions", iconOnly: true, icon: <Bot size={18} /> },
+    { id: "activity", label: "Activity", ariaLabel: "Activity history", iconOnly: true, icon: <History size={18} /> },
+  ] as const;
   const workbenchToolbar = fullScreen ? (
       <Toolbar className="session-toolbar focused-workbench-toolbar" label="Full screen controls">
         <div className="focused-workbench-heading">
@@ -7740,14 +7751,13 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
           { id: "code", label: "Code", ariaLabel: "Workspace code editor", className: "workbench-primary-tab", icon: <Braces size={18} /> },
           { id: "notebook", label: "Notebook", ariaLabel: "Python notebook", className: "workbench-primary-tab", icon: <NotebookPen size={18} /> },
           { id: "browser", label: "Browser", ariaLabel: "Project browser", className: "workbench-primary-tab", icon: <Globe2 size={18} /> },
-          { id: "workspace", label: "Files", ariaLabel: "Workspace files", iconOnly: true, className: "workbench-resource-start", icon: <FolderOpen size={18} /> },
-          { id: "notes", label: "Notes", ariaLabel: "Project notes", iconOnly: true, icon: <NotebookPen size={18} /> },
-          { id: "missions", label: "Missions", ariaLabel: "Autonomous missions", iconOnly: true, icon: <Bot size={18} /> },
-          { id: "activity", label: "Activity", ariaLabel: "Activity history", iconOnly: true, icon: <History size={18} /> },
+          ...secondaryViews.filter(item => !workbenchMoreHost || item.id === view),
         ] as const} />
-        <div className="session-toolbar-actions">
-          {focusAction}
-        </div>
+        {workbenchMoreHost ? createPortal(secondaryViews.map(item =>
+          <button key={item.id} type="button" aria-current={view === item.id ? "page" : undefined} onClick={() => setView(item.id)}>
+            {item.icon}{item.label}
+          </button>
+        ), workbenchMoreHost) : <div className="session-toolbar-actions">{focusAction}</div>}
       </Toolbar>
   );
 
@@ -7805,11 +7815,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
         description="Start in Terminal, edit shared code, browse a target, ask the assistant, or open your project files."
         showIntroduction={false}
         actions={workbenchToolbar}
-        trailingActions={compact ? undefined : newChatAction}
+        trailingActions={compact ? undefined : <>{workbenchMoreHost && focusAction}{newChatAction}</>}
       />}
       {fullScreen && workbenchToolbar}
       {compact && !fullScreen && view !== "chat" && <div className="mobile-workbench-focus"><strong>{workbenchTitle}</strong>{focusAction}</div>}
-      {!compact && !fullScreen && <div className="quiet-workbench-focus-entry">{focusAction}</div>}</>}
+      </>}
 
       <div className={`session-layout ${view}${mobileListOpen ? " mobile-list-open" : ""}${view === "chat" && conversationPanelOpen && !shellOnly ? " conversation-panel-open" : ""}${sidePanelOpen && !shellOnly ? " side-chat-active" : ""}${view === "chat" && sessionInspectorOpen ? " inspector-open" : ""}`} style={sessionLayoutStyle}>
         {view === "chat" && mobileListOpen && <button className="mobile-drawer-scrim" type="button" aria-label="Close conversations" onClick={() => setMobileListOpen(false)} />}

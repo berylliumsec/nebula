@@ -1,3 +1,4 @@
+import { ContextHelp } from "../components/ContextHelp";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronRight, CircleAlert, Clock3, Columns3, ListTodo, LoaderCircle, Plus, RefreshCw, X } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -693,9 +694,8 @@ export function WorkPage() {
     <header className="work-head">
       <div>
         {projectId && <Link className="work-back" to="/projects"><ArrowLeft size={14} /> All projects</Link>}
-        <p className="work-eyebrow">{projectId ? selectedProject?.name ?? "Project" : "Projects"}</p>
+        {projectId && <p className="work-eyebrow">{selectedProject?.name ?? "Project"}</p>}
         <h1>{projectId ? "Project work" : "All projects"}</h1>
-        <p className="work-lede">{projectId ? "Plan tasks and follow agent check-ins in one place." : "See what agents are doing across your projects."}</p>
       </div>
       <div className="work-head-actions">
         <span className={`work-live-state ${liveState}`} role="status">{liveState === "live" ? "Live" : liveState === "connecting" ? "Connecting…" : liveState === "offline" ? "Offline" : "Reconnecting…"}</span>
@@ -704,12 +704,14 @@ export function WorkPage() {
         <button className="button primary" type="button" disabled={!api || coreState !== "online" || (!projectId && !activeProjects.length)} onClick={() => setShowCreate(true)}><Plus size={16} /> New item</button>
       </div>
     </header>
-    {projectId && <p className="work-setting-note">{enabled ? "Agents can update this project through Nebula's built-in MCP. New updates appear live." : "Agent tools are off. Existing Work records remain visible. Enable them when agents should post updates."}</p>}
+    {projectId && (enabled
+      ? <ContextHelp label="How agents update Work"><p>Agents can update this project through Nebula's built-in MCP. New updates appear live.</p></ContextHelp>
+      : <p className="work-setting-note">Agent tools are off. Existing Work records remain visible. Enable them when agents should post updates.</p>)}
     {projectId && selectedProject?.parentEngagementId && projectById.has(selectedProject.parentEngagementId) && <Link className="work-parent-link" to={projectSurface(selectedProject.parentEngagementId, "work")}><ArrowLeft size={14} /> {projectById.get(selectedProject.parentEngagementId)?.name}</Link>}
     {shownError && <div className="work-error" role="alert"><CircleAlert size={17} /><span>{shownError}</span><button type="button" className="button quiet" onClick={() => { setActionError(undefined); void reloadView(); }}>Retry</button></div>}
     {loading ? <div className="work-loading" role="status">Loading Work…</div> : <>
       <section className="work-summary" aria-label="Work summary">
-        {summaryOptions.map((option) => <button key={option.id} type="button" aria-label={`${option.count} ${option.label}`} aria-pressed={summaryView === option.id} aria-controls={summaryView ? "work-summary-detail" : undefined} data-empty={option.count === 0 ? "true" : undefined} onClick={() => setSummaryView(option.id)}><strong>{option.count}</strong><span>{option.label}</span></button>)}
+        {summaryOptions.map((option) => <button key={option.id} data-summary={option.id} type="button" aria-label={`${option.count} ${option.label}`} aria-pressed={summaryView === option.id} aria-controls={summaryView ? "work-summary-detail" : undefined} data-empty={option.count === 0 ? "true" : undefined} onClick={() => setSummaryView(option.id)}><strong>{option.count}</strong><span>{option.label}</span></button>)}
       </section>
       {selectedSummary && <section className="work-panel work-summary-detail" id="work-summary-detail" aria-label={`${selectedSummary.label} details`}>
         <div className="work-panel-head"><h2>{selectedSummary.label}</h2><span>{selectedSummary.count}</span></div>

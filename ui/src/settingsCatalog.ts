@@ -274,7 +274,7 @@ export const settingCatalog: SettingCatalogEntry[] = [
     category: "Integrations",
     scope: "Security",
     target: "saved-credential-settings",
-    keywords: ["password", "saved password", "credential", "secret", "login", "keychain", "sudo", "mac password", "password dialog", "credential placeholder", "enter password"],
+    keywords: ["password", "saved password", "credential", "secret", "login", "keychain", "sudo", "mac password", "password dialog", "credential placeholder", "enter password", "show password", "hide password", "reveal password"],
   },
   {
     id: "settings.typesafe",

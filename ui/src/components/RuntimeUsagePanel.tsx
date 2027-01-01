@@ -80,7 +80,7 @@ function UsageCard({ item }: { item: RuntimeUsageItem }) {
     </div>}
     <div className="runtime-usage-recorded">
       <span><strong>{item.recorded.pending ? "Counting…" : whole.format(item.recorded.totalTokens)}</strong><small>tokens tracked in Nebula</small></span>
-      <span><strong>{item.recorded.pending ? "Counting…" : whole.format(item.recorded.turns)}</strong><small>usage records</small></span>
+      <span><strong>{item.recorded.pending ? "Counting…" : whole.format(item.recorded.turns)}</strong><small>{!item.recorded.pending && item.recorded.turns === 1 ? "usage record" : "usage records"}</small></span>
     </div>
     <details className="runtime-usage-details">
       <summary>Usage details</summary>
@@ -161,14 +161,16 @@ export function RuntimeUsagePanel({ api, active }: { api?: ApiClient; active: bo
 
   const providers = usage?.items.filter((item) => item.kind === "provider") ?? [];
   const harnesses = usage?.items.filter((item) => item.kind === "harness") ?? [];
+  const profiles = providers.length + harnesses.length;
+  const snapshots = usage?.items.filter((item) => item.vendor.state === "available").length ?? 0;
   return <section className="settings-section runtime-usage-panel" id="runtime-usage" aria-label="Provider and harness usage">
-    <div className="section-heading"><div><h2>Balances & activity</h2><p>Account figures come from each vendor; tokens come from Nebula.</p></div><button className="icon-button subtle runtime-usage-refresh" type="button" aria-label="Refresh provider and harness usage" title="Refresh usage" aria-busy={loading} disabled={!api || loading} onClick={() => void refresh()}><RefreshCw size={17} className={loading ? "spin" : undefined} aria-hidden="true" /></button></div>
+    <div className="section-heading"><div><h2>Balances & activity</h2><p>Vendors report balances. Nebula counts tokens.</p></div><button className="icon-button subtle runtime-usage-refresh" type="button" aria-label="Refresh provider and harness usage" title="Refresh usage" aria-busy={loading} disabled={!api || loading} onClick={() => void refresh()}><RefreshCw size={17} className={loading ? "spin" : undefined} aria-hidden="true" /></button></div>
     {error && <div className="runtime-usage-error" role="alert"><span>{error}</span><button className="button quiet" type="button" onClick={() => void refresh()}>Retry</button></div>}
     {loading && !usage && <div className="runtime-usage-loading" role="status"><Activity size={19} aria-hidden="true" /> Reading account usage…</div>}
     {usage && <>
       <div className="runtime-usage-overview" aria-label="Usage overview">
-        <div><strong>{providers.length + harnesses.length}</strong><span>configured profiles</span></div>
-        <div><strong>{usage.items.filter((item) => item.vendor.state === "available").length}</strong><span>vendor snapshots</span></div>
+        <div><strong>{profiles}</strong><span>{profiles === 1 ? "configured profile" : "configured profiles"}</span></div>
+        <div><strong>{snapshots}</strong><span>{snapshots === 1 ? "vendor snapshot" : "vendor snapshots"}</span></div>
         <small>Updated {timeLabel(usage.generatedAt)}</small>
       </div>
       {usage.items.length ? <>

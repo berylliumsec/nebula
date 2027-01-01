@@ -34,7 +34,7 @@
   --motion-fast: 120ms;
   --motion-standard: 180ms;
   --motion-ease: cubic-bezier(.2, .72, .2, 1);
-  --font-ui: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-ui: -apple-system, BlinkMacSystemFont, "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, monospace;
   --weight-regular: 400;
   --weight-medium: 500;

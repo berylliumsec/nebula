@@ -1,3 +1,4 @@
+import { ContextHelp } from "./ContextHelp";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Copy, Download, History, LoaderCircle, Plus, RotateCcw, Save, ShieldCheck, Trash2, Wrench } from "lucide-react";
 import type { ApiClient } from "../api/client";
@@ -223,7 +224,7 @@ export function TerminalCommandHistoryPanel({ api, engagementId }: TerminalComma
 
   return <section className="terminal-command-history panel" aria-labelledby="terminal-command-history-title">
     <header>
-      <div><small>Immutable project record</small><h2 id="terminal-command-history-title"><History size={17} /> Terminal audit</h2><p>Command metadata is retained for the Project lifetime. Merged PTY output is retained only when a selected security tool runs.</p></div>
+      <div><small>Immutable project record</small><h2 id="terminal-command-history-title"><History size={17} /> Terminal audit</h2><ContextHelp label="What gets recorded"><p>Command metadata is retained for the Project lifetime. Merged PTY output is retained only when a selected security tool runs.</p></ContextHelp></div>
       <span className={`audit-health ${warningCount ? "degraded" : "active"}`}><ShieldCheck size={14} /> {warningCount ? `${warningCount} capture warning${warningCount === 1 ? "" : "s"}` : "Selective capture active"}</span>
     </header>
     <section className="terminal-tool-editor" aria-labelledby="recorded-security-tools-title">
