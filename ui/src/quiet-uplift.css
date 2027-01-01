@@ -655,3 +655,15 @@
   border-color: transparent;
   color: var(--muted);
 }
+
+/* Reserve room for the reveal button even when a theme sets field padding. */
+#saved-credential-settings .saved-password-control input { width: 100%; min-height: 44px; padding-inline-end: 48px; }
+.saved-password-control .icon-button {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block: 0;
+  margin-block: auto;
+  width: 44px;
+  height: 44px;
+  transform: none;
+}

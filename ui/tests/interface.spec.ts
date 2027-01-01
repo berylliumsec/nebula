@@ -17231,6 +17231,7 @@ test("stabilization evidence keeps selection and provenance readable alongside t
 });
 
 test("stabilization Saved passwords reveals only the current draft and masks it again", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
   let writes = 0;
   const entry = { name: "sample", description: "", available: true, revision: 1, placeholder: "{{credential:sample}}" };
   await page.route("**/api/v1/saved-credentials", route => {
@@ -17252,6 +17253,13 @@ test("stabilization Saved passwords reveals only the current draft and masks it 
   await button("Show password").click();
   await expect(password).toHaveAttribute("type", "text");
   await expect(password).toHaveValue("Sample draft!");
+  await button("Hide password").hover();
+  await expect.poll(() => password.evaluate(input => {
+    const button = input.parentElement!.querySelector("button")!.getBoundingClientRect();
+    const field = input.getBoundingClientRect();
+    return Math.max(field.top - button.top, button.bottom - field.bottom,
+      field.right - button.left - parseFloat(getComputedStyle(input).paddingInlineEnd));
+  })).toBeLessThanOrEqual(1);
   await button("Hide password").focus();
   await page.keyboard.press("Space");
   await expect(password).toHaveAttribute("type", "password");
