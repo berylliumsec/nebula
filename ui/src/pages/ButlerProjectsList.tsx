@@ -67,7 +67,7 @@ export function ButlerProjectsList({ projects, board, onOpenSnapshot }: {
       <button type="button" aria-pressed={!stage} onClick={() => setStage(undefined)}>All {rows.length}</button>
       {stageCounts.map(([label, count]) => <button key={label} type="button" aria-pressed={stage === label} onClick={() => setStage(stage === label ? undefined : label)}>{label} {count}</button>)}
     </div>}
-    <label className={styles.search}><Search size={15} aria-hidden="true" /><input type="search" placeholder="Search projects" aria-label="Search projects" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+    <label className={`${styles.search} compound-search`}><Search size={15} aria-hidden="true" /><input type="search" placeholder="Search projects" aria-label="Search projects" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
     {!board && <p className={styles.muted} role="status">Reading projects…</p>}
     {board && shown.length === 0 && <p className={styles.muted}>{rows.length ? "No project matches." : "No projects yet."}</p>}
     <ul className={styles.list}>{shown.map((value) => <li key={value.project.id}>

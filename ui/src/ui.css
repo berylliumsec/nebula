@@ -115,15 +115,37 @@
   .sessions-page.chat-focus .chat-studio .chat-composer { width: calc(100% - 24px); }
 }
 
-/* The surrounding search field owns its fill and focus ring in every theme. */
-:root[data-theme] .session-list-search input,
-:root[data-theme] .session-list-search input:focus,
-:root[data-theme] .session-list-search input:focus-visible {
-  border: 0;
-  border-radius: 0;
-  outline: 0;
+/* The entire search field owns focus. Clear and submit buttons retain their own indicators. */
+:root[data-theme] :is(
+  .compound-search, .search-field, .engagement-search, .compact-settings-search,
+  .session-list-search, .assistant-search-field, .editor-search-input, .host-folder-filter,
+  .guides-search, .history-search label, .palette-search, .chat-model-picker-search
+) {
+  & input,
+  & input:focus {
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+  }
+
+  &:has(input:focus-visible) {
+    border-color: var(--focus);
+    box-shadow: inset 0 0 0 1px var(--focus);
+
+    & input:focus-visible { outline: none; }
+
+    @media (forced-colors: active) {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
+}
+
+/* These labels already show keyboard focus around the entire option. */
+:root[data-theme] :is(.focus-option, .assistant-search-filter):has(> input:focus-visible) > input:focus-visible {
+  outline: none;
   box-shadow: none;
-  background: transparent;
 }
 
 /* The shell allocates notice height before the bounded workbench. A 100%-height

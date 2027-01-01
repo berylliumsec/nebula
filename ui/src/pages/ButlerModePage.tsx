@@ -1856,7 +1856,7 @@ export function ButlerModePage() {
       </>}
     </div>;
   };
-  const boardSearch = <label className={styles.boardSearch}>
+  const boardSearch = <label className={`${styles.boardSearch} compound-search`}>
         <Search size={15} aria-hidden="true" />
         <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && search) { event.preventDefault(); setSearch(""); } }} placeholder="Search projects and chats" aria-label="Search projects and chats" />
         {searching && <button type="button" className={styles.clearSearch} aria-label="Clear search" title="Clear search" onClick={() => setSearch("")}><X size={14} aria-hidden="true" /></button>}
@@ -2015,13 +2015,13 @@ export function ButlerModePage() {
     </div>
     {threadsError && <div className={styles.error} role="alert">{threadsError}</div>}
     {threads.length === 0 && !threadsError && <p className={styles.empty}>Ask Butler something below. Each question runs as its own thread, so you can ask the next one right away.</p>}
-    {compact && threads.length > THREAD_SEARCH_FROM && <label className={`${styles.boardSearch} ${styles.threadSearch}`}>
+    {compact && threads.length > THREAD_SEARCH_FROM && <label className={`${styles.boardSearch} ${styles.threadSearch} compound-search`}>
       <Search size={15} aria-hidden="true" />
       <input type="search" value={threadSearch} onChange={(event) => setThreadSearch(event.target.value)} placeholder="Search threads" aria-label="Search threads" />
       {threadSearch && <button type="button" className={styles.clearSearch} aria-label="Clear thread search" title="Clear" onClick={() => setThreadSearch("")}><X size={14} aria-hidden="true" /></button>}
     </label>}
     {/* Select all reaches every thread, so it steps aside while a search hides some. */}
-    {threads.length > 0 && !threadQuery && <label className={styles.threadSelectAll}>
+    {threads.length > 0 && !threadQuery && <label className={`${styles.threadSelectAll} focus-option`}>
       <input type="checkbox" checked={allThreadsPicked} disabled={pickableThreads.length === 0 || Boolean(bulkBusy)}
         ref={(input) => { if (input) input.indeterminate = pickedThreads.length > 0 && !allThreadsPicked; }}
         onChange={() => { setThreadPicks(allThreadsPicked ? new Set() : new Set(pickableThreads.map((thread) => thread.sessionId))); setBulkConfirm(false); setBulkNote(undefined); }}

@@ -147,11 +147,6 @@
   background: var(--surface);
   border: 1px solid var(--border);
 }
-:root[data-theme] .data-toolbar .search-field:focus-within {
-  border-color: var(--focus);
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
 :root[data-theme] .toolbar-filters label > span,
 :root[data-theme] .data-table thead th {
   color: var(--muted-strong);

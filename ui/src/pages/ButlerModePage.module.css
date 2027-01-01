@@ -829,7 +829,6 @@
 }
 
 .boardSearch input::-webkit-search-cancel-button { display: none; }
-.boardSearch:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
 
 .clearSearch {
   display: inline-grid;

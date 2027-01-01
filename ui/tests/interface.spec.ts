@@ -2360,6 +2360,43 @@ test("phone shell terminal fits on startup and resize without observer errors", 
   expect(errors).toEqual([]);
 });
 
+test("stabilization compound searches show one focus indicator and keep clear buttons focusable", async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
+  const checkField = async (field: Locator) => {
+    await field.focus();
+    await expect(field).toBeFocused();
+    await expect(field).toHaveCSS("outline-style", "none");
+    await expect(field).toHaveCSS("box-shadow", "none");
+    await expect(field).toHaveCSS("border-radius", "0px");
+    await expect(field.locator("..")).toHaveCSS("box-shadow", /inset/);
+    await expect(field.locator("..")).toHaveCSS("outline-style", "none");
+  };
+  await page.goto("/butler?project=scratch-project&section=projects");
+  await checkField(page.getByRole("searchbox", {name: "Search projects", exact: true}));
+  await page.goto("/butler?project=scratch-project&tab=board");
+  const board = page.getByRole("searchbox", {name: "Search projects and chats"});
+  await checkField(board);
+  await board.fill("draft");
+  const clear = page.getByRole("button", {name: "Clear search", exact: true});
+  await board.press("Tab");
+  await expect(clear).toBeFocused();
+  await expect(clear).toHaveCSS("outline-style", "solid");
+  await clear.press("Enter");
+  await expect(board).toHaveValue("");
+  await page.goto("/butler?project=scratch-project&tab=threads");
+  await page.getByRole("button", {name: /^Project thread:/}).click();
+  await checkField(page.getByRole("combobox", {name: "Search projects"}));
+  await page.keyboard.press("Escape");
+  await openWorkspace(page, "/findings", "Findings");
+  const search = page.getByRole("searchbox", {name: "Search findings"});
+  for (const theme of ["quiet-lens", "zero-dark", "light"] as const) {
+    await setTheme(page, theme);
+    await checkField(search);
+  }
+  await page.getByRole("button", {name: "Search pages, actions, and settings"}).click();
+  await checkField(page.getByRole("textbox", {name: "Search pages, actions, and settings"}));
+});
+
 test("stabilization Butler mode keeps Ask Nebula interactive and wrapped drafts readable", async ({page}) => {
   await page.addInitScript(() => localStorage.setItem("nebula.theme", "quiet-lens"));
   await page.route("**/api/v1/butler/threads", route => route.fulfill({json: {items: [{
@@ -14618,6 +14655,13 @@ test("stabilization transcript search has a compact field and usable filters", a
   const input = panel.getByRole("searchbox", {name: "Search transcript"});
   await expect(input).toBeFocused();
   await expect(input).toHaveAttribute("placeholder", "Find a message…");
+  await expect(input).toHaveCSS("outline-style", "none");
+  await expect(input).toHaveCSS("box-shadow", "none");
+  await expect(panel.locator(".assistant-search-field")).toHaveCSS("box-shadow", /inset/);
+  const filter = panel.getByRole("checkbox", {name: "This conversation"});
+  await filter.focus();
+  await expect(filter).toHaveCSS("outline-style", "none");
+  await expect(filter.locator("..")).toHaveCSS("outline-style", "solid");
   await expect(panel.getByRole("checkbox", {name: "This conversation"})).toBeChecked();
   await panel.getByRole("checkbox", {name: "Bookmarks only"}).check();
   await input.fill("a message worth finding");
