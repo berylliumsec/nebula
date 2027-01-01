@@ -334,7 +334,7 @@ export function AppShell() {
                 onToggleSidebar={toggleSidebar}
                 onOpenPalette={openPalette}
                 setToolbarHost={setToolbarHost}
-                setWorkbenchMoreHost={quietLens && workbenchRoute ? setWorkbenchMoreHost : undefined}
+                setWorkbenchMoreHost={workbenchRoute ? setWorkbenchMoreHost : undefined}
                 setTrailingToolbarHost={setTrailingToolbarHost}
                 sidebarCollapsed={sidebarCollapsed && !quietLens}
                 variant={zero ? "zero" : "standard"}

@@ -648,7 +648,7 @@
 #workbench-more .top-bar-public-ip { border-top: 1px solid var(--border-soft); border-radius: 0; margin-top: 4px; }
 #workbench-more .top-bar-public-ip code { display: inline; min-width: 0; }
 #workbench-more .top-bar-public-ip > span { flex: none; text-transform: none; letter-spacing: normal; font-size: 13px; font-weight: 400; }
-:root[data-theme="quiet-lens"] .top-bar-trailing-actions .workbench-full-screen-toggle {
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle {
   display: inline-flex;
   height: 44px;
   width: 44px;
@@ -657,9 +657,9 @@
   border-color: transparent;
   color: var(--muted-strong);
 }
-:root[data-theme="quiet-lens"] .top-bar-trailing-actions .workbench-full-screen-toggle:hover { background: var(--surface-hover); }
-:root[data-theme="quiet-lens"] .top-bar-trailing-actions .workbench-full-screen-toggle span { display: none; }
-:root[data-theme="quiet-lens"] .top-bar-trailing-actions .workbench-full-screen-toggle svg { width: 19px; height: 19px; }
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle:hover { background: var(--surface-hover); }
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle span { display: none; }
+:root[data-theme] .top-bar-trailing-actions .workbench-full-screen-toggle svg { width: 19px; height: 19px; }
 
 @media (min-width: 1025px) {
   /* Match the revealed bar's inline margin and border so New and Full screen stay put. */
@@ -667,12 +667,12 @@
 }
 
 @media (min-width: 761px) {
-  :root[data-theme="quiet-lens"] .top-bar-actions > .search-trigger {
+  :root[data-theme] .top-bar-actions > .search-trigger {
     display: inline-flex;
     width: auto;
     min-height: 44px;
     padding: 0 10px;
     font-size: var(--type-body);
   }
-  :root[data-theme="quiet-lens"] .top-bar-actions > .search-trigger span { display: inline; }
+  :root[data-theme] .top-bar-actions > .search-trigger span { display: inline; }
 }

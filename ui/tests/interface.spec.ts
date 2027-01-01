@@ -41,6 +41,8 @@ async function openConversationGoal(page: Page) {
     }
   }
   await expect(panel).toBeVisible();
+  const expand = panel.getByRole("button", { name: "Expand goal controls" });
+  if (await expand.isVisible()) await expand.click();
   return panel;
 }
 
@@ -11995,7 +11997,10 @@ test("phone shell project notes fill the Workbench writing area", async ({ page 
   if (mobile) {
     await page.getByRole("button", { name: "More workbench views" }).click();
     await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Notes", exact: true }).click();
-  } else await page.getByRole("tab", { name: "Project notes", exact: true }).click();
+  } else {
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("button", { name: "Notes", exact: true }).click();
+  }
 
   const assertGeometry = async () => {
     const bounds = await page.locator(".notes-panel").evaluate((panel) => {
@@ -12054,7 +12059,8 @@ test("terminal and notes keep a visible focused caret", async ({ page }, testInf
     await page.getByRole("button", { name: "More workbench views" }).click();
     await page.getByRole("dialog", { name: "More" }).getByRole("button", { name: "Notes", exact: true }).click();
   } else {
-    await page.getByRole("tab", { name: "Project notes", exact: true }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("button", { name: "Notes", exact: true }).click();
   }
   await page.getByRole("button", { name: "New note", exact: true }).click();
   const noteBody = page.getByRole("textbox", { name: "Note body" });
@@ -17613,4 +17619,76 @@ test("Quiet Lens groups secondary tools and keeps one stable Full screen control
   await expect(page.getByRole("button", {name:"Exit full screen"})).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(focus).toBeFocused();
+});
+
+test("Workbench keeps secondary tools under More across themes", async ({ page }, testInfo) => {
+  test.setTimeout(90_000);
+  await page.goto("/?view=terminal");
+  const bar = page.locator(".top-bar");
+  const more = bar.getByRole("button", { name: "More", exact: true });
+  for (const { value } of THEME_OPTIONS) {
+    await setTheme(page, value);
+    if (value === "quiet-lens") await bar.getByRole("button", { name: "Open top menu" }).click();
+    await expect(bar.getByText("Search", { exact: true })).toBeInViewport();
+    await expect(bar.getByRole("tab")).toHaveCount(5);
+    const focus = bar.getByRole("button", { name: "Full screen", exact: true });
+    await expect(focus).toBeInViewport({ ratio: 1 });
+    await expect(focus.locator("span")).toBeHidden();
+    await more.click();
+    const group = bar.getByRole("group", { name: "More Workbench tools" });
+    await group.getByRole("button", { name: "Files", exact: true }).click({ trial: true, timeout: 3000 });
+    await group.getByRole("button", { name: "Guides" }).click({ trial: true, timeout: 3000 });
+    await expect(group.getByText("Terminal IP")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    if (value === "zero-dark") await bar.screenshot({ path: testInfo.outputPath("terminal.png") });
+  }
+});
+
+test("stabilization running goals fold activity without hiding the message field", async ({ page }, testInfo) => {
+  await installReasoningProvider(page);
+  const session = { ...entity, id: "subagent-chat", engagement_id: "scratch-project", title: "Review release",
+    backend: "provider", provider_profile_id: reasoningProvider.id, model: "model-a", metadata: {} };
+  const goal = { ...entity, id: "review", session_id: session.id, engagement_id: session.engagement_id,
+    objective: "Review the current release and document outstanding issues for the team", status: "running",
+    current_step: 3, usage: { total_tokens: 1200 }, elapsed_seconds: 2623, children_started: 1, revision: 2,
+    plan: [], completion_criteria: [], linked_turn_ids: [], completion_evidence: [], skill_snapshots: [] };
+  await page.route("**/api/v1/chat-sessions", route => route.fulfill({ json: [session] }));
+  await page.route("**/api/v1/chat-sessions/subagent-chat", route => route.fulfill({ json: session }));
+  await page.route("**/api/v1/chat/sessions/subagent-chat/goal", route => route.fulfill({ json: goal }));
+  await page.route("**/api/v1/chat/sessions/subagent-chat/subagents", route => route.fulfill({
+    json: { session_id: session.id, subagents: [delegated[0]] },
+  }));
+  await page.route("**/api/v1/chat/sessions/subagent-chat/messages", route => route.fulfill({ json: [] }));
+  await page.goto("/?view=chat&session=subagent-chat");
+  const form = page.locator("form.chat-composer");
+  // The wide layout already shows the goal beside the transcript.
+  if (testInfo.project.name === "desktop") await page.getByRole("button", { name: "Full screen", exact: true }).click();
+  const toggle = form.getByRole("button", { name: "Expand goal controls" });
+  await expect(toggle).toBeVisible();
+  await expect(form.getByText("1 agent", { exact: true })).toBeVisible();
+  await expect(form.getByText("43m 43s")).toBeVisible();
+  const field = form.getByRole("textbox", { name: "Message the analyst assistant" });
+  await field.fill("Keep this draft");
+  const context = form.locator(".chat-composer-context");
+  const height = await context.evaluate(node => node.clientHeight);
+  expect(height).toBeLessThanOrEqual(52);
+  for (const { value } of THEME_OPTIONS) {
+    await setTheme(page, value);
+    await expect(toggle).toBeVisible();
+    expect(await context.evaluate(node => node.clientHeight)).toBeLessThanOrEqual(52);
+    expect(await context.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    if (value === "zero-dark") await form.screenshot({ path: testInfo.outputPath("folded.png") });
+  }
+  await setTheme(page, "zero-dark");
+  await toggle.click();
+  await expect(form.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
+  await expect(form.getByRole("status", { name: "Subagents" })).toBeVisible();
+  expect(await context.evaluate(node => node.clientHeight)).toBeGreaterThan(height);
+  await form.getByRole("button", { name: "Collapse goal controls" }).press("Enter");
+  await expect(toggle).toBeFocused();
+  await expect(field).toHaveValue("Keep this draft");
+  await expect(field).toBeInViewport();
+  expect(await context.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  expect((await new AxeBuilder({ page }).include(".chat-goal-panel").analyze()).violations).toEqual([]);
 });

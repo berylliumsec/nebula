@@ -1392,10 +1392,12 @@ describe("Nebula workspace", () => {
     const startCall = fetchMock.mock.calls.find(([input, request]) => new URL(String(input)).pathname.endsWith("/container-terminal/sessions") && request?.method === "POST");
     expect(JSON.parse(String(startCall?.[1]?.body))).toMatchObject({ engagement_id: "engagement-1", preview_token: "signed.preview", preview_fingerprint: "c".repeat(64) });
     expect(startCall?.[1]?.signal?.aborted).toBe(false);
-    await user.click(screen.getByRole("tab", { name: "Activity history" }));
+    await user.click(screen.getByRole("button", { name: "More" }));
+    await user.click(within(screen.getByRole("group", { name: "More Workbench tools" })).getByRole("button", { name: "Activity" }));
     expect(screen.getByRole("heading", { name: "Terminal audit" })).toBeVisible();
     await user.click(screen.getByRole("tab", { name: "Analyst chat" }));
-    await user.click(screen.getByRole("tab", { name: "Project notes" }));
+    await user.click(screen.getByRole("button", { name: "More" }));
+    await user.click(within(screen.getByRole("group", { name: "More Workbench tools" })).getByRole("button", { name: "Notes" }));
     await user.click(screen.getByRole("tab", { name: "Terminal" }));
     expect(fetchMock.mock.calls.filter(([input, request]) => new URL(String(input)).pathname.endsWith("/container-terminal/sessions") && request?.method === "POST")).toHaveLength(1);
     expect(startCall?.[1]?.signal?.aborted).toBe(false);

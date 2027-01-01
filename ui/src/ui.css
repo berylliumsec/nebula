@@ -513,3 +513,39 @@ body:has(.dialog-backdrop) > .chat-settings-floating {
 @media (prefers-reduced-motion: reduce) {
   .chat-settings-actions .spin { animation: none; }
 }
+
+/* Keep the active goal in one row until the operator opens its controls. */
+.chat-composer-context .chat-goal-panel[data-folded] {
+  display: block;
+  padding: 0 10px 0 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.chat-goal-panel[data-folded] > header {
+  position: relative;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 44px;
+}
+.chat-goal-panel[data-folded] .chat-goal-toggle {
+  width: 44px;
+  height: 44px;
+  cursor: pointer;
+}
+.chat-goal-panel[data-folded] .chat-goal-toggle::after { content: ""; position: absolute; inset: 0; }
+.chat-goal-panel[data-folded] .chat-goal-heading { flex: 1 1 0; }
+.chat-goal-panel[data-folded] .chat-goal-heading svg { display: none; }
+.chat-goal-panel[data-folded] > header small { width: auto; padding: 0; flex-wrap: nowrap; font-size: 12px; }
+.chat-goal-panel[data-folded] .chat-goal-heading strong { font-weight: 500; }
+.chat-goal-panel[data-folded] > header:hover { background: var(--surface-hover); border-radius: 12px; }
+
+/* The wide studio already presents the goal in its side rail. */
+.chat-studio[data-rail="false"] .chat-studio-goal-editor:has([data-folded]) ~ :is(.chat-subagent-rail, .harness-status-rail) { display: none; }
+@container chat-workspace (max-width: 979px) {
+  .chat-studio-goal-editor:has([data-folded]) ~ :is(.chat-subagent-rail, .harness-status-rail) { display: none; }
+}
+@container chat-workspace (max-width: 520px) {
+  .chat-goal-panel[data-folded] .chat-goal-heading { display: none; }
+  .chat-goal-panel[data-folded] > header small { flex: 1 1 auto; flex-wrap: wrap; gap: 4px; }
+}

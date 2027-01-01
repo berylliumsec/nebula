@@ -322,8 +322,12 @@ test("notes typing production LAN saves and reloads the latest draft", async ({ 
     await page.addInitScript((id) => localStorage.setItem("nebula.engagement", id), projects[0].id);
     const url = `${core.origin}/?view=notes#token=${encodeURIComponent(core.token)}`;
     await page.goto(`${core.origin}/?view=chat#token=${encodeURIComponent(core.token)}`);
-    const notesTab = page.getByRole("tab", { name: "Project notes" });
-    if (!await notesTab.isVisible()) await page.getByRole("button", { name: "Open top menu" }).click();
+    const more = page.locator(".top-bar").getByRole("button", { name: "More", exact: true });
+    const lens = page.getByRole("button", { name: "Open top menu" });
+    await expect(more.or(lens).first()).toBeVisible();
+    if (!await more.isVisible()) await lens.click();
+    await more.click();
+    const notesTab = page.getByRole("group", { name: "More Workbench tools" }).getByRole("button", { name: "Notes" });
     await expect(notesTab).toBeVisible();
     let noteReads = 0;
     page.on("request", (request) => {

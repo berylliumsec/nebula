@@ -7293,6 +7293,11 @@ function ConversationPane({ workbench = SIDE_WORKBENCH_STATE, entry, embeddedSid
   useProjectRuntimeRecovery(api, goalRuntimeWait, () => { setGoalRuntimeWait(0); reloadGoal(); });
   const goalEditor = api && !embeddedSideChat && <ProviderGoalPanel
     api={api} sessionId={sessionId || undefined} goal={providerGoal} skills={harnessSkills}
+    compactActivity={!shellOnly && !pendingHarnessRequests && !decisionNotice && !harnessActivityError
+      && !harnessActivity?.plan?.some(step => step.status === "blocked")
+      && (!harnessActivity?.turnStatus || ["running", "complete"].includes(harnessActivity.turnStatus))
+      && subagentState.subagents.every(agent => agent.status === "running" || agent.status === "completed")}
+    runningAgents={subagentState.subagents.filter(agent => agent.status === "running").length}
     liveTokenEstimate={liveGoalTokenEstimate}
     tokenBudgetAvailable={runtimeKind === "provider" || selectedHarness?.capabilities?.detailedUsage === true}
     settingsBusy={assistantSettingsBusy} showFullGoal={studioGoalOpen}
