@@ -443,3 +443,4 @@
 }
 :root[data-theme] .diagnostics-status-card strong { font-size: 14px; letter-spacing: -.012em; }
 :root[data-theme] .diagnostics-status-card p { font-size: 13px; line-height: 1.45; text-wrap: pretty; }
+:root[data-theme] .host-pressure-settings > header + p { text-wrap: balance; }

@@ -87,7 +87,7 @@ export function HostPressureSettings({api, previewMode = false}: {api?: ApiClien
   };
   return <section className="panel setup-card host-pressure-settings" aria-labelledby="host-pressure-title">
     <header><h3 id="host-pressure-title">Host pressure</h3></header>
-    <p>New work waits when any limit is reached. Running work continues. A limit of 100% turns a check off.</p>
+    <p>At the limit, new work waits and running work continues. 100% turns a check off.</p>
     <form onSubmit={event => void save(event)} className="host-cpu-form">
       {metrics.map(([key, label]) => <label key={key}><span>{label}
         {saved && <small>Current: {percent(saved.readings[key])} · Saved: {threshold(saved.saved_thresholds[key])}{threshold(saved.effective_thresholds[key]) === threshold(saved.saved_thresholds[key]) ? "" : ` · Effective: ${threshold(saved.effective_thresholds[key])}`}</small>}
