@@ -709,7 +709,7 @@ export function WorkPage() {
     {shownError && <div className="work-error" role="alert"><CircleAlert size={17} /><span>{shownError}</span><button type="button" className="button quiet" onClick={() => { setActionError(undefined); void reloadView(); }}>Retry</button></div>}
     {loading ? <div className="work-loading" role="status">Loading Work…</div> : <>
       <section className="work-summary" aria-label="Work summary">
-        {summaryOptions.map((option) => <button key={option.id} type="button" aria-label={`${option.count} ${option.label}`} aria-pressed={summaryView === option.id} aria-controls={summaryView ? "work-summary-detail" : undefined} data-empty={option.count === 0 ? "true" : undefined} onClick={() => setSummaryView(option.id)}><strong>{option.count}</strong><span>{option.label}</span></button>)}
+        {summaryOptions.map((option) => <button key={option.id} data-summary={option.id} type="button" aria-label={`${option.count} ${option.label}`} aria-pressed={summaryView === option.id} aria-controls={summaryView ? "work-summary-detail" : undefined} data-empty={option.count === 0 ? "true" : undefined} onClick={() => setSummaryView(option.id)}><strong>{option.count}</strong><span>{option.label}</span></button>)}
       </section>
       {selectedSummary && <section className="work-panel work-summary-detail" id="work-summary-detail" aria-label={`${selectedSummary.label} details`}>
         <div className="work-panel-head"><h2>{selectedSummary.label}</h2><span>{selectedSummary.count}</span></div>

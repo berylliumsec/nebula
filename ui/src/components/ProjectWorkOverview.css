@@ -29,3 +29,26 @@
 .project-work-other li span, .project-work-other > p { color: var(--muted); font-size: 11px; }
 .project-work-board-link { margin-top: auto; }
 @media (max-width: 800px) { .project-work-overview { grid-template-columns: minmax(0, 1fr); } .project-work-current-meta time { width: 100%; margin-left: 0; } }
+
+.project-work-overview .project-work-other {
+  background: transparent;
+  padding: 0;
+}
+.project-work-other h3 {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  margin-bottom: 6px;
+  color: var(--text-strong);
+  font-size: var(--type-title-sm);
+  text-transform: none;
+  letter-spacing: -.02em;
+}
+.project-work-other ul { gap: 0; }
+.project-work-other li + li { border-top: 1px solid var(--border-soft); }
+.project-work-other li a { padding: 9px 4px; background: transparent; }
+.project-work-other li span { font-size: var(--type-secondary); }
+@media (min-width: 801px) {
+  .project-work-overview:has(.project-work-message) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .project-work-overview .project-work-other { border-inline-start: 1px solid var(--border-soft); padding-inline-start: 20px; }
+}

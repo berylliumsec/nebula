@@ -569,22 +569,6 @@
 :root[data-theme="quiet-lens"] .work-column { min-height: 0; }
 :root[data-theme="quiet-lens"] .work-column-empty { padding: 6px 4px 8px; text-align: left; }
 
-@media (max-width: 430px) {
-  :root[data-theme="quiet-lens"] .work-summary { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  :root[data-theme="quiet-lens"] .work-summary > button {
-    min-height: 62px;
-    align-items: center;
-    gap: 4px;
-    padding: 10px 2px;
-    border: 0;
-    text-align: center;
-  }
-  :root[data-theme="quiet-lens"] .work-summary > button,
-  :root[data-theme="quiet-lens"] .work-summary > button:nth-child(n) { grid-column: auto; border: 0; }
-  :root[data-theme="quiet-lens"] .work-summary strong { font-size: 18px; }
-  :root[data-theme="quiet-lens"] .work-summary span { font-size: 10px; line-height: 1.2; }
-}
-
 @media (max-width: 760px) {
   /* Status stays beside the project name instead of stretching under it. */
   :root[data-theme="quiet-lens"] .work-project-list a.work-project-primary { flex-wrap: nowrap; }

@@ -165,7 +165,7 @@
 .work-page :where(a, button, input, textarea, select):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 @media (max-width: 1100px) { .work-project-layout.has-detail { grid-template-columns: minmax(0, 1fr); } .work-detail { max-height: none; } }
 @media (max-width: 760px) { .work-head { align-items: flex-start; flex-direction: column; gap: 14px; } .work-overview-grid { grid-template-columns: minmax(0, 1fr); } .work-project-list { grid-template-columns: minmax(0, 1fr); } .work-project-list a { flex-wrap: wrap; } .work-project-list a > .work-project-status { order: 3; max-width: none; width: 100%; padding-left: 0; text-align: left; } .work-board, .work-project-layout.has-detail .work-board { grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; } .work-column { min-width: 0; } }
-@media (max-width: 430px) { .work-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } .work-summary > button:nth-child(odd) { border-left: 0; } .work-summary > button:nth-child(n+3) { border-top: 1px solid var(--border-soft); } .work-summary > button:last-child { grid-column: span 2; } .work-summary-list li { flex-wrap: wrap; gap: 0; } .work-summary-item-link { margin: 0 10px 8px; } .work-board, .work-project-layout.has-detail .work-board { grid-template-columns: minmax(0, 1fr); } .work-head-actions { width: 100%; } .work-head-actions .button.primary { margin-left: auto; } .work-update-preview { grid-template-columns: minmax(0, 1fr); gap: 7px; } }
+@media (max-width: 430px) { .work-summary-list li { flex-wrap: wrap; gap: 0; } .work-summary-item-link { margin: 0 10px 8px; } .work-board, .work-project-layout.has-detail .work-board { grid-template-columns: minmax(0, 1fr); } .work-head-actions { width: 100%; } .work-head-actions .button.primary { margin-left: auto; } .work-update-preview { grid-template-columns: minmax(0, 1fr); gap: 7px; } }
 @media (max-width: 760px) { .work-project-status { justify-content: flex-start; } }
 .work-agent-tools-switch { display: inline-flex; align-items: center; gap: 10px; }
 .work-switch-track { position: relative; flex: 0 0 auto; width: 30px; height: 18px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-hover); transition: background-color 150ms ease, border-color 150ms ease; }
@@ -278,4 +278,38 @@
 @media (max-width: 720px) {
   .work-stage-row-main { flex-wrap: wrap; }
   .work-kind-filter select, .work-closed-toggle { min-height: 44px; }
+}
+
+.work-summary button[data-empty="true"] strong { color: var(--muted); font-weight: var(--weight-medium); }
+.work-summary button:is([data-summary="waiting"], [data-summary="review"]):not([data-empty]) strong { color: var(--orange); }
+.work-summary button[data-summary="blocked"]:not([data-empty]) strong { color: var(--red); }
+.work-summary button[aria-pressed="true"] { background: var(--selection-fill); }
+.work-column { background: var(--surface-muted); border-color: transparent; }
+.work-column > header { border-bottom: 0; }
+.work-column h2 { font-size: var(--type-control); }
+.work-column .work-card { border-radius: 13px; }
+.work-card.selected { background: var(--selection-fill); }
+.work-detail :is(.work-description, .work-current-update p) { font-size: var(--type-body); line-height: 1.6; }
+@media (max-width: 760px) {
+  .work-head { gap: 6px; margin-bottom: 14px; }
+  .work-back { min-height: var(--touch-target); margin: 0 12px 0 0; }
+  .work-back + .work-eyebrow { display: inline; overflow-wrap: anywhere; }
+  .work-head h1 { font-size: 24px; margin-bottom: 4px; }
+  .work-setting-note { margin: 0 0 12px; line-height: 1.45; }
+  .work-head-actions { gap: 4px; }
+}
+@media (max-width: 600px) {
+  .work-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .work-summary > button {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    min-height: 54px;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .work-summary strong { font-size: 20px; }
+  .work-summary > button:nth-child(odd) { border-left: 0; }
+  .work-summary > button:nth-child(n+3) { border-top: 1px solid var(--border-soft); }
+  .work-summary > button:last-child:nth-child(odd) { grid-column: 1 / -1; justify-content: center; }
 }

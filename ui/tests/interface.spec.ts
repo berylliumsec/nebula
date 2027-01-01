@@ -17192,3 +17192,32 @@ test("Butler mode opens each thread at its latest message and keeps a reader's p
   await expect(log.getByText("Paragraph 6 of Butler answer 40.")).toBeInViewport();
   expect(await distanceFromLatest()).toBeLessThanOrEqual(2);
 });
+
+test("stabilization evidence keeps selection and provenance readable alongside the file grid", async ({ page }) => {
+  const files = Array.from({ length: 6 }, (_, index) => ({
+    ...entity, id: `capture-${index}`, engagement_id: "scratch-project", evidence_type: "operator_upload",
+    title: `Capture ${index}`, description: "Release comparison", asset_ids: [], sha256: "abcd".repeat(16),
+    captured_at: entity.created_at, metadata: {},
+  }));
+  await page.route("**/api/v1/evidence?*", route => route.fulfill({ json: files }));
+  await openWorkspace(page, "/projects/scratch-project/evidence", "Evidence");
+  await setTheme(page, "light");
+  const cards = page.locator(".artifact-card");
+  await expect(cards).toHaveCount(files.length);
+  await cards.last().getByRole("button", { name: "Inspect", exact: true }).click();
+  const inspector = page.locator(".resource-inspector");
+  await expect(inspector).toBeVisible();
+  await inspector.getByRole("button", { name: /Close evidence/ }).focus();
+  await expect(cards.last()).toHaveAttribute("aria-current", "true");
+  const digest = inspector.locator("dd code");
+  await expect(digest).toHaveText(files[5].sha256);
+  expect(await digest.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  if (page.viewportSize()!.width >= 1024) {
+    await expect(page.locator(".side-nav")).toHaveCSS("background-image", /linear-gradient/);
+    await expect(digest).toHaveCSS("display", "block");
+    expect(await digest.evaluate(node => node.clientWidth)).toBeGreaterThan(300);
+    const left = (await inspector.boundingBox())!.x;
+    expect(await cards.evaluateAll(nodes => Math.max(...nodes.map(node => node.getBoundingClientRect().right)))).toBeLessThanOrEqual(left);
+  }
+});
