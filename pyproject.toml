@@ -89,7 +89,7 @@ pyinstaller = ">=6.12,<7"
 tomli = ">=2.2,<3"
 build = ">=1.2,<2"
 wheel = ">=0.45,<1"
-setuptools = ">=77,<83"
+setuptools = ">=84.1.0,<85"
 pytest-asyncio = ">=1.1,<2"
 
 
